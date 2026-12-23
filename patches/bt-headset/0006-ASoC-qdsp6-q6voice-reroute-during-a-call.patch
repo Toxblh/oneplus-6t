@@ -1,0 +1,125 @@
+Subject: [PATCH] ASoC: qdsp6: q6voice: move a call to other ports while it runs
+
+The vocproc keeps the ports it was created with, so switching the mixer
+controls during a call left it on the old device. Recreate it when the ports
+change; the voice stream and the MVM session stay. Needed for the Bluetooth
+headset, and for any other switch during a call (loudspeaker, USB headset).
+Applies on top of 0002.
+
+---
+diff --git a/sound/soc/qcom/qdsp6/q6voice.c b/sound/soc/qcom/qdsp6/q6voice.c
+--- a/sound/soc/qcom/qdsp6/q6voice.c
++++ b/sound/soc/qcom/qdsp6/q6voice.c
+@@ -7,6 +7,7 @@
+ #include <linux/mutex.h>
+ #include <linux/slab.h>
+ #include <linux/spinlock.h>
++#include <linux/workqueue.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/firmware.h>
+ #include <linux/of.h>
+@@ -26,6 +27,8 @@
+ struct q6voice_path_runtime {
+ 	struct q6voice_session *sessions[Q6VOICE_SERVICE_COUNT];
+ 	unsigned int started;
++	/* the ports the vocproc was created with */
++	int tx_port, rx_port;
+ 	/* vendor ACDB calibration mapped for this call; registered on the CVP? */
+ 	struct q6voice_cal *cal;
+ 	bool cvp_cal;
+@@ -40,6 +43,8 @@
+ 	/* Serialize access to voice path session */
+ 	struct mutex lock;
+ 	struct q6voice_path_runtime *runtime;
++	/* the ports changed during a call */
++	struct delayed_work reroute;
+ };
+ 
+ struct q6voice {
+@@ -370,6 +375,9 @@
+ 
+ 	dev_dbg(dev, "start path %d\n", p->type);
+ 
++	p->runtime->tx_port = p->tx_port;
++	p->runtime->rx_port = p->rx_port;
++
+ 	mvm = p->runtime->sessions[Q6VOICE_SERVICE_MVM];
+ 	if (!mvm) {
+ 		mvm = q6mvm_session_create(p->type);
+@@ -472,6 +480,10 @@
+ 
+ 	dev_dbg(dev, "stop path %d\n", p->type);
+ 
++	/* a failed reroute leaves no vocproc behind */
++	if (!cvp)
++		return;
++
+ 	ret = q6mvm_start(mvm, false);
+ 	if (ret)
+ 		dev_err(dev, "failed to stop voice: %d\n", ret);
+@@ -527,6 +539,39 @@
+ }
+ EXPORT_SYMBOL_GPL(q6voice_stop);
+ 
++/*
++ * The vocproc is bound to its ports when it is created, so moving a call to
++ * another device takes a new one. The MVM session, and with it the call, stays.
++ */
++static void q6voice_reroute(struct work_struct *work)
++{
++	struct q6voice_path *p = container_of(to_delayed_work(work),
++					      struct q6voice_path, reroute);
++	struct q6voice_path_runtime *runtime;
++	int ret;
++
++	mutex_lock(&p->lock);
++	runtime = p->runtime;
++	if (!runtime || runtime->started != 3 || !p->tx_port || !p->rx_port ||
++	    (p->tx_port == runtime->tx_port && p->rx_port == runtime->rx_port))
++		goto out;
++
++	dev_info(p->v->dev, "path %d: ports tx %d rx %d -> tx %d rx %d\n", p->type,
++		 runtime->tx_port, runtime->rx_port, p->tx_port, p->rx_port);
++
++	q6voice_path_stop(p);
++	if (runtime->sessions[Q6VOICE_SERVICE_CVP]) {
++		q6voice_session_release(runtime->sessions[Q6VOICE_SERVICE_CVP]);
++		runtime->sessions[Q6VOICE_SERVICE_CVP] = NULL;
++	}
++
++	ret = q6voice_path_start(p);
++	if (ret)
++		dev_err(p->v->dev, "failed to reroute path %d: %d\n", p->type, ret);
++out:
++	mutex_unlock(&p->lock);
++}
++
+ static void q6voice_free(void *data)
+ {
+ 	struct q6voice *v = data;
+@@ -535,6 +580,7 @@
+ 	for (path = 0; path < Q6VOICE_PATH_COUNT; ++path) {
+ 		struct q6voice_path *p = &v->paths[path];
+ 
++		cancel_delayed_work_sync(&p->reroute);
+ 		mutex_lock(&p->lock);
+ 		if (p->runtime) {
+ 			dev_warn(v->dev,
+@@ -571,6 +617,7 @@
+ 		p->tx_topo = VSS_IVOCPROC_TOPOLOGY_ID_TX_SM_ECNS;
+ 		p->rx_topo = VSS_IVOCPROC_TOPOLOGY_ID_RX_DEFAULT;
+ 		mutex_init(&p->lock);
++		INIT_DELAYED_WORK(&p->reroute, q6voice_reroute);
+ 	}
+ 
+ 	ret = devm_add_action(dev, q6voice_free, v);
+@@ -602,6 +649,9 @@
+ 		p->tx_port = index;
+ 	else
+ 		p->rx_port = index;
++
++	/* RX and TX come as separate mixer controls: wait for both */
++	mod_delayed_work(system_dfl_wq, &p->reroute, msecs_to_jiffies(100));
+ }
+ EXPORT_SYMBOL_GPL(q6voice_set_port);
+ 

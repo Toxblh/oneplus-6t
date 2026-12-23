@@ -1,0 +1,13 @@
+[Unit]
+Description=Call audio on a Bluetooth headset
+After=wireplumber.service
+# узел есть только в dtb ядра op6t2; на других ядрах служба не запускается
+ConditionPathExists=/proc/device-tree/bluetooth-audio
+
+[Service]
+ExecStart=/usr/local/bin/bt-call
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

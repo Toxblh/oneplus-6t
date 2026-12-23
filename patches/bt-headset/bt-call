@@ -1,109 +1,219 @@
 #!/usr/bin/env python3
-"""bt-call: перевести идущий звонок на Bluetooth-гарнитуру и держать там до конца.
+"""bt-call: голос звонка в подключённую Bluetooth-гарнитуру и обратно.
 
-Запускать от пользователя сеанса, когда гарнитура подключена и звонок идёт.
-Ctrl+C или конец звонка возвращают трубку.
+Без аргументов: служба сеанса, сама следит за звонками ModemManager.
+  bt-call toggle     во время звонка: гарнитура <-> телефон
+  bt-call --selftest проверка разбора вывода программ
+
+Звук идёт между ADSP и чипом Bluetooth по SLIMbus, здесь только открывается канал SCO
+с путём данных 1 и переключаются порты в микшере. PipeWire про этот канал не знает,
+его собственный SCO (микрофон в программах) остаётся обычным, через HCI.
 """
-import ctypes, json, re, signal, subprocess, sys, time
+import json, os, re, select, socket, struct, subprocess, sys, time
 
-CARD, PCM = "0", b"hw:0,6"  # VoiceMMode1, как у q6voiced
+MM = "org.freedesktop.ModemManager1"
 RX = "{}_RX Voice Mixer VoiceMMode1"
 TX = "VoiceMMode1 Capture Mixer {}_TX"
+BT, PHONE = "SLIMBUS_7", "SLIMBUS_0"
+SOL_BLUETOOTH, BT_CODEC = 274, 19
+# struct bt_codecs: одна запись, CVSD (2), путь данных 1 = SLIMbus
+CODEC = struct.pack("<BBHHBB", 1, 2, 0, 0, 1, 0)
+ENV = dict(os.environ, LC_ALL="C.UTF-8")
 
 
-def run(*cmd, check=True):
-    return subprocess.run(cmd, check=check, text=True, stdout=subprocess.PIPE).stdout
+def run(*cmd, check=False):
+    return subprocess.run(cmd, check=check, text=True, stdout=subprocess.PIPE, timeout=10, env=ENV).stdout
 
 
-def headset(objects):
-    """(id, имя) первой bluez-карты в выводе pw-dump, иначе None"""
-    for o in objects:
-        props = (o.get("info") or {}).get("props") or {}
-        if o.get("type", "").endswith(":Device") and props.get("device.api") == "bluez5":
-            return o["id"], props["device.name"]
+def talking(listing):
+    """(есть звонок, нужен звук) по выводу mmcli --voice-list-calls"""
+    states = set(re.findall(r"\(([a-z-]+)\)\s*$", listing, re.M)) - {"terminated", "unknown"}
+    return bool(states), bool(states & {"active", "dialing", "ringing-out", "held"})
 
 
-def call_active(listing):
-    """есть ли в выводе mmcli --voice-list-calls живой звонок"""
-    return bool(re.search(r"\((active|dialing|ringing-in|ringing-out|held|waiting)\)", listing))
+def headset(cards):
+    """(карта, адрес, профиль CVSD, текущий профиль) первой гарнитуры с микрофоном, иначе None"""
+    for c in cards:
+        addr = c["properties"].get("api.bluez5.address")
+        # при нескольких кодеках CVSD стоит отдельным профилем, иначе он единственный
+        for profile in ("headset-head-unit-cvsd", "headset-head-unit"):
+            if addr and profile in c["profiles"]:
+                return c["name"], addr, profile, c["active_profile"]
 
 
-def route(new, old):
-    # порт запоминает последняя записанная 1, поэтому сначала включаем новый
-    for name in (RX, TX):
-        run("amixer", "-q", "-c", CARD, "cset", f"name={name.format(new)}", "1")
-        run("amixer", "-q", "-c", CARD, "cset", f"name={name.format(old)}", "0")
-
-
-def open_voice(alsa):
-    """то же, что делает q6voiced: открыть и подготовить захват и воспроизведение"""
-    pcms = []
-    for stream in (1, 0):  # CAPTURE, PLAYBACK
-        pcm = ctypes.c_void_p()
-        rc = alsa.snd_pcm_open(ctypes.byref(pcm), PCM, stream, 1)  # NONBLOCK
-        if rc == 0:
-            pcms.append(pcm)
-            # S16_LE, RW_INTERLEAVED, 1 канал, 8 кГц
-            rc = alsa.snd_pcm_set_params(pcm, 2, 3, 1, 8000, 0, 500000)
-        if rc < 0:
-            for p in pcms:
-                alsa.snd_pcm_close(p)
-            raise SystemExit(f"голосовой поток не открылся ({rc}), смотрите journalctl -k")
-    return pcms
-
-
-def main():
-    calls = ("mmcli", "-m", "any", "--voice-list-calls")
-    dev = headset(json.loads(run("pw-dump")))
-    if not dev:
-        sys.exit("гарнитура не подключена")
-    if not call_active(run(*calls, check=False)):
-        sys.exit("нет звонка")
-    dev_id, name = dev
-    alsa = ctypes.CDLL("libasound.so.2")
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-
-    def sco(on):
-        run("pw-cli", "set-param", str(dev_id), "Props",
-            f"{{ bluetoothOffloadActive: {'true' if on else 'false'} }}", check=False)
-
-    pcms = []
-    run("sudo", "systemctl", "stop", "q6voiced")
+def open_sco(addr):
+    s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_SEQPACKET, socket.BTPROTO_SCO)
     try:
-        run("pactl", "set-card-profile", name, "headset-head-unit")
-        time.sleep(0.5)
-        sco(True)
-        route("SLIMBUS_7", "SLIMBUS_0")
-        pcms = open_voice(alsa)
-        print("звук в гарнитуре, Ctrl+C вернёт трубку")
-        while call_active(run(*calls, check=False)):
-            time.sleep(2)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        for p in pcms:
-            alsa.snd_pcm_close(p)
-        route("SLIMBUS_0", "SLIMBUS_7")
-        sco(False)
-        if call_active(run(*calls, check=False)):
-            # q6voiced не замечает уже идущий звонок, держим поток сами
-            pcms = open_voice(alsa)
-            print("звук в трубке")
-            while call_active(run(*calls, check=False)):
-                time.sleep(2)
-            for p in pcms:
-                alsa.snd_pcm_close(p)
-        run("sudo", "systemctl", "start", "q6voiced")
+        s.setsockopt(SOL_BLUETOOTH, BT_CODEC, CODEC)
+        s.settimeout(6)
+        s.connect(addr.encode())
+        return s
+    except OSError:
+        s.close()
+        raise
+
+
+def alive(s):
+    p = select.poll()
+    p.register(s, 0)  # POLLHUP и POLLERR приходят всегда
+    return not p.poll(0)
+
+
+def mixer(port, on):
+    for name in (RX, TX):
+        run("amixer", "-q", "-c0", "cset", f"name={name.format(port)}", "1" if on else "0", check=True)
+
+
+def on_headset():
+    return all("values=on" in run("amixer", "-c0", "cget", f"name={n.format(BT)}") for n in (RX, TX))
+
+
+class Router:
+    def __init__(self):
+        self.sco = None
+        self.card = self.profile = None
+        self.timer = 0
+        self.reset()
+
+    def reset(self):
+        self.off = False  # человек вернул звук в телефон, до конца звонка не трогаем
+        self.tries = 0
+
+    def to_headset(self):
+        dev = headset(json.loads(run("pactl", "-f", "json", "list", "cards") or "[]"))
+        if not dev:
+            return
+        self.card, addr, profile, before = dev
+        self.profile = before if before != profile else None
+        self.tries += 1
+        try:
+            if self.profile:  # гасит музыку и согласует CVSD
+                run("pactl", "set-card-profile", self.card, profile, check=True)
+                time.sleep(1)
+            self.sco = open_sco(addr)
+            mixer(BT, True)
+            time.sleep(0.4)  # ядро пересоздаёт путь через 100 мс, старый порт пока открыт
+            mixer(PHONE, False)
+            print("звук в гарнитуре", flush=True)
+        except (OSError, subprocess.SubprocessError) as e:
+            print(f"гарнитура не взяла звук: {e}", flush=True)
+            self.to_phone()
+
+    def to_phone(self):
+        try:
+            mixer(PHONE, True)
+            time.sleep(0.4)
+            mixer(BT, False)
+        except subprocess.SubprocessError as e:
+            print(f"микшер: {e}", flush=True)
+        if self.sco:
+            self.sco.close()
+            self.sco = None
+            print("звук в телефоне", flush=True)
+        if self.profile:
+            run("pactl", "set-card-profile", self.card, self.profile)
+            self.profile = None
+
+    def tick(self):
+        call, sound = talking(run("mmcli", "-m", "any", "--voice-list-calls"))
+        if not call:
+            if self.sco:
+                self.to_phone()
+            self.reset()
+            self.timer = 0
+            return False
+        if self.sco and not alive(self.sco):
+            # кнопка «в телефон» на гарнитуре, выключена или далеко
+            self.off = True
+        if self.sco and self.off:
+            self.to_phone()
+        elif self.sco and not on_headset():
+            # профиль Voice Call включился позже нас и вернул свои порты
+            mixer(BT, True)
+            time.sleep(0.4)
+            mixer(PHONE, False)
+        elif not self.sco and sound and not self.off and self.tries < 3:
+            self.to_headset()
+        return True
+
+    def toggle(self):
+        if self.timer:
+            self.off, self.tries = bool(self.sco), 0
+            self.tick()
+        return True
+
+
+def service():
+    import signal
+    from gi.repository import Gio, GLib
+
+    r = Router()
+    loop = GLib.MainLoop()
+
+    def tick():
+        try:
+            return r.tick()
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            print(f"сбой: {e}", flush=True)
+            return True
+
+    def wake(*_):
+        if not r.timer:
+            r.timer = GLib.timeout_add(2000, tick)
+
+    bus = Gio.bus_get_sync(Gio.BusType.SYSTEM)
+    for iface, sig in ((MM + ".Modem.Voice", "CallAdded"), (MM + ".Call", "StateChanged")):
+        bus.signal_subscribe(MM, iface, sig, None, None, Gio.DBusSignalFlags.NONE, wake)
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, r.toggle)
+    for s in (signal.SIGTERM, signal.SIGINT):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, s, loop.quit)
+    wake()  # звонок мог начаться раньше
+    loop.run()
+    if r.sco:
+        r.to_phone()
 
 
 def selftest():
-    assert headset([{"type": "PipeWire:Interface:Device", "id": 5, "info": {"props": {
-        "device.api": "bluez5", "device.name": "bluez_card.X"}}}]) == (5, "bluez_card.X")
-    assert headset([{"type": "PipeWire:Interface:Node", "id": 1, "info": None}]) is None
-    assert call_active("    /org/freedesktop/ModemManager1/Call/1 outgoing (active)")
-    assert not call_active("    /org/freedesktop/ModemManager1/Call/1 outgoing (terminated)")
-    assert not call_active("No calls were found")
+    line = "    /org/freedesktop/ModemManager1/Call/1 outgoing ({})\n"
+    assert talking(line.format("active")) == (True, True)
+    assert talking(line.format("ringing-in")) == (True, False)
+    assert talking(line.format("terminated")) == (False, False)
+    assert talking(line.format("terminated") + line.format("dialing")) == (True, True)
+    assert talking("No calls were found\n") == (False, False)
+    card = lambda *p: {"name": "bluez_card.X", "active_profile": "a2dp-sink", "profiles": dict.fromkeys(p),
+                       "properties": {"api.bluez5.address": "00:00:00:00:00:00"}}
+    assert headset([card("a2dp-sink", "headset-head-unit", "headset-head-unit-cvsd")])[2] == "headset-head-unit-cvsd"
+    assert headset([card("a2dp-sink", "headset-head-unit")])[2:] == ("headset-head-unit", "a2dp-sink")
+    assert headset([card("a2dp-sink")]) is None
+    assert headset([{"name": "alsa", "properties": {}, "profiles": {"headset-head-unit": 0}}]) is None
+    assert len(CODEC) == 8
+
+    # ход звонка без железа: гарнитура берёт звук, затем кнопка возвращает его в телефон
+    g, log = globals(), []
+    listing = [line.format("active")]
+    cards = [card("a2dp-sink", "headset-head-unit")]
+    g["run"] = lambda *c, check=False: (listing[0] if c[0] == "mmcli" else json.dumps(cards) if "list" in c
+                                        else log.append(c[-1]) if c[0] == "pactl" else "values=on")
+    g["mixer"] = lambda port, on: log.append((port, on))
+    g["open_sco"] = lambda addr: open(os.devnull)
+    up = [True]
+    g["alive"] = lambda s: up[0]
+    g["time"] = type("T", (), {"sleep": staticmethod(lambda s: None)})
+    r = Router()
+    assert r.tick() and r.sco
+    assert log == ["headset-head-unit", (BT, True), (PHONE, False)]
+    log.clear(); up[0] = False
+    assert r.tick() and not r.sco and r.off
+    assert log == [(PHONE, True), (BT, False), "a2dp-sink"]
+    assert r.tick() and not r.sco  # сам обратно не лезет
+    listing[0] = "No calls were found\n"
+    assert not r.tick() and not r.off
 
 
 if __name__ == "__main__":
-    selftest() if sys.argv[1:] == ["--selftest"] else main()
+    if sys.argv[1:] == ["--selftest"]:
+        selftest()
+    elif sys.argv[1:] == ["toggle"]:
+        sys.exit(subprocess.call(["systemctl", "--user", "kill", "-s", "USR1", "bt-call.service"]))
+    else:
+        service()

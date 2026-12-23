@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Call audio: headset or phone
+Name[ru]=Звонок: гарнитура или телефон
+Comment=Switch call audio between the Bluetooth headset and the phone
+Comment[ru]=Во время звонка переключает звук между Bluetooth-гарнитурой и телефоном
+Exec=/usr/local/bin/bt-call toggle
+Icon=audio-headset-bluetooth
+Categories=AudioVideo;Audio;
