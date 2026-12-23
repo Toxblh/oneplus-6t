@@ -230,8 +230,11 @@ static void icp_mem_free(struct icp *icp, struct icp_mem *m)
 	memset(m, 0, sizeof(*m));
 }
 
-/* Coherent memory that is also visible at a fixed address, where the firmware wants it */
-static int icp_mem_alloc(struct icp *icp, struct icp_mem *m, u32 iova, size_t size)
+/*
+ * Coherent memory that is also visible at a fixed address, where the firmware wants it. Code needs
+ * IOMMU_PRIV: the A5 fetches it privileged, which a page writable by all does not allow.
+ */
+static int icp_mem_alloc(struct icp *icp, struct icp_mem *m, u32 iova, size_t size, int prot)
 {
 	struct sg_table sgt;
 	ssize_t n;
@@ -244,7 +247,7 @@ static int icp_mem_alloc(struct icp *icp, struct icp_mem *m, u32 iova, size_t si
 	m->iova = iova;
 	ret = dma_get_sgtable(icp->dev, &sgt, m->va, m->dma, size);
 	if (!ret) {
-		n = iommu_map_sgtable(icp->iommu, iova, &sgt, IOMMU_READ | IOMMU_WRITE);
+		n = iommu_map_sgtable(icp->iommu, iova, &sgt, IOMMU_READ | IOMMU_WRITE | prot);
 		sg_free_table(&sgt);
 		if (n > 0)
 			m->mapped = n;
@@ -273,7 +276,8 @@ static int icp_map_reserved(struct icp *icp)
 	if (IS_ERR(icp->fw.va))
 		return PTR_ERR(icp->fw.va);
 	icp->fw_reserved = true;
-	ret = iommu_map(icp->iommu, IOVA_FW, res.start, FW_SIZE, IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
+	ret = iommu_map(icp->iommu, IOVA_FW, res.start, FW_SIZE,
+			IOMMU_READ | IOMMU_WRITE | IOMMU_PRIV, GFP_KERNEL);
 	if (!ret)
 		icp->fw.mapped = FW_SIZE;
 	return ret;
@@ -296,14 +300,15 @@ static int icp_map_all(struct icp *icp)
 {
 	int ret;
 
-	ret = fw_in_ram ? icp_mem_alloc(icp, &icp->fw, IOVA_FW, FW_SIZE) : icp_map_reserved(icp);
-	ret = ret ?: icp_mem_alloc(icp, &icp->shared, IOVA_SHARED, SH_SIZE);
-	ret = ret ?: icp_mem_alloc(icp, &icp->heap, IOVA_HEAP, SZ_1M);
+	ret = fw_in_ram ? icp_mem_alloc(icp, &icp->fw, IOVA_FW, FW_SIZE, IOMMU_PRIV) :
+		        icp_map_reserved(icp);
+	ret = ret ?: icp_mem_alloc(icp, &icp->shared, IOVA_SHARED, SH_SIZE, 0);
+	ret = ret ?: icp_mem_alloc(icp, &icp->heap, IOVA_HEAP, SZ_1M, 0);
 	/*
 	 * Qualcomm maps the trace unit (QDSS) here. Its clocks may be off, and an access would hang the
 	 * bus, so the firmware gets plain memory instead.
 	 */
-	ret = ret ?: icp_mem_alloc(icp, &icp->qdss, IOVA_QDSS, SZ_1M);
+	ret = ret ?: icp_mem_alloc(icp, &icp->qdss, IOVA_QDSS, SZ_1M, 0);
 	if (ret)
 		icp_unmap_all(icp);
 	return ret;
