@@ -29,6 +29,7 @@
 | `kernel/0065` | подсветка не шлёт команды погашенной панели (зависания экрана) | не собран, войдёт в op6t2 |
 | `crashlog/` | ramoops, зависания, падения модема: сохранить причину и собрать сводку | готово, на телефоне не проверено; патчи 0080-0085 войдут в op6t2 |
 | `minor/` | постоянный MAC Wi-Fi и разбор мелочей | MAC проверен перезагрузкой |
+| `system/` | сжатая подкачка (пакет `zram-generator`, `zram-generator.conf` → `/etc/systemd/`, `90-zram.conf` → `/etc/sysctl.d/`), кнопка питания | подкачка 3,7 ГБ работает, перезагрузкой не проверена |
 | `iio-sensor-proxy/`, `libssc/` | датчики через SSC, компас; `ssc.conf` → `/etc/systemd/system/iio-sensor-proxy.service.d/`, `81-*.rules` → `/etc/udev/rules.d/` | установлено |
 | `GPSTestLinux/`, `gallery-ppp/`, `luch-linux/` | правки приложений | установлено |
 | `gnss-unlock.service` | разблокировка GNSS после загрузки | см. файл |
