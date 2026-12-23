@@ -1,0 +1,20 @@
+media: venus: vdec: reckon with 60 frames a second by default
+
+The clock follows inst->fps, 30 unless the client calls S_PARM, and GStreamer
+does not. On SDM845 a 1080p60 film was decoded at 100 MHz: 59 frames a second
+flat out and frames dropped in playback. With 60 declared the clock is 200 MHz
+and the speed 111. Measured by calling S_PARM from a preloaded library; the
+patch itself is built, not booted.
+
+--- a/drivers/media/platform/qcom/venus/vdec.c
++++ b/drivers/media/platform/qcom/venus/vdec.c
+@@ -1668,7 +1668,8 @@
+ 	inst->fw_min_cnt = 8;
+ 	inst->out_width = frame_width_min(inst);
+ 	inst->out_height = frame_height_min(inst);
+-	inst->fps = 30;
++	/* clients rarely tell the rate; at 30 a 1080p60 film gets a clock for 56 */
++	inst->fps = 60;
+ 	inst->timeperframe.numerator = 1;
+ 	inst->timeperframe.denominator = 30;
+ 	inst->opb_buftype = HFI_BUFFER_OUTPUT;

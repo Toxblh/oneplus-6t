@@ -26,7 +26,7 @@ index 1b13105..bbc1159 100644
      for (auto &m : capture_) {
          m->stride = fmt.fmt.pix_mp.plane_fmt[0].bytesperline;
 diff --git a/src/encoder.cpp b/src/encoder.cpp
-index c78ff5c..98a5fba 100644
+index c78ff5c..1329246 100644
 --- a/src/encoder.cpp
 +++ b/src/encoder.cpp
 @@ -218,7 +218,7 @@ std::string find_encoder_device() {
@@ -62,9 +62,12 @@ index c78ff5c..98a5fba 100644
      }
      // Iris sizes coded buffers differently when rate control is disabled.
      // Refresh CAPTURE after controls, before allocating either queue.
-@@ -716,6 +722,8 @@ Encoder::Encoder(const std::string &device, unsigned width, unsigned height, VAP
+@@ -715,7 +721,11 @@ Encoder::Encoder(const std::string &device, unsigned width, unsigned height, VAP
+     fmt.fmt.pix_mp.width = width;
      fmt.fmt.pix_mp.height = height;
      fmt.fmt.pix_mp.pixelformat = s.hevc ? V4L2_PIX_FMT_HEVC : V4L2_PIX_FMT_H264;
++    // Venus firmware wants a byte per pixel; given less it returns nothing or faults the IOMMU.
++    fmt.fmt.pix_mp.plane_fmt[0].sizeimage = ((width + 31) & ~31u) * ((height + 31) & ~31u);
      checked(e.fd, VIDIOC_S_FMT, &fmt, "encoder refresh CAPTURE format");
 +    // On Venus every S_FMT resets the visible size to the aligned one (1080 -> 1088).
 +    checked(e.fd, VIDIOC_S_SELECTION, &crop, "encoder S_SELECTION");

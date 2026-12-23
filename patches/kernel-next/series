@@ -213,3 +213,4 @@ video/kernel/0002-venus-venc-coded-buffer-as-large-as-the-firmware-asks.patch
 video/kernel/0003-venus-venc-sizes-in-steps-of-two.patch
 video/kernel/0004-venus-venc-end-of-stream-with-a-real-buffer.patch
 video/kernel/0005-venus-vdec-decoder-fixes-of-mainline.patch
+video/kernel/0006-venus-vdec-reckon-with-60-frames-a-second.patch

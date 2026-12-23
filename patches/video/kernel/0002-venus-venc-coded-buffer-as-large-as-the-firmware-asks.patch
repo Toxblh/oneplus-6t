@@ -1,0 +1,55 @@
+media: venus: venc: give coded buffers the size the firmware asks for
+
+venus_helper_get_framesz() reckons 3/4 of a byte per pixel, the HFI 4xx
+firmware asks for a whole one (HFI_BUFFER_OUTPUT in its buffer requirements)
+and the driver never looked. Measured on SDM845, firmware VIDEO.VE.5.2-00050:
+one page below the request at 1920x1080 or 2560x1440 the encoder takes frames
+and returns none; at the request it works. A client that left the size to the
+driver at 3840x2160 (6266880 bytes instead of 8294400) got an IOMMU write
+fault and lost the core until the next boot; asking for the full size cured it.
+GStreamer escaped it because it asks for width * height itself.
+
+Take the size from the firmware, as the vendor's driver does.
+
+--- a/drivers/media/platform/qcom/venus/venc.c
++++ b/drivers/media/platform/qcom/venus/venc.c
+@@ -215,6 +215,9 @@
+ 	sizeimage = venus_helper_get_framesz(pixmp->pixelformat,
+ 					     pixmp->width,
+ 					     pixmp->height);
++	/* the firmware asks for a byte per pixel, see venc_queue_setup() */
++	if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
++		sizeimage = max(sizeimage, pixmp->width * pixmp->height);
+ 	pfmt[0].sizeimage = max(ALIGN(pfmt[0].sizeimage, SZ_4K), sizeimage);
+ 
+ 	if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
+@@ -1085,6 +1088,7 @@
+ {
+ 	struct venus_inst *inst = vb2_get_drv_priv(q);
+ 	struct venus_core *core = inst->core;
++	struct hfi_buffer_requirements bufreq;
+ 	unsigned int num, min = 4;
+ 	int ret;
+ 
+@@ -1154,10 +1158,20 @@
+ 		*num_planes = inst->fmt_cap->num_planes;
+ 		*num_buffers = max(*num_buffers, min);
+ 		inst->num_output_bufs = *num_buffers;
++
++		/*
++		 * Given a coded buffer smaller than it asked for, the firmware
++		 * never returns a frame, and at 3840x2160 it faults the
++		 * IOMMU.
++		 */
++		ret = venus_helper_get_bufreq(inst, HFI_BUFFER_OUTPUT, &bufreq);
++		if (ret)
++			break;
++
+ 		sizes[0] = venus_helper_get_framesz(inst->fmt_cap->pixfmt,
+ 						    inst->width,
+ 						    inst->height);
+-		sizes[0] = max(sizes[0], inst->output_buf_size);
++		sizes[0] = max3(sizes[0], inst->output_buf_size, ALIGN(bufreq.size, SZ_4K));
+ 		inst->output_buf_size = sizes[0];
+ 		break;
+ 	default:

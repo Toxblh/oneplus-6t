@@ -1,0 +1,53 @@
+media: venus: venc: end the stream with a real buffer
+
+venus_helper_eos_addr() of this tree returns 0 on HFI 4xx, which the decoder
+takes, but pkt_session_etb_encoder() refuses a zero address: V4L2_ENC_CMD_STOP
+fails with EINVAL and the last frames never leave the encoder. The poison
+address of mainline is no way out, this firmware reads it. Send an empty
+mapped page, as the vendor's driver does. Only for the ALT kernel 7.1 with the
+"venus_eos_addr" patch.
+
+--- a/drivers/media/platform/qcom/venus/venc.c
++++ b/drivers/media/platform/qcom/venus/venc.c
+@@ -553,7 +553,8 @@
+ 
+ 		fdata.buffer_type = HFI_BUFFER_INPUT;
+ 		fdata.flags |= HFI_BUFFERFLAG_EOS;
+-		fdata.device_addr = venus_helper_eos_addr(inst->core);
++		fdata.device_addr = inst->core->eos_da;
++		fdata.alloc_len = SZ_4K;
+ 
+ 		ret = hfi_session_process_buf(inst, &fdata);
+ 
+--- a/drivers/media/platform/qcom/venus/core.c
++++ b/drivers/media/platform/qcom/venus/core.c
+@@ -430,6 +430,11 @@
+ 
+ 	dma_set_max_seg_size(dev, UINT_MAX);
+ 
++	if (!dmam_alloc_coherent(dev, SZ_4K, &core->eos_da, GFP_KERNEL)) {
++		ret = -ENOMEM;
++		goto err_core_put;
++	}
++
+ 	INIT_LIST_HEAD(&core->instances);
+ 	mutex_init(&core->lock);
+ 	INIT_DELAYED_WORK(&core->work, venus_sys_error_handler);
+--- a/drivers/media/platform/qcom/venus/core.h
++++ b/drivers/media/platform/qcom/venus/core.h
+@@ -185,6 +185,7 @@
+  * @dump_core:	a flag indicating that a core dump is required
+  * @ocs:	OF changeset pointer
+  * @hwmode_dev:	a flag indicating that HW_CTRL_TRIGGER is used in clock driver
++ * @eos_da:	an empty page, the address of the encoder's end of stream marker
+  */
+ struct venus_core {
+ 	void __iomem *base;
+@@ -245,6 +246,7 @@
+ 	unsigned long dump_core;
+ 	struct of_changeset *ocs;
+ 	bool hwmode_dev;
++	dma_addr_t eos_da;
+ };
+ 
+ struct vdec_controls {

@@ -1,62 +1,57 @@
 # Аппаратное видео (venus) на OnePlus 6T
 
-venus это stateful V4L2 M2M: `/dev/video12` кодер (H.264, HEVC, VP8), `/dev/video13` декодер
-(H.264, HEVC, VP8, VP9, MPEG-2). Ядро менять не понадобилось.
+venus это stateful V4L2 M2M. Кодер: H.264, HEVC, VP8. Декодер: H.264, HEVC, VP8, VP9, MPEG-2.
+Номера `/dev/video12` и `13` меняются между загрузками: узел искать по имени, `/sys/class/video4linux/*/name`.
+Замеры 23.12.2026 на ядре op6t2 с патчами `kernel/0001-0005`. Что в патчах и почему падало 4K: `kernel/README.md`.
 
-**Состояние на 23.12.2026: работа прервана, телефон забрали.** Замеров скорости, качества и ЦП ещё нет.
+## Декодер
+Кадры совпали с программным декодером: H.264 и HEVC 1080p30/60, VP9 1080p30 (`test-dec.py`), VP8 1080p30 (`ffmpeg vp8_v4l2m2m`),
+HEVC 10 бит и VP9 профиль 2 (через VA-API). ЦП 11-15 % против 100-420 % у программного.
 
-## Что есть
-- GStreamer: у `v4l2*dec/enc` ранг 257, у программных 256, у VP9 и HEVC так же [проверено `gst-inspect`].
-  Менять ранги не нужно. Берут ли их проигрыватели на деле, не проверено.
-- `0001-qcom-va-driver-venus-sdm845.patch`: VA-API для venus. Основа nyanmisaka/libva-v4l2-qcom
-  (драйвер для Iris, тот же stateful API). Venus сам умеет выдавать кадры в порядке декодирования.
-  Декодер потребовал узнавания `qcom-venus` и запаса в 32 буфера. Кодер: нет `PREPEND_SPSPPS_TO_IDR`,
-  `S_PARM` только на OUTPUT, обрезку надо задавать после последнего `S_FMT` (иначе 1088 строк вместо 1080).
-  - [проверено] декодерная часть собрана на телефоне, `vainfo` показывает H.264, HEVC Main/Main10, VP9 0/2
-    (декодирование) и H.264, HEVC Main (кодирование).
-  - [не проверено] ни одного кадра через VA-API ещё не прошло; правки кодера проверены только компилятором.
+Скорость 1080p около 56 к/с, поэтому 1080p60 теряет кадры: драйвер считает поток 30-кадровым и держит 100 МГц.
+С заявленными 60 к/с: 200 МГц, 111 к/с, 274 кадра показаны, 0 потеряно. Лечит `kernel/0006`.
 
-Другие прослойки: `super617/venus-vaapi-driver` (SM8150, то же поколение HFI 4xx) умеет только H.264,
-это запасной вариант. `libva-v4l2-request` работает только со stateless.
+## VA-API
+`0001-qcom-va-driver-venus-sdm845.patch` поверх nyanmisaka/libva-v4l2-qcom, коммит 38b59e5. Нужен Firefox, Chromium, mpv.
+Поставлен как `/usr/lib64/dri/msm_drv_video.so`. Декодирование H.264, HEVC, HEVC10, VP9, VP9 10 бит совпало (`test-va.sh`);
+mpv с `--hwdec=vaapi-copy` открывает venus. Браузеры не проверены. Кодирование через VA-API идёт, но битрейт не держит
+и SSIM 0,89-0,96: для записи брать V4L2 напрямую.
 
-## Кому что нужно
-| программа | путь | откуда известно |
+    PKG_CONFIG_PATH=~/agent-video/dev/usr/lib64/pkgconfig meson setup build --prefix=/usr -Dlibdir=lib64 \
+      -Dcdsp_vpp=disabled -Dvulkan_vpp=disabled -Dgpu_copy=enabled -Dv4l2_symlink=false && ninja -j4 -C build
+    sudo install -m755 build/qcom_drv_video.so /usr/lib64/dri/msm_drv_video.so    # откат: sudo rm этот файл
+
+`libgbm-devel` через apt не ставить: тянет обновление mesa, поэтому заголовок взят из пакета вручную.
+
+## Кодер: скорость (`venc-test.c`, без камеры и GPU)
+| сеанс | ядер | частота | H.264 | HEVC |
+|---|---|---|---|---|
+| 1080p, заявлено 60 | 1 | 404 МГц | 142 к/с | |
+| 1080p, заявлено 90 | 1 | 533 | 187 | |
+| 1080p240 | маска 2 | 533 | 188 | 202 |
+| 4K30 | 1 | 404 | 37 | |
+| 4K60 | маска 2 | 533 | 49 | 52 |
+| два по 1080p90 | 2 | 533 | 2 x 187 | |
+| два по 4K30 | 2 | 404 | 2 x 37 | |
+
+Один сеанс на двух ядрах не быстрее, чем на одном. Два сеанса складываются, если второй начат позже первого
+(пауза 0,4 с): начатые разом могут попасть на одно ядро. Значит, 4K60 и 1080p240 возможны двумя сеансами, группы кадров (GOP)
+через одну, каждая с IDR. Склейка таких потоков в один файл не проверена.
+
+## Кодер: качество (1080p, 90 кадров синтетики, VBR, PSNR / SSIM)
+| | H.264 | HEVC |
 |---|---|---|
-| Livi, Showtime, Clapper | GStreamer `v4l2*dec` | ранги; фактом не проверено |
-| Firefox 162 | сначала VA-API, затем `*_v4l2m2m` из ffmpeg | строки в `libxul.so`, Mozilla bug 1833354 |
-| Chromium 156 (ALT) | только VA-API: декодера V4L2 stateful в сборке не видно | строки в исполняемом файле |
-| mpv | `--hwdec=vaapi` или `v4l2m2m-copy` | не проверено |
+| 30 к/с, 8 Мбит/с | 37,95 / 0,9794 | 39,78 / 0,9856 |
+| 30 к/с, 16 | 42,58 / 0,9907 | 43,47 / 0,9918 |
+| 60 к/с, 12 | 36,08 / 0,9703 | 38,56 / 0,9822 |
+| 60 к/с, 25 | 40,96 / 0,9879 | 42,06 / 0,9900 |
 
-Без VA-API Chromium на телефоне остаётся с программным декодированием, хотя флаги в `/etc/chromium/default` есть.
+HEVC лучше на 0,9-2,5 дБ и не медленнее. CBR при 8 Мбит/с на 0,3 дБ хуже VBR. CQ драйвер не принимает (ERANGE).
+B-кадры (`bf=1 gop=31`) прошивка отвергает ошибкой сеанса 100e; видеоядро остаётся живо.
 
-## Продолжить на телефоне
-Образцы, сборка и gbm-заголовок лежат в `~/agent-video/`. Каждый шаг до 3 минут, под `flock /tmp/op6t.lock`.
-0. `sudo apt-get install ffprobe` (один пакет, нужен test-enc.sh).
-1. Скопировать `test-*` в `~/agent-video`, обновить `qcom-va` этим патчем, собрать (под `/tmp/op6t-build.lock`):
-   `PKG_CONFIG_PATH=~/agent-video/dev/usr/lib64/pkgconfig meson setup build --prefix=/usr -Dlibdir=lib64
-   -Dcdsp_vpp=disabled -Dvulkan_vpp=disabled -Dgpu_copy=enabled -Dv4l2_symlink=false && ninja -j4 -C build`
-2. `python3 test-dec.py samples/*`: суммы кадров аппаратного и программного декодера, скорость, ЦП.
-3. `bash test-enc.sh samples/h264-1080p60.mp4` (и 2160p30): SSIM, число кадров, высота 1080.
-4. `LIBVA_DRIVERS_PATH=$PWD/qcom-va/build LIBVA_DRIVER_NAME=qcom bash test-va.sh samples/h264* samples/hevc* samples/vp9*`
-5. Только если 4 совпало: `sudo install -m755 qcom-va/build/qcom_drv_video.so /usr/lib64/dri/msm_drv_video.so`.
-   Откат: удалить этот файл.
-6. `bash test-who.sh 5 livi файл` и то же для showtime, clapper, firefox, chromium: кто открыл `video13`.
-   Включает экран и звук, нужен человек.
+## Инструменты
+`make-samples.sh` образцы, `test-dec.py`, `test-enc.sh`, `test-va.sh`, `test-who.sh` (кто открыл декодер), `venc-test.c` (кодер напрямую),
+`probe.sh` (что драйвер отдаёт прошивке). На телефоне они и образцы лежат в `~/agent-video`.
 
-`libgbm-devel` через apt не ставить отдельно: тянет обновление mesa. Поэтому заголовок взят из пакета вручную.
-
-## Запись видео для camera-ppp (по коду, не запускалось)
-Конвейер: RAW с CAMSS (dmabuf) → дебайер, цвет и стабилизация шейдером → рисование в dmabuf входа кодера (NV12)
-→ `/dev/video12` → `h264parse`/`h265parse` → `mp4mux`. Это уже устройство `src/video.c`, отличия venus от Hantro:
-- узел ищется по имени `enc-h264`, а у venus оно `qcom-venus-encoder`;
-- вход выровнен: шаг строки 128, высота 32. Для 1080p цветность начинается с `stride * 1088`, а в коде `stride * FH`;
-- нужен `VIDIOC_S_SELECTION` (OUTPUT, CROP, 1920x1080) после последнего `S_FMT`, иначе в кадре 1088 строк;
-- `PREPEND_SPSPPS_TO_IDR` нет, заголовки повторяет `HEADER_MODE_JOINED_WITH_1ST_FRAME` (стоит по умолчанию);
-- HEVC: `V4L2_PIX_FMT_HEVC` на CAPTURE и `h265parse`; B-кадры не включать;
-- вход кодера только NV12, 8 бит.
-Готового NV12 от камеры нет: ISP в CAMSS не используется, дебайер целиком на GPU. Предел записи, вероятно,
-задаст он, а не кодер (в драйвере предел 4096x2160 при 90 к/с на все потоки). Не измерено.
-
-## Поставлено на телефон для проверок
-`ffmpeg libavdevice63 libcdio-paranoia libva-utils mpv libXScrnSaver libXpresent libluajit libmujs1 libsixel1 showtime
-clapper libclapper libmicrodns`. Откат: `apt-get remove` по этому списку. Плюс каталог `~/agent-video`.
+Для проверок на телефон ставились `ffmpeg libavdevice63 libcdio-paranoia libva-utils mpv libXScrnSaver libXpresent libluajit libmujs1
+libsixel1 showtime clapper libclapper libmicrodns`. Откат: `apt-get remove` по списку.
