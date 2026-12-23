@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Screen Recorder
+Name[ru]=Запись экрана
+Comment=Start or stop the recording
+Comment[ru]=Начать или остановить запись
+Exec=op6t-screenrec
+Icon=media-record-symbolic
+Categories=Utility;
+X-Purism-FormFactor=Workstation;Mobile;

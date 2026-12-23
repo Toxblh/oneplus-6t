@@ -1,0 +1,19 @@
+#!/bin/sh
+# op6t-dnd 23:00 07:30   "Do not disturb" every day between these times
+# op6t-dnd off           no schedule
+# The switch is the one of the shell: org.gnome.desktop.notifications show-banners.
+set -e
+d=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
+if [ "$1" = off ]; then
+	systemctl --user disable --now op6t-dnd-on.timer op6t-dnd-off.timer
+	rm -f "$d"/op6t-dnd-on.* "$d"/op6t-dnd-off.*; systemctl --user daemon-reload; exit
+fi
+[ $# = 2 ] || { sed -n '2,3s/^# //p' "$0"; exit 2; }
+for t in "$1" "$2"; do systemd-analyze calendar "*-*-* $t" >/dev/null; done
+unit() { # name, time, show-banners
+	printf '[Service]\nType=oneshot\nExecStart=/usr/bin/gsettings set org.gnome.desktop.notifications show-banners %s\n' "$3" >"$d/op6t-dnd-$1.service"
+	printf '[Timer]\nOnCalendar=*-*-* %s\n[Install]\nWantedBy=timers.target\n' "$2" >"$d/op6t-dnd-$1.timer"
+}
+mkdir -p "$d"; unit on "$1" false; unit off "$2" true
+systemctl --user daemon-reload; systemctl --user enable op6t-dnd-on.timer op6t-dnd-off.timer
+systemctl --user restart op6t-dnd-on.timer op6t-dnd-off.timer

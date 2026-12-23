@@ -1,0 +1,171 @@
+diff --git a/data/meson.build b/data/meson.build
+index 69f137b..bc9c8c9 100644
+--- a/data/meson.build
++++ b/data/meson.build
+@@ -22,6 +22,11 @@ resources = gnome.compile_resources('org.gnome.clocks', resource_files,
+   source_dir: meson.current_build_dir(),
+ )
+ 
++install_data(
++  'org.gnome.clocks-autostart.desktop',
++  install_dir: get_option('sysconfdir') / 'xdg' / 'autostart',
++)
++
+ desktop_conf = configuration_data()
+ desktop_conf.set('icon', app_id)
+ desktop_file = i18n.merge_file(
+diff --git a/data/org.gnome.clocks-autostart.desktop b/data/org.gnome.clocks-autostart.desktop
+new file mode 100644
+index 0000000..74dc2eb
+--- /dev/null
++++ b/data/org.gnome.clocks-autostart.desktop
+@@ -0,0 +1,6 @@
++[Desktop Entry]
++Type=Application
++Name=Clocks alarms
++Comment=Keep the alarms after a reboot; leaves at once when none is set
++Exec=gnome-clocks --gapplication-service
++NoDisplay=true
+diff --git a/src/alarm-item.vala b/src/alarm-item.vala
+index e945186..5dda4cc 100644
+--- a/src/alarm-item.vala
++++ b/src/alarm-item.vala
+@@ -211,7 +211,7 @@ private class Item : Object, ContentItem {
+         bell = new Utils.Bell (sound_file);
+         notification = new GLib.Notification (_("Alarm"));
+         notification.set_body (name);
+-        notification.set_priority (HIGH);
++        notification.set_priority (URGENT);
+         notification.add_button (_("Stop"), "app.stop-alarm::".concat (id));
+         notification.add_button (_("Snooze"), "app.snooze-alarm::".concat (id));
+     }
+diff --git a/src/application.vala b/src/application.vala
+index 6cbb1a3..45a8a7b 100644
+--- a/src/application.vala
++++ b/src/application.vala
+@@ -106,6 +106,11 @@ public class Application : Adw.Application {
+         if ((get_flags () & ApplicationFlags.IS_SERVICE) != 0)
+             set_inactivity_timeout (10000);
+ 
++        // Alarms ring only while the window exists, it does not have to be shown.
++        // With the autostart file this keeps them alive after a reboot.
++        if (((get_flags () & ApplicationFlags.IS_SERVICE) != 0) && has_active_alarms ())
++            ensure_window ();
++
+         set_accels_for_action ("win.new", { "<Control>n" });
+         set_accels_for_action ("win.help", { "F1" });
+         set_accels_for_action ("window.close", { "<Control>w" });
+@@ -114,6 +119,15 @@ public class Application : Adw.Application {
+         set_accels_for_action ("win.navigate-forward", { "<Control><Alt>Page_Down" });
+     }
+ 
++    private static bool has_active_alarms () {
++        var alarms = new GLib.Settings ("org.gnome.clocks").get_value ("alarms");
++        for (size_t i = 0; i < alarms.n_children (); i++) {
++            if (alarms.get_child_value (i).lookup_value ("ring_time", null) != null)
++                return true;
++        }
++        return false;
++    }
++
+     protected override int handle_local_options (GLib.VariantDict options) {
+         if (options.contains ("version")) {
+             print ("%s %s\n", (string) Environment.get_application_name (), Config.VERSION);
+diff --git a/src/timer-face.vala b/src/timer-face.vala
+index 0f44d10..608e684 100644
+--- a/src/timer-face.vala
++++ b/src/timer-face.vala
+@@ -76,7 +76,7 @@ public class Face : Adw.Bin, Clocks.Clock {
+         bell = new Utils.Bell (GLib.File.new_for_uri ("resource:///org/gnome/clocks/sounds/complete.oga"));
+         notification = new GLib.Notification (_("Time is up!"));
+         notification.set_body (_("Timer countdown finished"));
+-        notification.set_priority (HIGH);
++        notification.set_priority (URGENT);
+ 
+         timer_bin.child = timer_setup;
+         stack.set_visible_child_name ("empty");
+diff --git a/src/timer-item.vala b/src/timer-item.vala
+index 372ebcc..d054813 100644
+--- a/src/timer-item.vala
++++ b/src/timer-item.vala
+@@ -38,6 +38,14 @@ public class Item : Object, ContentItem {
+ 
+             _state = value;
+             update_state ();
++
++#if HAVE_WAKED
++            if (value == State.RUNNING) {
++                Waked.get_default ().update_timer.begin (id, new GLib.DateTime.now_utc ().add_seconds (span));
++            } else {
++                Waked.get_default ().remove_timer.begin (id);
++            }
++#endif
+         }
+     }
+ 
+@@ -47,7 +55,9 @@ public class Item : Object, ContentItem {
+     public int seconds { get; construct; }
+ 
+     private double span;
+-    private GLib.Timer timer;
++    private string id = GLib.DBus.generate_guid ();
++    // By the wall clock: the monotonic one stands still while the device sleeps
++    private int64 started;
+     private uint timeout_id;
+     private int stored_hour;
+     private int stored_minute;
+@@ -58,10 +68,13 @@ public class Item : Object, ContentItem {
+     public signal void countdown_updated (int hours, int minutes, int seconds);
+ 
+     construct {
+-        timer = new GLib.Timer ();
+         update_state ();
+     }
+ 
++    private double elapsed_seconds () {
++        return (GLib.get_real_time () - started) / 1000000.0;
++    }
++
+     private int get_total_seconds () {
+         return hours * 3600 + minutes * 60 + seconds;
+     }
+@@ -108,6 +121,11 @@ public class Item : Object, ContentItem {
+     }
+ 
+     ~Item () {
++#if HAVE_WAKED
++        if (_state == State.RUNNING) {
++            Waked.get_default ().remove_timer.begin (id);
++        }
++#endif
+         if (timeout_id != 0) {
+             Source.remove (timeout_id);
+             timeout_id = 0;
+@@ -126,16 +144,14 @@ public class Item : Object, ContentItem {
+             stored_minute = minutes;
+             stored_second = seconds;
+             span = get_total_seconds ();
+-            timer.reset ();
+             countdown_updated (stored_hour, stored_minute, stored_second);
+             break;
+         case State.PAUSED:
+-            span -= timer.elapsed ();
+-            timer.stop ();
++            span -= elapsed_seconds ();
+             break;
+         case State.RUNNING:
+             timeout_id = GLib.Timeout.add (100, tick_cb);
+-            timer.start ();
++            started = GLib.get_real_time ();
+             countdown_updated (stored_hour, stored_minute, stored_second);
+             break;
+         }
+@@ -147,7 +163,7 @@ public class Item : Object, ContentItem {
+             return Source.REMOVE;
+         }
+ 
+-        var e = timer.elapsed ();
++        var e = elapsed_seconds ();
+         if (e >= span) {
+             timeout_id = 0;
+             state = Item.State.STOPPED;

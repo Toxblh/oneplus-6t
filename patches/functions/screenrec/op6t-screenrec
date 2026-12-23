@@ -1,0 +1,17 @@
+#!/bin/sh
+# Start the recording of the screen, or stop the one that runs.
+# The venus chip encodes through GStreamer: h264_v4l2m2m of ffmpeg crashes on the height of this screen (2340), so wf-recorder only hands over raw frames.
+pkill -INT -u "$(id -u)" -x wf-recorder && exit
+d=$(xdg-user-dir VIDEOS); f="$d/Экран $(date '+%F %H-%M-%S').mp4"; log=$XDG_RUNTIME_DIR/op6t-screenrec.log
+say() { notify-send -a "Запись экрана" "$@"; }
+say -t 2000 "Запись началась" "Чтобы остановить, откройте значок ещё раз"
+sleep 3 # let the banner leave the picture
+# wf-recorder writes its time base (90000) into the header as the frame rate
+# the driver marks the stream as limited range BT.601, so that is what it gets
+wf-recorder -y -r 30 -c rawvideo -x yuv420p -F scale=out_range=tv:out_color_matrix=bt601 -m yuv4mpegpipe -f /dev/stdout 2>"$log" |
+	{ IFS= read -r h; echo "$h" | sed 's/ F[0-9:]*/ F30:1/'; exec cat; } |
+	gst-launch-1.0 -q -e fdsrc ! y4mdec ! queue ! videoconvert ! video/x-raw,format=NV12 ! queue ! v4l2h264enc \
+		extra-controls="controls,frame_level_rate_control_enable=1,video_bitrate=8000000,video_gop_size=60" ! \
+		h264parse ! mp4mux ! filesink location="$f" >>"$log" 2>&1
+if [ "$(stat -c %s "$f" 2>/dev/null || echo 0)" -gt 1000 ]; then say "Запись сохранена" "$f"
+else rm -f "$f"; say "Запись не удалась" "$(tail -n 3 "$log")"; exit 1; fi

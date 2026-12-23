@@ -1,0 +1,53 @@
+diff --git a/src/main.cpp b/src/main.cpp
+index 79e4268..ed4cde7 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -48,22 +48,23 @@ void writeToRTC(std::uint64_t data, bool relative) {
+     }
+ }
+ 
+-std::uint64_t readFromRTC() {
+-    std::cout << "Reading from RTC: ... ";
+-    std::string line;
+-    std::ifstream rtc;
+-    rtc.open ("/sys/class/rtc/rtc0/wakealarm");
+-    rtc >> line;
+-    rtc.close();
+-    std::cout << line << "=";
++std::uint64_t readNumber(const char* path) {
+     std::uint64_t data = 0;
+-    if (line.size()) {
+-        data = std::stoul(line);
+-    }
+-    std::cout << data << std::endl;
++    std::ifstream(path) >> data;
+     return data;
+ }
+ 
++// The time of the RTC alarm by the system clock, 0 when none is set.
++// The RTC of some phones can't be set and counts from 1970.
++std::uint64_t readFromRTC() {
++    std::uint64_t alarm = readNumber("/sys/class/rtc/rtc0/wakealarm");
++    if (alarm) {
++        alarm += std::time(nullptr) - readNumber("/sys/class/rtc/rtc0/since_epoch");
++    }
++    std::cout << "Reading from RTC: " << alarm << std::endl;
++    return alarm;
++}
++
+ void rescedule()
+ {
+     std::cout << "Rescedule..." << std::endl;
+@@ -96,9 +97,11 @@ std::string registerAlarm(const std::string& id, const std::uint64_t alarmTime)
+ std::string removeAlarm(const std::string& id)
+ {
+     std::cout << "remove alarm: id=" << id << std::endl;
++    const std::uint64_t rtc = readFromRTC();
+     if ((alarmList.size())
+             && (alarmList.front().getId() == id)
+-            && (alarmList.front().getTime() == readFromRTC())) {
++            && (rtc + 2 >= alarmList.front().getTime())
++            && (alarmList.front().getTime() + 2 >= rtc)) {
+         writeToRTC(0, false);
+     }
+ 

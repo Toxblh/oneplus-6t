@@ -1,0 +1,51 @@
+#!/usr/bin/python3
+"""Local speech recognition for the stevia keyboard: the vosk-server protocol on a socket from systemd.
+
+Costs nothing while unused: the model loads with the first sound, the process leaves after IDLE seconds of silence.
+"""
+import asyncio, json, os, socket, sys, time
+
+MODEL = os.environ.get("VOSK_MODEL_PATH", "/usr/share/vosk-api/models/vosk-model-small-ru")
+IDLE = int(os.environ.get("VOSK_IDLE", 600))
+model, last = None, time.monotonic()
+
+
+def recognizer(rate):
+    global model
+    import vosk
+    vosk.SetLogLevel(-1)
+    model = model or vosk.Model(MODEL)
+    rec = vosk.KaldiRecognizer(model, rate)
+    rec.SetWords(True)  # stevia reads only the "result" list
+    return rec
+
+
+async def client(ws):
+    global last
+    rec, rate = None, 16000
+    async for msg in ws:
+        last = time.monotonic()
+        if isinstance(msg, bytes):
+            rec = rec or await asyncio.to_thread(recognizer, rate)
+            done = await asyncio.to_thread(rec.AcceptWaveform, msg)
+            await ws.send(rec.Result() if done else rec.PartialResult())
+            continue
+        cmd = json.loads(msg)
+        if "config" in cmd:
+            rate = int(cmd["config"].get("sample_rate", rate))
+        elif rec and ("reset" in cmd or "eof" in cmd):
+            await ws.send(rec.FinalResult())
+        if "eof" in cmd:
+            break
+
+
+async def main():
+    from websockets.asyncio.server import serve
+    if os.environ.get("LISTEN_FDS") != "1":
+        sys.exit("start me through op6t-vosk.socket")
+    async with serve(client, sock=socket.socket(fileno=3), ping_interval=None):
+        while (left := last + IDLE - time.monotonic()) > 0:
+            await asyncio.sleep(left)
+
+
+asyncio.run(main())

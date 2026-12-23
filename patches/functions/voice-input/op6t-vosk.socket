@@ -1,0 +1,8 @@
+[Unit]
+Description=Local speech recognition for the keyboard (starts on demand)
+
+[Socket]
+ListenStream=127.0.0.1:2700
+
+[Install]
+WantedBy=sockets.target

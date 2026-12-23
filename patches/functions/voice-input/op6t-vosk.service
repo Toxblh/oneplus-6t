@@ -1,0 +1,8 @@
+[Unit]
+Description=Local speech recognition for the keyboard
+
+[Service]
+ExecStart=/usr/local/bin/op6t-vosk
+MemoryMax=1G
+IPAddressDeny=any
+IPAddressAllow=localhost
