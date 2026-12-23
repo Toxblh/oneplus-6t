@@ -1,31 +1,23 @@
 Subject: [PATCH] Input: rmi4 - f12: wake the system on a double tap only
 
 A touchscreen left as a wakeup source wakes the system on any touch. Use the
-sensor's own gesture detection while suspended (control 20, byte 2, bit 1).
-The S3706B firmware reports single taps only, and only once told to, so pair
-them up in the driver with the limits of the vendor driver (600 ms, 100 x 120)
-and report KEY_WAKEUP. The first tap wakes the SoC, the second one comes about
-100 ms later: resume the sensor early and keep the gesture mode on until then.
+sensor's own gesture detection while suspended (control 20, byte 2, bit 1) and
+report KEY_WAKEUP when data 4 says it saw a double tap (0x03).
 
 Register use as in OnePlus synaptics_driver_s3320.c (S3706). Tested on: see
 patches/dt2w/README.md.
 ---
 --- a/drivers/input/rmi4/rmi_f12.c
 +++ b/drivers/input/rmi4/rmi_f12.c
-@@ -2,9 +2,12 @@
- /*
-  * Copyright (c) 2012-2016 Synaptics Incorporated
+@@ -4,6 +4,7 @@
   */
-+#include <linux/devm-helpers.h>
  #include <linux/input.h>
  #include <linux/input/mt.h>
 +#include <linux/pm_wakeup.h>
  #include <linux/rmi.h>
-+#include <linux/unaligned.h>
  #include "rmi_driver.h"
  #include "rmi_2d_sensor.h"
- 
-@@ -24,6 +27,24 @@ enum rmi_f12_object_type {
+@@ -24,6 +25,12 @@
  };
  
  #define F12_DATA1_BYTES_PER_OBJ			8
@@ -33,24 +25,12 @@ patches/dt2w/README.md.
 +/* Control 20, byte 2: report recognised gestures only, no finger positions */
 +#define F12_CTRL20_SIZE				3
 +#define F12_CTRL20_GESTURE_ONLY			BIT(1)
-+/* Data 4: the recognised gesture, x and y */
-+#define F12_DATA4_SIZE				5
++/* Data 4, byte 0: the recognised gesture */
 +#define F12_GESTURE_DOUBLE_TAP			0x03
-+#define F12_GESTURE_SINGLE_TAP			0x10
-+
-+/*
-+ * The S3706B firmware reports single taps only, once told to. The vendor
-+ * driver pairs them up with the same limits.
-+ */
-+#define S3706B_SINGLE_TAP_ENABLE		0x0422
-+#define S3706B_FORCE_UPDATE			0x0442
-+#define DOUBLE_TAP_MS				600
-+#define DOUBLE_TAP_DX				100
-+#define DOUBLE_TAP_DY				120
  #define RMI_F12_QUERY_RESOLUTION		29
  
  struct f12_data {
-@@ -31,6 +52,17 @@ struct f12_data {
+@@ -31,6 +38,11 @@
  	struct rmi_2d_sensor_platform_data sensor_pdata;
  	bool has_dribble;
  
@@ -58,17 +38,11 @@ patches/dt2w/README.md.
 +	u16 ctrl20_addr;
 +	u16 data4_addr;
 +	bool gesture_mode;
-+	bool single_taps;
-+	bool tap_pending;
-+	ktime_t tap_time;
-+	u16 tap_x, tap_y;
-+	struct rmi_function *fn;
-+	struct delayed_work gesture_off;
 +
  	u16 data_addr;
  
  	struct rmi_register_descriptor query_reg_desc;
-@@ -253,6 +285,102 @@ static void rmi_f12_set_hardcoded_desc(s
+@@ -253,6 +265,53 @@
  	sensor->attn_size += reg_desc->reg_size;
  }
  
@@ -92,76 +66,27 @@ patches/dt2w/README.md.
 +		return ret;
 +
 +	f12->gesture_mode = enable;
-+	f12->tap_pending = false;
-+
-+	if (f12->single_taps) {
-+		static const u8 update[] = { 0x04, 0x00 };
-+
-+		ret = rmi_write(fn->rmi_dev, S3706B_SINGLE_TAP_ENABLE, enable);
-+		if (!ret && enable)
-+			ret = rmi_write_block(fn->rmi_dev, S3706B_FORCE_UPDATE,
-+					      update, sizeof(update));
-+		if (ret)
-+			return ret;
-+	}
-+
 +	return 0;
-+}
-+
-+static void rmi_f12_gesture_off(struct work_struct *work)
-+{
-+	struct f12_data *f12 = container_of(work, struct f12_data, gesture_off.work);
-+
-+	if (rmi_f12_set_gesture_mode(f12->fn, false))
-+		dev_err(&f12->fn->dev, "Failed to leave the gesture mode\n");
-+}
-+
-+static bool rmi_f12_second_tap(struct f12_data *f12, const u8 *buf)
-+{
-+	u16 x = get_unaligned_le16(&buf[1]), y = get_unaligned_le16(&buf[3]);
-+	ktime_t now = ktime_get_boottime();
-+
-+	if (f12->tap_pending &&
-+	    ktime_ms_delta(now, f12->tap_time) <= DOUBLE_TAP_MS &&
-+	    abs(x - f12->tap_x) < DOUBLE_TAP_DX &&
-+	    abs(y - f12->tap_y) < DOUBLE_TAP_DY) {
-+		f12->tap_pending = false;
-+		return true;
-+	}
-+
-+	f12->tap_pending = true;
-+	f12->tap_time = now;
-+	f12->tap_x = x;
-+	f12->tap_y = y;
-+	return false;
 +}
 +
 +static void rmi_f12_report_gesture(struct rmi_function *fn)
 +{
 +	struct f12_data *f12 = dev_get_drvdata(&fn->dev);
-+	struct device *dev = fn->rmi_dev->xport->dev;
 +	struct input_dev *input = f12->sensor.input;
-+	u8 buf[F12_DATA4_SIZE];
++	u8 gesture;
 +	int ret;
 +
-+	ret = rmi_read_block(fn->rmi_dev, f12->data4_addr, buf, sizeof(buf));
++	ret = rmi_read(fn->rmi_dev, f12->data4_addr, &gesture);
 +	if (ret) {
 +		dev_err(&fn->dev, "Failed to read the gesture: %d\n", ret);
 +		return;
 +	}
 +
-+	dev_dbg(&fn->dev, "gesture %*ph\n", (int)sizeof(buf), buf);
-+
-+	if (buf[0] == F12_GESTURE_SINGLE_TAP && !rmi_f12_second_tap(f12, buf)) {
-+		/* Stay awake for the second one */
-+		pm_wakeup_event(dev, DOUBLE_TAP_MS);
-+		return;
-+	}
-+
-+	if (buf[0] != F12_GESTURE_SINGLE_TAP && buf[0] != F12_GESTURE_DOUBLE_TAP)
++	dev_dbg(&fn->dev, "gesture %#04x\n", gesture);
++	if (gesture != F12_GESTURE_DOUBLE_TAP)
 +		return;
 +
-+	pm_wakeup_event(dev, 0);
++	pm_wakeup_event(fn->rmi_dev->xport->dev, 0);
 +	input_report_key(input, KEY_WAKEUP, 1);
 +	input_sync(input);
 +	input_report_key(input, KEY_WAKEUP, 0);
@@ -171,7 +96,7 @@ patches/dt2w/README.md.
  static irqreturn_t rmi_f12_attention(int irq, void *ctx)
  {
  	int retval;
-@@ -263,6 +391,11 @@ static irqreturn_t rmi_f12_attention(int
+@@ -263,6 +322,11 @@
  	struct rmi_2d_sensor *sensor = &f12->sensor;
  	int valid_bytes = sensor->pkt_size;
  
@@ -183,19 +108,7 @@ patches/dt2w/README.md.
  	if (drvdata->attn_data.data) {
  		if (sensor->attn_size > drvdata->attn_data.size)
  			valid_bytes = drvdata->attn_data.size;
-@@ -446,6 +579,11 @@ static int rmi_f12_probe(struct rmi_func
- 		return -ENOMEM;
- 
- 	dev_set_drvdata(&fn->dev, f12);
-+	f12->fn = fn;
-+	ret = devm_delayed_work_autocancel(&fn->dev, &f12->gesture_off,
-+					   rmi_f12_gesture_off);
-+	if (ret)
-+		return ret;
- 
- 	f12->abs_mask = (unsigned long *)((char *)f12
- 			+ sizeof(struct f12_data));
-@@ -515,6 +653,17 @@ static int rmi_f12_probe(struct rmi_func
+@@ -515,6 +579,17 @@
  	if (ret)
  		return ret;
  
@@ -213,20 +126,16 @@ patches/dt2w/README.md.
  	/*
  	 * Figure out what data is contained in the data registers. HID devices
  	 * may have registers defined, but their data is not reported in the
-@@ -625,9 +774,54 @@ skip_register_desc:
+@@ -625,9 +700,39 @@
  	if (ret)
  		return ret;
  
-+	if (f12->ctrl20_addr && sensor->input) {
-+		const char *id = rmi_f01_get_product_ID(drvdata->f01_container);
-+
-+		f12->single_taps = id && !strcmp(id, "S3706B");
++	if (f12->ctrl20_addr && sensor->input)
 +		input_set_capability(sensor->input, EV_KEY, KEY_WAKEUP);
-+	}
 +
-+	return 0;
-+}
-+
+ 	return 0;
+ }
+ 
 +/*
 + * A sensor that may wake the system is left with its own double tap detection
 + * on, otherwise any touch, in a pocket too, would wake it.
@@ -240,83 +149,27 @@ patches/dt2w/README.md.
 +	    !device_may_wakeup(fn->rmi_dev->xport->dev))
 +		return 0;
 +
-+	cancel_delayed_work_sync(&f12->gesture_off);
 +	ret = rmi_f12_set_gesture_mode(fn, true);
 +	if (ret)
 +		dev_warn(&fn->dev, "Failed to enable the wakeup gesture: %d\n", ret);
 +
- 	return 0;
- }
- 
++	return 0;
++}
++
 +static int rmi_f12_resume(struct rmi_function *fn)
 +{
 +	struct f12_data *f12 = dev_get_drvdata(&fn->dev);
 +
-+	if (!f12->gesture_mode)
-+		return 0;
-+
-+	/* Woken by one tap: the second one is still to come */
-+	if (f12->tap_pending) {
-+		schedule_delayed_work(&f12->gesture_off,
-+				      msecs_to_jiffies(DOUBLE_TAP_MS));
-+		return 0;
-+	}
-+
-+	return rmi_f12_set_gesture_mode(fn, false);
++	return f12->gesture_mode ? rmi_f12_set_gesture_mode(fn, false) : 0;
 +}
 +
  struct rmi_function_handler rmi_f12_handler = {
  	.driver = {
  		.name = "rmi4_f12",
-@@ -636,4 +830,6 @@ struct rmi_function_handler rmi_f12_hand
+@@ -636,4 +741,6 @@
  	.probe = rmi_f12_probe,
  	.config = rmi_f12_config,
  	.attention = rmi_f12_attention,
 +	.suspend = rmi_f12_suspend,
 +	.resume = rmi_f12_resume,
  };
---- a/drivers/input/rmi4/rmi_i2c.c
-+++ b/drivers/input/rmi4/rmi_i2c.c
-@@ -305,6 +305,25 @@ static int rmi_i2c_suspend(struct device
- 	return ret;
- }
- 
-+/*
-+ * A wakeup source kept its power. Read what it has as early as possible: the
-+ * second tap of a double tap comes about 100 ms after the first.
-+ */
-+static int rmi_i2c_resume_early(struct device *dev)
-+{
-+	struct rmi_i2c_xport *rmi_i2c = dev_get_drvdata(dev);
-+	int ret;
-+
-+	if (!device_may_wakeup(dev))
-+		return 0;
-+
-+	ret = rmi_driver_resume(rmi_i2c->xport.rmi_dev, true);
-+	if (ret)
-+		dev_warn(dev, "Failed to resume device: %d\n", ret);
-+
-+	return ret;
-+}
-+
- static int rmi_i2c_resume(struct device *dev)
- {
- 	struct i2c_client *client = to_i2c_client(dev);
-@@ -320,6 +339,8 @@ static int rmi_i2c_resume(struct device
- 		msleep(rmi_i2c->startup_delay);
- 	}
- 
-+	/* No-op after resume_early, needed if the suspend was aborted before it */
-+
- 	ret = rmi_driver_resume(rmi_i2c->xport.rmi_dev, true);
- 	if (ret)
- 		dev_warn(dev, "Failed to resume device: %d\n", ret);
-@@ -365,6 +386,7 @@ static int rmi_i2c_runtime_resume(struct
- 
- static const struct dev_pm_ops rmi_i2c_pm = {
- 	SYSTEM_SLEEP_PM_OPS(rmi_i2c_suspend, rmi_i2c_resume)
-+	.resume_early = pm_sleep_ptr(rmi_i2c_resume_early),
- 	RUNTIME_PM_OPS(rmi_i2c_runtime_suspend, rmi_i2c_runtime_resume, NULL)
- };
- 

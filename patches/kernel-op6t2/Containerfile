@@ -1,2 +1,0 @@
-FROM docker.io/library/debian:forky
-RUN apt-get update && apt-get install -y --no-install-recommends gcc-15 gcc-15-aarch64-linux-gnu binutils-aarch64-linux-gnu gcc libc6-dev make flex bison bc libssl-dev libelf-dev python3 perl cpio kmod xz-utils zstd rsync device-tree-compiler git patch file ca-certificates openssl && rm -rf /var/lib/apt/lists/*
