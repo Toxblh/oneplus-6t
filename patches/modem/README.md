@@ -49,6 +49,7 @@
 ### Усиление и помехи (`gnss-press.py`, на телефоне от root)
 
 Маска NMEA `0x3ffff` включает `$PQWM1` и строки BeiDou/Galileo, ModemManager просит только GGA, GSA, GSV (GPS).
+Её держит служба `gnss-all.service` (`/usr/local/lib/gnss-all.py`), она же пишет в журнал фикс и спутники без координат.
 
 | | PGA, дБ | помехи GPS/GLO/BDS/GAL |
 |---|---|---|

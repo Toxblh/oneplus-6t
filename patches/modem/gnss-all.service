@@ -1,0 +1,12 @@
+[Unit]
+Description=All GNSS constellations in the modem's NMEA (OnePlus 6T)
+After=ModemManager.service
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/lib/gnss-all.py
+# the QMI LOC service answers only once the modem is up
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
