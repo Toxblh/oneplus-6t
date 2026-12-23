@@ -1,0 +1,311 @@
+#!/usr/bin/python3
+"""Pocket mode for phosh on the OnePlus 6T: a locked screen that lights up in a pocket goes dark again.
+
+As OpPreventModeCtrl in OxygenOS: proximity is asked only while the lock screen is lit. Covered
+when it lights up: off at once; covered later: off after 2 s. OxygenOS covers the lock screen
+with a blocking picture instead. Never during a call, after an urgent notification (alarm),
+or when the screen was turned on with the power key. No answer from the sensor: nothing happens.
+
+pocketd | pocketd --selftest | pocketd --sensor (one reading and its delay)
+Knobs (environment of the unit): POCKET_COVER_S=2, POCKET_ALARM_S=300
+"""
+import json, os, struct, sys, time
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, "/usr/local/lib/motiond")
+
+COVER_S = float(os.environ.get("POCKET_COVER_S", 2))    # covered this long under a lit lock screen
+ALARM_S = float(os.environ.get("POCKET_ALARM_S", 300))  # hands off after an urgent notification
+AOD = "ru.op6t.Aod"             # on the session bus while the clock is shown; it minds the pocket itself
+EV = struct.Struct("llHHi")     # struct input_event, 64-bit
+EV_KEY, KEY_POWER = 1, 116
+ON_CHANGE, NEAR_EVENT = 514, 769
+
+
+def log(*a):
+    print(*a, flush=True)
+
+
+class Logic:
+    """io: sensor(on), screen(on), after(seconds, function) -> function that cancels it."""
+
+    def __init__(self, io):
+        self.io = io
+        self.lit = self.locked = self.power = self.aod = self.alarm = False
+        self.calls = set()
+        self.sensing = self.first = self.blanked = False
+        self.cancel = self.cancel_alarm = lambda: None
+
+    def busy(self):
+        return bool(self.calls) or self.alarm
+
+    def update(self):
+        want = self.lit and self.locked and not (self.power or self.aod or self.busy())
+        if want != self.sensing:
+            self.sensing = want
+            self.cancel()
+            self.io.sensor(want)
+
+    def on_screen(self, lit):
+        self.lit, self.first = lit, lit
+        if lit:
+            self.blanked = False
+        else:
+            self.power = False
+            if self.blanked and self.busy():    # a call came while we were turning it off
+                self.blanked = False
+                self.io.screen(True)
+        self.update()
+
+    def on_power_key(self):
+        self.power = True
+        self.update()
+
+    def on_alarm(self):
+        self.cancel_alarm()
+        self.alarm = True
+        self.cancel_alarm = self.io.after(ALARM_S, self.alarm_over)
+        self.update()
+
+    def alarm_over(self):
+        self.alarm = False
+        self.update()
+
+    def on_near(self, near):
+        if not self.sensing:
+            return
+        self.cancel()
+        if near and self.first:
+            self.blank("lit up in a pocket")
+        elif near:
+            self.cancel = self.io.after(COVER_S, lambda: self.blank("covered"))
+        self.first = False
+
+    def blank(self, why):
+        if self.sensing:
+            log(f"pocketd: {why}, screen off")
+            self.blanked = True
+            self.io.screen(False)
+
+    def set(self, **kw):
+        """locked, aod or calls changed: whatever is covered now was not lit up by a tap."""
+        self.__dict__.update(kw)
+        if not self.sensing:
+            self.first = False
+        self.update()
+
+
+def ask_proximity():
+    import see
+    s = see.See()
+    uid = s.lookup(["proximity"])["proximity"][0]
+    s.request(uid, ON_CHANGE)
+    return s, uid
+
+
+def near_events(s, uid, timeout):
+    import see
+    return [dict(see.parse(p)).get(1) == 1 for u, mid, _, p in s.recv(timeout) or []
+            if u == uid and mid == NEAR_EVENT]
+
+
+class Io:
+    """The real screen, sensor and timers."""
+
+    def __init__(self, ses):
+        self.ses, self.sock, self.watch = ses, None, 0
+
+    def after(self, seconds, fn):
+        done = []
+
+        def run():
+            done.append(1)
+            fn()
+            return False
+        i = GLib.timeout_add(int(seconds * 1000), run)
+        return lambda: done or (done.append(1), GLib.source_remove(i))
+
+    def screen(self, on):
+        self.ses.call("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver", "org.gnome.ScreenSaver",
+                      "SetActive", GLib.Variant("(b)", (not on,)), None, 0, 2000, None, None)
+
+    def sensor(self, on):
+        if self.watch:
+            GLib.source_remove(self.watch)
+            self.watch = 0
+        if self.sock:
+            self.sock.s.close()         # also ends the request
+            self.sock = None
+        if on:
+            try:
+                self.sock, self.uid = ask_proximity()
+            except (OSError, ImportError, LookupError, ValueError) as e:
+                return log("pocketd: no proximity:", e)
+            self.watch = GLib.io_add_watch(self.sock.fileno(), GLib.PRIORITY_DEFAULT,
+                                           GLib.IO_IN | GLib.IO_ERR | GLib.IO_HUP, self.on_sensor)
+
+    def on_sensor(self, *_):
+        sock = self.sock
+        try:
+            events = near_events(sock, self.uid, 0.01)
+        except (OSError, ValueError, LookupError) as e:
+            log("pocketd: proximity lost:", e)
+            self.watch = 0
+            self.sensor(False)
+            return False
+        for near in events:
+            self.logic.on_near(near)
+        return self.sock is sock        # on_near may have turned the sensor off
+
+
+def urgent(msg):
+    """Whether a Notify or AddNotification call (busctl JSON) is one phosh lights the screen for."""
+    hints = next((x for x in msg["payload"]["data"] if isinstance(x, dict)), {})
+    return (hints.get("urgency", {}).get("data") == 2
+            or hints.get("priority", {}).get("data") == "urgent")
+
+
+def power_key():
+    for i in range(32):
+        try:
+            with open(f"/sys/class/input/event{i}/device/name") as f:
+                if f.read().strip() == "pm8941_pwrkey":
+                    return os.open(f"/dev/input/event{i}", os.O_RDONLY | os.O_NONBLOCK)
+        except FileNotFoundError:
+            continue
+    sys.exit("pocketd: no power key")
+
+
+def main():
+    key = power_key()       # without it the user could be locked out: do not run at all
+    system, ses = (Gio.bus_get_sync(t, None) for t in (Gio.BusType.SYSTEM, Gio.BusType.SESSION))
+    io = Io(ses)
+    lg = io.logic = Logic(io)
+    loop = GLib.MainLoop()
+
+    def on_key(fd, _cond):
+        try:
+            data = os.read(fd, EV.size * 64)
+        except OSError as e:
+            sys.stderr.write(f"pocketd: power key: {e}\n")
+            os._exit(1)
+        for _, _, typ, code, value in EV.iter_unpack(data):
+            if (typ, code, value) == (EV_KEY, KEY_POWER, 1):
+                lg.on_power_key()
+        return True
+    GLib.io_add_watch(key, GLib.PRIORITY_HIGH, GLib.IO_IN | GLib.IO_ERR | GLib.IO_HUP, on_key)
+
+    def subscribe(bus, sender, iface, member, path, fn):
+        bus.signal_subscribe(sender, iface, member, path, None, 0, lambda *a: fn(a[5].unpack()))
+
+    # screen and lock
+    login, session = "org.freedesktop.login1", "org.freedesktop.login1.Session"
+    props = "org.freedesktop.DBus.Properties"
+    subscribe(system, login, props, "PropertiesChanged", None, lambda a:
+              a[0] == session and "LockedHint" in a[1] and lg.set(locked=a[1]["LockedHint"]))
+    subscribe(ses, "org.gnome.ScreenSaver", "org.gnome.ScreenSaver", "ActiveChanged", None,
+              lambda a: lg.on_screen(not a[0]))
+    lg.locked = system.call_sync(login, "/org/freedesktop/login1/session/auto", props, "Get",
+                                 GLib.Variant("(ss)", (session, "LockedHint")), None, 0, 5000, None).unpack()[0]
+
+    # calls: any object gnome-calls exports with this interface
+    calls, om, call = "org.gnome.Calls", "org.freedesktop.DBus.ObjectManager", "org.gnome.Calls.Call"
+    subscribe(ses, calls, om, "InterfacesAdded", None, lambda a: call in a[1] and lg.set(calls=lg.calls | {a[0]}))
+    subscribe(ses, calls, om, "InterfacesRemoved", None, lambda a: call in a[1] and lg.set(calls=lg.calls - {a[0]}))
+    Gio.bus_watch_name_on_connection(ses, calls, 0, None, lambda *_: lg.set(calls=set()))
+    try:
+        objs = ses.call_sync(calls, "/org/gnome/Calls", om, "GetManagedObjects", None, None,
+                             Gio.DBusCallFlags.NO_AUTO_START, 2000, None).unpack()[0]
+        lg.calls = {p for p, i in objs.items() if call in i}
+    except GLib.Error as e:
+        log("pocketd: gnome-calls:", e.message)
+
+    Gio.bus_watch_name_on_connection(ses, AOD, 0, lambda *_: lg.set(aod=True), lambda *_: lg.set(aod=False))
+
+    # alarms
+    p = Gio.Subprocess.new(["busctl", "--user", "--json=short", "--match=type='method_call',member='Notify'",
+                            "--match=type='method_call',member='AddNotification'", "monitor"],
+                           Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE)
+    lines = Gio.DataInputStream.new(p.get_stdout_pipe())
+
+    def on_line(stream, res):
+        line = stream.read_line_finish_utf8(res)[0]
+        if line is None:                # not knowing about alarms is a reason to restart
+            os._exit(1)
+        try:
+            if urgent(json.loads(line)):
+                lg.on_alarm()
+        except (ValueError, LookupError, TypeError, AttributeError) as e:
+            log("pocketd: notification:", e)
+        stream.read_line_async(0, None, on_line)
+    lines.read_line_async(0, None, on_line)
+
+    log("pocketd: watching")
+    loop.run()
+
+
+def selftest():
+    out, timers = [], []
+
+    class Fake:
+        def sensor(self, on): out.append("sensor on" if on else "sensor off")
+        def screen(self, on): out.append("light" if on else "dark")
+
+        def after(self, s, fn):
+            t = [s, fn]
+            timers.append(t)
+            return lambda: t in timers and timers.remove(t)
+
+    def fresh(**kw):
+        out.clear(), timers.clear()
+        lg = Logic(Fake())
+        lg.set(locked=True, **kw)
+        return lg
+
+    def expire(s):
+        t = next(t for t in timers if t[0] == s)
+        timers.remove(t)
+        t[1]()
+
+    lg = fresh(); assert out == [], "screen off: sensor off"
+    lg.on_screen(True); lg.on_near(True); lg.on_screen(False)
+    assert out == ["sensor on", "dark", "sensor off"], "in a pocket"
+    lg = fresh(); lg.on_screen(True); lg.on_near(False); lg.on_near(True); assert "dark" not in out
+    expire(COVER_S); assert out[-1] == "dark", "put into a pocket while lit"
+    lg = fresh(); lg.on_screen(True); lg.on_near(False); lg.on_near(True); lg.on_near(False)
+    assert not timers, "a hand passing by"
+    lg.on_near(True); lg.set(locked=False); assert out[-1] == "sensor off" and not timers, "unlocked"
+    lg = fresh(); lg.on_power_key(); lg.on_screen(True); assert out == [], "power key"
+    lg.on_screen(False); lg.on_screen(True); assert out == ["sensor on"], "power key counts once"
+    lg.on_power_key(); lg.on_near(True); assert out[-1] == "sensor off", "power key while lit"
+    lg = fresh(calls={1}); lg.on_screen(True); assert out == [], "call"
+    lg.set(calls=set()); lg.on_near(True); assert out == ["sensor on"], "call over, still at the ear"
+    expire(COVER_S); assert out[-1] == "dark", "call over, in a pocket"
+    lg.set(calls={2}); lg.on_screen(False); assert out[-1] == "light", "call while turning it off"
+    lg = fresh(); lg.on_alarm(); lg.on_screen(True); assert out == [], "alarm"
+    expire(ALARM_S); assert out == ["sensor on"], "alarm over"
+    lg = fresh(aod=True); lg.on_screen(True); assert out == [], "clock"
+
+    def msg(*d): return {"payload": {"data": d}}
+    assert urgent(msg("a", 0, "", "t", "b", [], {"urgency": {"type": "y", "data": 2}}, -1))
+    assert urgent(msg("org.gnome.clocks", "x", {"priority": {"type": "s", "data": "urgent"}}))
+    assert not urgent(msg("a", 0, "", "t", "b", [], {"urgency": {"type": "y", "data": 1}}, -1))
+    assert not urgent(msg("a", "b", {}))
+    print("selftest ok")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--selftest"]:
+        selftest()
+    elif sys.argv[1:] == ["--sensor"]:
+        t0 = time.monotonic()
+        s, uid = ask_proximity()
+        while not (r := near_events(s, uid, 2)):
+            if time.monotonic() - t0 > 2:
+                sys.exit("no answer")
+        print("covered" if r[-1] else "open", f"{1000 * (time.monotonic() - t0):.0f} ms")
+    elif sys.argv[1:]:
+        sys.exit(__doc__)
+    else:
+        from gi.repository import Gio, GLib
+        main()

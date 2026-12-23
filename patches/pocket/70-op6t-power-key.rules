@@ -1,0 +1,2 @@
+# pocketd (user session) has to know that the screen was turned on with the power key
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="pm8941_pwrkey", TAG+="uaccess"

@@ -53,8 +53,9 @@ phone anyway. The controller itself costs an estimated 10â€“20 mW, roughly 1.5â€
 of the battery a day. A firmware gesture mode would bring that below 1 mW (see
 below).
 
-Known gap: no proximity check, so the phone can wake in a pocket.
-`DT2W_TAP_MS` and `DT2W_DIST_PX` can be tightened if that happens.
+A double tap with the proximity sensor covered is ignored (since 23.12.2026). The sensor is on
+only for this question, about 50 ms, and no answer within `DT2W_PROX_MS=300` counts as "not covered".
+It needs `/usr/local/lib/motiond/see.py`; see `../pocket/`, which also covers every other way to wake.
 
 ## Phase 2: firmware gesture mode (low power, wake from suspend), not done
 
