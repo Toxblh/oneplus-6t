@@ -1,0 +1,89 @@
+Hide the top panel while the always-on display (../op6t-aod) is shown. On top of
+../../fingerprint/phosh/phosh-0.59-lockscreen-fingerprint.patch.
+
+--- a/src/shell.c	2026-12-23 06:03:25.510226234 +0000
++++ b/src/shell.c	2026-12-23 06:03:33.400893527 +0000
+@@ -228,6 +228,11 @@
+   PhoshShellStateFlags        shell_state;
+ 
+   GSettings                  *settings;
++
++  /* Reasons to hide the top panel */
++  gboolean                    top_panel_hidden;
++  gboolean                    aod_shown;
++  guint                       aod_watch_id;
+ } PhoshShellPrivate;
+ 
+ static void phosh_shell_action_group_iface_init (GActionGroupInterface *iface);
+@@ -587,12 +592,47 @@
+ 
+ 
+ static void
++update_top_panel_hidden (PhoshShell *self)
++{
++  PhoshShellPrivate *priv = phosh_shell_get_instance_private (self);
++
++  if (priv->top_panel == NULL)
++    return;
++
++  phosh_layer_surface_set_alpha (PHOSH_LAYER_SURFACE (priv->top_panel),
++                                 priv->top_panel_hidden || priv->aod_shown ? 0.0 : 1.0);
++}
++
++
++/* The always-on display owns this name as long as its clock is on the screen */
++static void
++on_aod_appeared (GDBusConnection *connection, const char *name, const char *owner, gpointer data)
++{
++  PhoshShellPrivate *priv = phosh_shell_get_instance_private (PHOSH_SHELL (data));
++
++  priv->aod_shown = TRUE;
++  update_top_panel_hidden (PHOSH_SHELL (data));
++}
++
++
++static void
++on_aod_vanished (GDBusConnection *connection, const char *name, gpointer data)
++{
++  PhoshShellPrivate *priv = phosh_shell_get_instance_private (PHOSH_SHELL (data));
++
++  priv->aod_shown = FALSE;
++  update_top_panel_hidden (PHOSH_SHELL (data));
++}
++
++
++static void
+ phosh_shell_dispose (GObject *object)
+ {
+   PhoshShell *self = PHOSH_SHELL (object);
+   PhoshShellPrivate *priv = phosh_shell_get_instance_private (self);
+ 
+   g_clear_handle_id (&priv->startup_finished_id, g_source_remove);
++  g_clear_handle_id (&priv->aod_watch_id, g_bus_unwatch_name);
+ 
+   panels_dispose (self);
+   g_clear_pointer (&priv->faders, g_ptr_array_unref);
+@@ -1165,6 +1205,10 @@
+ 
+   priv->idle_manager = phosh_idle_manager_get_default ();
+ 
++  priv->aod_watch_id = g_bus_watch_name (G_BUS_TYPE_SESSION, "ru.op6t.Aod",
++                                         G_BUS_NAME_WATCHER_FLAGS_NONE,
++                                         on_aod_appeared, on_aod_vanished, self, NULL);
++
+   priv->faders = g_ptr_array_new_with_free_func ((GDestroyNotify) (gtk_widget_destroy));
+ 
+   phosh_system_prompter_register ();
+@@ -2702,10 +2746,8 @@
+   g_return_if_fail (PHOSH_IS_SHELL (self));
+   priv = phosh_shell_get_instance_private (self);
+ 
+-  if (priv->top_panel == NULL)
+-    return;
+-
+-  phosh_layer_surface_set_alpha (PHOSH_LAYER_SURFACE (priv->top_panel), hidden ? 0.0 : 1.0);
++  priv->top_panel_hidden = hidden;
++  update_top_panel_hidden (self);
+ }
+ 
+ /**

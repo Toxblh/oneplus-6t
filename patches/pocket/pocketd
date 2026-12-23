@@ -7,6 +7,8 @@ with a blocking picture instead. Never during a call or after an urgent notifica
 Turned on with the power key while covered: stays on until it is uncovered and covered again, so a
 stuck sensor cannot lock anyone out. No answer from the sensor: nothing happens.
 
+Also lights the dark screen for a finger on the fingerprint sensor, unless covered: a palm is a finger too.
+
 pocketd | pocketd --selftest | pocketd --sensor (one reading and its delay)
 Knobs (environment of the unit): POCKET_COVER_S=2, POCKET_ALARM_S=300
 """
@@ -16,6 +18,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, "/usr/local/lib/motiond")
 
 COVER_S = float(os.environ.get("POCKET_COVER_S", 2))    # covered this long under a lit lock screen
+FINGER_S = 0.3                  # a dark screen waits this long for proximity, then lights up anyway
 ALARM_S = float(os.environ.get("POCKET_ALARM_S", 300))  # hands off after an urgent notification
 AOD = "ru.op6t.Aod"             # on the session bus while the clock is shown; it minds the pocket itself
 EV = struct.Struct("llHHi")     # struct input_event, 64-bit
@@ -34,20 +37,36 @@ class Logic:
         self.io = io
         self.lit = self.locked = self.power = self.aod = self.alarm = False
         self.calls = set()
-        self.sensing = self.first = self.blanked = False
+        self.sensing = self.first = self.blanked = self.finger = False
         self.cancel = self.cancel_alarm = lambda: None
 
     def busy(self):
         return bool(self.calls) or self.alarm
 
     def update(self):
-        want = self.lit and self.locked and not (self.aod or self.busy())
+        want = self.finger or self.lit and self.locked and not (self.aod or self.busy())
         if want != self.sensing:
             self.sensing = want
             self.cancel()
             self.io.sensor(want)
 
+    def on_finger(self):
+        if self.lit or self.aod or self.finger:
+            return
+        self.finger = True
+        self.update()
+        self.cancel = self.io.after(FINGER_S, lambda: self.finger_done(True))
+
+    def finger_done(self, light):
+        self.finger = False
+        self.cancel()
+        self.update()
+        if light:
+            self.io.screen(True)
+
     def on_screen(self, lit):
+        if self.finger:
+            self.finger_done(False)
         self.lit, self.first = lit, lit
         if lit:
             self.blanked = False
@@ -74,6 +93,8 @@ class Logic:
     def on_near(self, near):
         if not self.sensing:
             return
+        if self.finger:
+            return self.finger_done(not near)
         self.cancel()
         if near and self.first and self.power:
             pass
@@ -210,6 +231,9 @@ def main():
     lg.locked = system.call_sync(login, "/org/freedesktop/login1/session/auto", props, "Get",
                                  GLib.Variant("(ss)", (session, "LockedHint")), None, 0, 5000, None).unpack()[0]
 
+    subscribe(system, "net.reactivated.Fprint", props, "PropertiesChanged", None,
+              lambda a: a[1].get("finger-present") and lg.on_finger())
+
     # calls: any object gnome-calls exports with this interface
     calls, om, call = "org.gnome.Calls", "org.freedesktop.DBus.ObjectManager", "org.gnome.Calls.Call"
     subscribe(ses, calls, om, "InterfacesAdded", None, lambda a: call in a[1] and lg.set(calls=lg.calls | {a[0]}))
@@ -287,7 +311,13 @@ def selftest():
     lg.set(calls={2}); lg.on_screen(False); assert out[-1] == "light", "call while turning it off"
     lg = fresh(); lg.on_alarm(); lg.on_screen(True); assert out == [], "alarm"
     expire(ALARM_S); assert out == ["sensor on"], "alarm over"
-    lg = fresh(aod=True); lg.on_screen(True); assert out == [], "clock"
+    lg = fresh(aod=True); lg.on_screen(True); lg.on_screen(False); lg.on_finger(); assert out == [], "clock"
+    lg = fresh(); lg.on_finger(); lg.on_near(True); assert out == ["sensor on", "sensor off"] and not timers, "palm"
+    lg.on_finger(); lg.on_near(False); assert out[-1] == "light" and not timers, "finger"
+    lg = fresh(); lg.on_finger(); expire(FINGER_S); assert out[-1] == "light", "finger, silent sensor"
+    lg = fresh(); lg.on_finger(); lg.on_screen(True)
+    assert out == ["sensor on", "sensor off", "sensor on"] and not timers, "lit by something else meanwhile"
+    lg.on_finger(); assert len(out) == 3, "finger on a lit screen"
 
     def msg(*d): return {"payload": {"data": d}}
     assert urgent(msg("a", 0, "", "t", "b", [], {"urgency": {"type": "y", "data": 2}}, -1))

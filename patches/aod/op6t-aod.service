@@ -1,0 +1,17 @@
+# /etc/systemd/user/op6t-aod.service, off by default
+[Unit]
+Description=Always-on display: a dim clock while the phone is locked
+PartOf=graphical-session.target
+After=graphical-session.target mobi.phosh.Shell.service
+
+[Service]
+ExecStart=/usr/local/bin/op6t-aod
+# see the head of the script; put changes in ~/.config/op6t-aod
+EnvironmentFile=-%h/.config/op6t-aod
+# after a crash the lock screen would stay lit: blank it
+ExecStopPost=/bin/sh -c '[ "$SERVICE_RESULT" = success ] || gdbus call --session -d org.gnome.ScreenSaver -o /org/gnome/ScreenSaver -m org.gnome.ScreenSaver.SetActive true'
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target

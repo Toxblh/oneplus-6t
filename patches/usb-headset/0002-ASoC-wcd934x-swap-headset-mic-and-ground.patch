@@ -1,0 +1,58 @@
+Subject: [PATCH] ASoC: codecs: wcd934x: swap headset microphone and ground
+
+With a plug wired the other way (OMTP against CTIA), or a USB-C analogue
+accessory turned over, microphone and ground trade places. The MBHC code detects
+that and calls swap_gnd_mic(), which this codec never provided. Drive an
+optional us-euro GPIO, as wcd938x does.
+---
+--- a/sound/soc/codecs/wcd934x.c
++++ b/sound/soc/codecs/wcd934x.c
+@@ -4,6 +4,7 @@
+ #include <linux/cleanup.h>
+ #include <linux/clk.h>
+ #include <linux/clk-provider.h>
++#include <linux/gpio/consumer.h>
+ #include <linux/interrupt.h>
+ #include <linux/kernel.h>
+ #include <linux/mfd/wcd934x/registers.h>
+@@ -549,6 +550,7 @@
+ 	/* mbhc module */
+ 	struct wcd_mbhc *mbhc;
+ 	struct wcd_mbhc_config mbhc_cfg;
++	struct gpio_desc *us_euro_gpio;
+ 	struct wcd_mbhc_intr intr_ids;
+ 	bool mbhc_started;
+ 	struct mutex micb_lock;
+@@ -5803,6 +5805,16 @@
+ 	put_device(dev);
+ }
+ 
++static bool wcd934x_swap_gnd_mic(struct snd_soc_component *component)
++{
++	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(component);
++
++	gpiod_set_value_cansleep(wcd->us_euro_gpio,
++				 !gpiod_get_value_cansleep(wcd->us_euro_gpio));
++
++	return true;
++}
++
+ static int wcd934x_codec_parse_data(struct wcd934x_codec *wcd)
+ {
+ 	struct device *dev = &wcd->sdev->dev;
+@@ -5841,6 +5853,15 @@
+ 
+ 	wcd_dt_parse_mbhc_data(dev, cfg);
+ 
++	/* The GPIO is described on the SLIMbus device, the codec is its child */
++	wcd->us_euro_gpio = devm_fwnode_gpiod_get(wcd->dev, dev_fwnode(dev), "us-euro",
++						  GPIOD_OUT_LOW, "us-euro");
++	if (!IS_ERR(wcd->us_euro_gpio))
++		cfg->swap_gnd_mic = wcd934x_swap_gnd_mic;
++	else if (PTR_ERR(wcd->us_euro_gpio) != -ENOENT)
++		return dev_err_probe(wcd->dev, PTR_ERR(wcd->us_euro_gpio),
++				     "Failed to get us-euro gpio\n");
++
+ 	return 0;
+ }
+ 

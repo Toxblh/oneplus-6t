@@ -1,0 +1,89 @@
+База: https://github.com/nyanmisaka/libva-v4l2-qcom 38b59e5ed90dc64520ac550f05f6230e48d9f441
+
+diff --git a/src/decoder.cpp b/src/decoder.cpp
+index 1b13105..bbc1159 100644
+--- a/src/decoder.cpp
++++ b/src/decoder.cpp
+@@ -78,7 +78,7 @@ std::string find_device(bool &av1) {
+         v4l2_capability cap{};
+         bool match = false, has_av1 = false;
+         if (!call(fd, VIDIOC_QUERYCAP, &cap) &&
+-            !strcmp(reinterpret_cast<char *>(cap.driver), "iris_driver")) {
++            is_qcom_codec(cap.driver)) {
+             unsigned caps =
+                 cap.capabilities & V4L2_CAP_DEVICE_CAPS ? cap.device_caps : cap.capabilities;
+             if (caps & V4L2_CAP_VIDEO_M2M_MPLANE) {
+@@ -225,8 +225,9 @@ void Decoder::configure_capture() {
+     trace("CAPTURE pool preferred=%u target=%u firmware-min=%d bytes-per-buffer=%u",
+           preferred_pool_size_, count, minimum.value, fmt.fmt.pix_mp.plane_fmt[0].sizeimage);
+     allocate(CAPTURE, count, capture_);
+-    check(capture_.size() >= count,
+-          "CAPTURE pool too small; apply the Iris gen2 capture-pool kernel patch",
++    // Venus and unpatched Iris stop at 32 buffers; that only bounds client surfaces.
++    check(capture_.size() >= std::min(count, 32u),
++          "CAPTURE pool too small",
+           VA_STATUS_ERROR_ALLOCATION_FAILED);
+     for (auto &m : capture_) {
+         m->stride = fmt.fmt.pix_mp.plane_fmt[0].bytesperline;
+diff --git a/src/encoder.cpp b/src/encoder.cpp
+index c78ff5c..98a5fba 100644
+--- a/src/encoder.cpp
++++ b/src/encoder.cpp
+@@ -218,7 +218,7 @@ std::string find_encoder_device() {
+         v4l2_capability cap{};
+         bool match = false;
+         if (!call(fd, VIDIOC_QUERYCAP, &cap) &&
+-            !strcmp(reinterpret_cast<char *>(cap.driver), "iris_driver") &&
++            is_qcom_codec(cap.driver) &&
+             (cap.device_caps & V4L2_CAP_VIDEO_M2M_MPLANE)) {
+             v4l2_fmtdesc fmt{};
+             fmt.type = CAPTURE;
+@@ -689,7 +689,11 @@ Encoder::Encoder(const std::string &device, unsigned width, unsigned height, VAP
+     // Keyframes follow VA picture requests; prevent autonomous periodic IDRs.
+     e.control(V4L2_CID_MPEG_VIDEO_GOP_SIZE, std::numeric_limits<int>::max());
+     e.control(V4L2_CID_MPEG_VIDEO_HEADER_MODE, V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME);
+-    e.control(V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, 1);
++    // Venus lacks this control: its JOINED header mode already repeats headers on sync frames.
++    v4l2_queryctrl prepend{};
++    prepend.id = V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR;
++    if (!call(e.fd, VIDIOC_QUERYCTRL, &prepend))
++        e.control(prepend.id, 1);
+     e.control(V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE, s.rate_control != VA_RC_CQP);
+     if (s.rate_control != VA_RC_CQP) {
+         e.control(V4L2_CID_MPEG_VIDEO_BITRATE_MODE, s.rate_control == VA_RC_CBR
+@@ -706,7 +710,9 @@ Encoder::Encoder(const std::string &device, unsigned width, unsigned height, VAP
+         parm.type = type;
+         parm.parm.output.timeperframe.numerator = s.fps_den;
+         parm.parm.output.timeperframe.denominator = s.fps_num;
+-        checked(e.fd, VIDIOC_S_PARM, &parm, "encoder S_PARM");
++        // Venus takes the frame rate on OUTPUT only.
++        if (call(e.fd, VIDIOC_S_PARM, &parm) < 0)
++            check(type == CAPTURE && errno == EINVAL, "encoder S_PARM");
+     }
+     // Iris sizes coded buffers differently when rate control is disabled.
+     // Refresh CAPTURE after controls, before allocating either queue.
+@@ -716,6 +722,8 @@ Encoder::Encoder(const std::string &device, unsigned width, unsigned height, VAP
+     fmt.fmt.pix_mp.height = height;
+     fmt.fmt.pix_mp.pixelformat = s.hevc ? V4L2_PIX_FMT_HEVC : V4L2_PIX_FMT_H264;
+     checked(e.fd, VIDIOC_S_FMT, &fmt, "encoder refresh CAPTURE format");
++    // On Venus every S_FMT resets the visible size to the aligned one (1080 -> 1088).
++    checked(e.fd, VIDIOC_S_SELECTION, &crop, "encoder S_SELECTION");
+     for (unsigned type : {OUTPUT, CAPTURE}) {
+         v4l2_requestbuffers req{};
+         req.type = type;
+diff --git a/src/internal.hpp b/src/internal.hpp
+index 4c15c84..94038eb 100644
+--- a/src/internal.hpp
++++ b/src/internal.hpp
+@@ -204,6 +204,11 @@ std::vector<uint8_t> h264_bitstream(VAProfile profile, const Picture &picture, H
+ std::vector<uint8_t> hevc_bitstream(VAProfile profile, const HevcPicture &picture,
+                                     HevcState &state);
+ 
++// Venus (SDM845) speaks the same stateful API as Iris, decode-order output included.
++inline bool is_qcom_codec(const unsigned char *driver) {
++    const char *name = reinterpret_cast<const char *>(driver);
++    return !strcmp(name, "iris_driver") || !strcmp(name, "qcom-venus");
++}
+ inline unsigned capture_pool_size(unsigned preferred, unsigned minimum, size_t buffer_size) {
+     check(minimum && minimum <= 64 && buffer_size, "invalid CAPTURE requirements");
+     // Leave room in Iris's DMA address space for internal/reference buffers.

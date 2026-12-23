@@ -1,0 +1,112 @@
+Subject: [PATCH] arm64: dts: qcom: sdm845-oneplus-fajita: add analogue audio over USB-C
+
+Boards without an FSA4480 route D+/D-/SBU to the WCD9340 with GPIOs. Describe
+the switch, connect it to the Type-C connector, give the codec the GPIO that
+swaps headset microphone and ground, and use the button thresholds of the
+OnePlus kernel.
+---
+--- a/arch/arm64/boot/dts/qcom/sdm845-oneplus-fajita.dts
++++ b/arch/arm64/boot/dts/qcom/sdm845-oneplus-fajita.dts
+@@ -67,6 +67,28 @@
+ 		pinctrl-0 = <&fp_enable_default &fp_int_default>;
+ 		pinctrl-names = "default";
+ 	};
++
++	/*
++	 * Boards without an FSA4480 (nothing answers at 0x42 on i2c7). The
++	 * levels are those the OnePlus kernel drives: it uses the legacy GPIO
++	 * calls, so the GPIO_ACTIVE_LOW in its device tree means nothing.
++	 */
++	usbc-audio-switch {
++		compatible = "oneplus,fajita-usbc-audio-switch";
++		ldo-gpios = <&pmi8998_gpios 6 GPIO_ACTIVE_HIGH>;
++		audio-gpios = <&pmi8998_gpios 10 GPIO_ACTIVE_HIGH>;
++		hs-det-gpios = <&tlmm 36 GPIO_ACTIVE_LOW>;
++		pinctrl-0 = <&usbc_audio_ldo_default &usbc_audio_sel_default
++			     &usbc_audio_det_default>;
++		pinctrl-names = "default";
++		mode-switch;
++
++		port {
++			usbc_audio_switch_in: endpoint {
++				remote-endpoint = <&pmi8998_sbu_out>;
++			};
++		};
++	};
+ };
+ 
+ &display_panel {
+@@ -121,7 +143,73 @@
+ 	touchscreen-y-mm = <148>;
+ };
+ 
++&pmi8998_gpios {
++	usbc_audio_ldo_default: usbc-audio-ldo-state {
++		pins = "gpio6";
++		function = "normal";
++		power-source = <1>;
++		bias-disable;
++		input-disable;
++		output-low;
++	};
++
++	usbc_audio_sel_default: usbc-audio-sel-state {
++		pins = "gpio10";
++		function = "normal";
++		power-source = <0>;
++		bias-disable;
++		input-disable;
++		output-low;
++	};
++};
++
++&pmi8998_typec {
++	connector {
++		accessory-mode-audio;
++
++		ports {
++			port@2 {
++				reg = <2>;
++
++				pmi8998_sbu_out: endpoint {
++					remote-endpoint = <&usbc_audio_switch_in>;
++				};
++			};
++		};
++	};
++};
++
++&tlmm {
++	usbc_audio_det_default: usbc-audio-det-state {
++		pins = "gpio36";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-up;
++	};
++
++	us_euro_default: us-euro-state {
++		pins = "gpio103";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++};
++
+ &wcd9340 {
++	/* Swaps headset microphone and ground: plug type and USB-C side */
++	us-euro-gpios = <&tlmm 103 GPIO_ACTIVE_HIGH>;
++	pinctrl-0 = <&wcd_intr_default &us_euro_default>;
++
++	/*
++	 * OnePlus has three buttons: up to 112, 220 and 437 mV. The sound card
++	 * maps the second one to voice command, so leave it no range and let
++	 * volume up and down land on the third and fourth.
++	 */
++	qcom,mbhc-buttons-vthreshold-microvolt = <112000 112000 220000 437000
++						  600000 600000 600000 600000>;
++	qcom,mbhc-headset-vthreshold-microvolt = <1700000>;
++	qcom,mbhc-headphone-vthreshold-microvolt = <50000>;
++
+ 	qcom,micbias1-microvolt = <2700000>;
+ 	qcom,micbias2-microvolt = <2700000>;
+ 	qcom,micbias3-microvolt = <2700000>;

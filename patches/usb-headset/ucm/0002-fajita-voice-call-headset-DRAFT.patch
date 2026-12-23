@@ -1,0 +1,73 @@
+--- a/OnePlus/fajita/VoiceCall.conf
++++ b/OnePlus/fajita/VoiceCall.conf
+@@ -83,3 +83,70 @@
+ 		CaptureVolume "ADC4 Volume"
+ 	}
+ }
++
++# The voice DSP takes the port that is routed when a call starts, so a headset
++# has to be plugged in before the call.
++SectionDevice."Headphones" {
++	Comment "Headphones"
++
++	EnableSequence [
++		cset "name='SLIMBUS_0_RX Voice Mixer VoiceMMode1' 0"
++		cset "name='SLIMBUS_1_RX Voice Mixer VoiceMMode1' 1"
++		cset "name='SLIMBUS_1_RX Audio Mixer MultiMedia5' 1"
++		cset "name='SLIM RX2 MUX' AIF2_PB"
++		cset "name='SLIM RX3 MUX' AIF2_PB"
++		cset "name='RX INT1 DEM MUX' CLSH_DSM_OUT"
++		cset "name='RX INT2 DEM MUX' CLSH_DSM_OUT"
++		cset "name='COMP1 Switch' 1"
++		cset "name='COMP2 Switch' 1"
++		cset "name='RX INT1_1 MIX1 INP0' RX2"
++		cset "name='RX INT2_1 MIX1 INP0' RX3"
++	]
++
++	DisableSequence [
++		cset "name='COMP1 Switch' 0"
++		cset "name='COMP2 Switch' 0"
++		cset "name='RX INT1_1 MIX1 INP0' ZERO"
++		cset "name='RX INT2_1 MIX1 INP0' ZERO"
++		cset "name='SLIMBUS_1_RX Audio Mixer MultiMedia5' 0"
++		cset "name='SLIMBUS_1_RX Voice Mixer VoiceMMode1' 0"
++		cset "name='SLIMBUS_0_RX Voice Mixer VoiceMMode1' 1"
++	]
++
++	Value {
++		PlaybackPriority 300
++		PlaybackPCM "hw:${CardId},4" # MultiMedia5
++		JackControl "Headphone Jack"
++	}
++}
++
++SectionDevice."Headset" {
++	Comment "Headset Microphone"
++
++	EnableSequence [
++		cset "name='VoiceMMode1 Capture Mixer SLIMBUS_0_TX' 0"
++		cset "name='VoiceMMode1 Capture Mixer SLIMBUS_2_TX' 1"
++		cset "name='MultiMedia6 Mixer SLIMBUS_2_TX' 1"
++		cset "name='AIF3_CAP Mixer SLIM TX0' 1"
++		cset "name='CDC_IF TX0 MUX' DEC0"
++		cset "name='AMIC MUX0' ADC2"
++		cset "name='ADC MUX0' AMIC"
++	]
++
++	DisableSequence [
++		cset "name='AMIC MUX0' ZERO"
++		cset "name='ADC MUX0' ZERO"
++		cset "name='CDC_IF TX0 MUX' ZERO"
++		cset "name='MultiMedia6 Mixer SLIMBUS_2_TX' 0"
++		cset "name='VoiceMMode1 Capture Mixer SLIMBUS_2_TX' 0"
++		cset "name='VoiceMMode1 Capture Mixer SLIMBUS_0_TX' 1"
++	]
++
++	Value {
++		CapturePriority 300
++		CapturePCM "hw:${CardId},5" # MultiMedia6
++		CaptureMixerElem "ADC2"
++		CaptureVolume "ADC2 Volume"
++		JackControl "Headset Mic Jack"
++	}
++}

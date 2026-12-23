@@ -1,0 +1,141 @@
+Subject: [PATCH] arm64: dts: qcom: sdm845-oneplus: Bluetooth SCO over the second SLIMbus
+
+Controller nodes from sdm845-mainline commit 73c5bee62d12 (Dylan Van Assche).
+
+---
+ .../arm64/boot/dts/qcom/sdm845-oneplus-common.dtsi | 62 ++++++++++++++++++++++
+ arch/arm64/boot/dts/qcom/sdm845.dtsi               | 27 ++++++++++
+ 2 files changed, 89 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sdm845-oneplus-common.dtsi b/arch/arm64/boot/dts/qcom/sdm845-oneplus-common.dtsi
+index 87b0cf2..c4a6135 100644
+--- a/arch/arm64/boot/dts/qcom/sdm845-oneplus-common.dtsi
++++ b/arch/arm64/boot/dts/qcom/sdm845-oneplus-common.dtsi
+@@ -29,6 +29,13 @@
+ 	chassis-type = "handset";
+ 	qcom,msm-id = <QCOM_ID_SDM845 0x20001>;
+ 
++	wcn3990_audio: bluetooth-audio {
++		compatible = "qcom,wcn3990-slim-audio";
++		slim-pgd = <&wcn3990_pgd>;
++		slim-ifd = <&wcn3990_ifd>;
++		#sound-dai-cells = <1>;
++	};
++
+ 	alert-slider {
+ 		compatible = "gpio-keys";
+ 		label = "Alert slider";
+@@ -1036,6 +1043,31 @@
+ 	bias-disable;
+ };
+ 
++/* second SLIMbus: the audio DSP exchanges call audio with the Bluetooth chip */
++&slim_bluetooth {
++	status = "okay";
++
++	slim@3 {
++		reg = <3>;
++		#address-cells = <2>;
++		#size-cells = <0>;
++
++		wcn3990_ifd: ifd@0,0 {
++			compatible = "slim217,220";
++			reg = <0 0>;
++		};
++
++		wcn3990_pgd: codec@1,0 {
++			compatible = "slim217,220";
++			reg = <1 0>;
++		};
++	};
++};
++
++&slimbam_bluetooth {
++	status = "okay";
++};
++
+ &slpi_pas {
+ 	firmware-name = "qcom/sdm845/OnePlus/enchilada/slpi.mbn";
+ 
+@@ -1183,6 +1215,36 @@
+ 			sound-dai = <&wcd9340 5>; /* AIF3_CAP */
+ 		};
+ 	};
++
++	btsco-dai-link {
++		link-name = "BT SCO Playback";
++		cpu {
++			sound-dai = <&q6afedai SLIMBUS_7_RX>;
++		};
++
++		platform {
++			sound-dai = <&q6routing>;
++		};
++
++		codec {
++			sound-dai = <&wcn3990_audio 0>;
++		};
++	};
++
++	btscocap-dai-link {
++		link-name = "BT SCO Capture";
++		cpu {
++			sound-dai = <&q6afedai SLIMBUS_7_TX>;
++		};
++
++		platform {
++			sound-dai = <&q6routing>;
++		};
++
++		codec {
++			sound-dai = <&wcn3990_audio 1>;
++		};
++	};
+ };
+ 
+ &uart6 {
+diff --git a/arch/arm64/boot/dts/qcom/sdm845.dtsi b/arch/arm64/boot/dts/qcom/sdm845.dtsi
+index 4ccd950..a3f6cd5 100644
+--- a/arch/arm64/boot/dts/qcom/sdm845.dtsi
++++ b/arch/arm64/boot/dts/qcom/sdm845.dtsi
+@@ -4091,6 +4091,20 @@
+ 			status = "disabled";
+ 		};
+ 
++		slim_bluetooth: slim-ngd@17240000 {
++			compatible = "qcom,slim-ngd-v2.1.0";
++			reg = <0 0x17240000 0 0x2c000>;
++			interrupts = <GIC_SPI 291 IRQ_TYPE_LEVEL_HIGH>;
++
++			dmas = <&slimbam_bluetooth 3>, <&slimbam_bluetooth 4>;
++			dma-names = "rx", "tx";
++
++			iommus = <&apps_smmu 0x1813 0x0>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			status = "disabled";
++		};
++
+ 		lmh_cluster1: lmh@17d70800 {
+ 			compatible = "qcom,sdm845-lmh";
+ 			reg = <0 0x17d70800 0 0x400>;
+@@ -5526,6 +5540,19 @@
+ 			iommus = <&apps_smmu 0x1806 0x0>;
+ 		};
+ 
++		slimbam_bluetooth: dma-controller@17204000 {
++			compatible = "qcom,bam-v1.7.4", "qcom,bam-v1.7.0";
++			qcom,controlled-remotely;
++			reg = <0 0x17204000 0 0x20000>;
++			num-channels = <31>;
++			interrupts = <GIC_SPI 292 IRQ_TYPE_LEVEL_HIGH>;
++			#dma-cells = <1>;
++			qcom,ee = <1>;
++			qcom,num-ees = <2>;
++			iommus = <&apps_smmu 0x1813 0x0>;
++			status = "disabled";
++		};
++
+ 		timer@17c90000 {
+ 			#address-cells = <1>;
+ 			#size-cells = <1>;

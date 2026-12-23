@@ -1,0 +1,14 @@
+# /etc/systemd/system/op6t-aod-panel.service, only for AOD_PANEL_LP
+[Unit]
+Description=Low power always-on mode of the panel, for op6t-aod
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/sbin/modprobe op6t_panel_aod
+ExecStart=/bin/chgrp video /sys/devices/op6t-aod/aod
+ExecStart=/bin/chmod g+w /sys/devices/op6t-aod/aod
+ExecStop=/sbin/modprobe -r op6t_panel_aod
+
+[Install]
+WantedBy=multi-user.target

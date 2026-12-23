@@ -1,0 +1,40 @@
+Subject: [PATCH] i2c: qcom-cci: drop custom suspend/resume and rely on runtime PM helpers
+
+From: Wenmeng Liu, linux-i2c, 2026-06-25
+https://lkml.iu.edu/2606.3/02552.html
+
+cci_resume() enables the clocks even if the device was runtime suspended
+before the system suspend. pm_request_autosuspend() then does nothing and
+the camera clocks, their PLLs and XO stay on after every system resume.
+
+---
+diff --git a/drivers/i2c/busses/i2c-qcom-cci.c b/drivers/i2c/busses/i2c-qcom-cci.c
+index f3ccfbb..72b5c9d 100644
+--- a/drivers/i2c/busses/i2c-qcom-cci.c
++++ b/drivers/i2c/busses/i2c-qcom-cci.c
+@@ -493,24 +493,8 @@ static int __maybe_unused cci_resume_runtime(struct device *dev)
+ 	return 0;
+ }
+ 
+-static int __maybe_unused cci_suspend(struct device *dev)
+-{
+-	if (!pm_runtime_suspended(dev))
+-		return cci_suspend_runtime(dev);
+-
+-	return 0;
+-}
+-
+-static int __maybe_unused cci_resume(struct device *dev)
+-{
+-	cci_resume_runtime(dev);
+-	pm_request_autosuspend(dev);
+-
+-	return 0;
+-}
+-
+ static const struct dev_pm_ops qcom_cci_pm = {
+-	SET_SYSTEM_SLEEP_PM_OPS(cci_suspend, cci_resume)
++	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+ 	SET_RUNTIME_PM_OPS(cci_suspend_runtime, cci_resume_runtime, NULL)
+ };
+ 

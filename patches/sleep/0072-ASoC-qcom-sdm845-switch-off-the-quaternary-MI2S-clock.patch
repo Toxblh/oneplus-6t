@@ -1,0 +1,54 @@
+Subject: [PATCH] ASoC: qcom: sdm845: switch off the quaternary MI2S clock on shutdown
+
+sdm845_snd_startup() asks the ADSP for the QUAD_MI2S_IBIT clock, but
+sdm845_snd_shutdown() never gives it back. After the first time the speaker
+is opened (the sound server probes it at boot) the ADSP keeps the clock
+running. On a OnePlus 6T the adsp sleep counter in
+qcom_stats stops 22 s after boot; that this clock is the reason is not tested yet.
+
+Same change as in mainline.
+
+---
+diff --git a/sound/soc/qcom/sdm845.c b/sound/soc/qcom/sdm845.c
+index cd8b2d4..f7acf07 100644
+--- a/sound/soc/qcom/sdm845.c
++++ b/sound/soc/qcom/sdm845.c
+@@ -40,6 +40,7 @@ struct sdm845_snd_data {
+ 	uint32_t pri_mi2s_clk_count;
+ 	uint32_t sec_mi2s_clk_count;
+ 	uint32_t quat_tdm_clk_count;
++	uint32_t quat_mi2s_clk_count;
+ };
+ 
+ static struct snd_soc_jack_pin sdm845_jack_pins[] = {
+@@ -366,9 +367,11 @@ static int sdm845_snd_startup(struct snd_pcm_substream *substream)
+ 		break;
+ 	case QUATERNARY_MI2S_RX:
+ 		codec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_I2S;
+-		snd_soc_dai_set_sysclk(cpu_dai,
+-			Q6AFE_LPASS_CLK_ID_QUAD_MI2S_IBIT,
+-			MI2S_BCLK_RATE, SNDRV_PCM_STREAM_PLAYBACK);
++		if (++(data->quat_mi2s_clk_count) == 1) {
++			snd_soc_dai_set_sysclk(cpu_dai,
++				Q6AFE_LPASS_CLK_ID_QUAD_MI2S_IBIT,
++				MI2S_BCLK_RATE, SNDRV_PCM_STREAM_PLAYBACK);
++		}
+ 		snd_soc_dai_set_fmt(cpu_dai, fmt);
+ 		snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
+ 		break;
+@@ -477,8 +480,14 @@ static void  sdm845_snd_shutdown(struct snd_pcm_substream *substream)
+ 				0, SNDRV_PCM_STREAM_PLAYBACK);
+ 		}
+ 		break;
+-	case SLIMBUS_0_RX...SLIMBUS_6_TX:
+ 	case QUATERNARY_MI2S_RX:
++		if (--(data->quat_mi2s_clk_count) == 0) {
++			snd_soc_dai_set_sysclk(cpu_dai,
++				Q6AFE_LPASS_CLK_ID_QUAD_MI2S_IBIT,
++				0, SNDRV_PCM_STREAM_PLAYBACK);
++		}
++		break;
++	case SLIMBUS_0_RX...SLIMBUS_6_TX:
+ 		break;
+ 
+ 	default:

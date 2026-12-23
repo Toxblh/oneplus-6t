@@ -1,0 +1,116 @@
+Subject: [PATCH] slimbus: qcom-ngd-ctrl: support a second controller
+
+Fix the register base of NGDs other than 1 (downstream NGD_BASE_V2: odd ids
+at 0x1000, even ids at 0x2000), register the NGD driver once, have the work
+items ready before the PDR notifier can queue them, and tell the manager that
+SCO channels carry LPCM.
+
+---
+ drivers/slimbus/qcom-ngd-ctrl.c | 46 +++++++++++++++++++++++++++++++++--------
+ 1 file changed, 37 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/slimbus/qcom-ngd-ctrl.c b/drivers/slimbus/qcom-ngd-ctrl.c
+index 1ed6be6..3b0f94d 100644
+--- a/drivers/slimbus/qcom-ngd-ctrl.c
++++ b/drivers/slimbus/qcom-ngd-ctrl.c
+@@ -1018,7 +1018,12 @@ static int qcom_slim_ngd_enable_stream(struct slim_stream_runtime *rt)
+ 		if (txn.msg->num_bytes == 0) {
+ 			int exp = 0, coef = 0;
+ 
+-			wbuf[txn.msg->num_bytes++] = sdev->laddr;
++			/* bits 5-7: data format, LPCM for SCO as downstream */
++			wbuf[txn.msg->num_bytes] = sdev->laddr;
++			if (rt->rate <= 16000)
++				wbuf[txn.msg->num_bytes] |=
++					SLIM_CH_DATA_FMT_LPCM_AUDIO << 5;
++			txn.msg->num_bytes++;
+ 			wbuf[txn.msg->num_bytes] = rt->bps >> 2 |
+ 						   (port->ch.aux_fmt << 6);
+ 
+@@ -1543,6 +1548,12 @@ static int of_qcom_slim_ngd_register(struct device *parent,
+ 			return ret;
+ 		}
+ 		ngd->pdev->dev.of_node = node;
++		/*
++		 * Each manager instance has two NGD register blocks: odd ids sit
++		 * at the first offset, even ids right after it.
++		 */
++		ngd->base = ctrl->base + data->offset +
++			    (id % 2 ? 0 : data->size);
+ 		ctrl->ngd = ngd;
+ 
+ 		ret = platform_device_add(ngd->pdev);
+@@ -1551,9 +1562,6 @@ static int of_qcom_slim_ngd_register(struct device *parent,
+ 			kfree(ngd);
+ 			return ret;
+ 		}
+-		ngd->base = ctrl->base + ngd->id * data->offset +
+-					(ngd->id - 1) * data->size;
+-
+ 		return 0;
+ 	}
+ 
+@@ -1580,8 +1588,6 @@ static int qcom_slim_ngd_probe(struct platform_device *pdev)
+ 		return ret;
+ 	}
+ 
+-	INIT_WORK(&ctrl->m_work, qcom_slim_ngd_master_worker);
+-	INIT_WORK(&ctrl->ngd_up_work, qcom_slim_ngd_up_worker);
+ 	ctrl->mwq = create_singlethread_workqueue("ngd_master");
+ 	if (!ctrl->mwq) {
+ 		dev_err(&pdev->dev, "Failed to start master worker\n");
+@@ -1648,6 +1654,8 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
+ 	init_completion(&ctrl->reconf);
+ 	init_completion(&ctrl->qmi.qmi_comp);
+ 	init_completion(&ctrl->qmi_up);
++	INIT_WORK(&ctrl->m_work, qcom_slim_ngd_master_worker);
++	INIT_WORK(&ctrl->ngd_up_work, qcom_slim_ngd_up_worker);
+ 
+ 	ctrl->pdr = pdr_handle_alloc(slim_pd_status, ctrl);
+ 	if (IS_ERR(ctrl->pdr)) {
+@@ -1662,7 +1670,6 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
+ 		goto err_pdr_lookup;
+ 	}
+ 
+-	platform_driver_register(&qcom_slim_ngd_driver);
+ 	return of_qcom_slim_ngd_register(dev, ctrl);
+ 
+ err_pdr_alloc:
+@@ -1676,7 +1683,10 @@ err_pdr_lookup:
+ 
+ static void qcom_slim_ngd_ctrl_remove(struct platform_device *pdev)
+ {
+-	platform_driver_unregister(&qcom_slim_ngd_driver);
++	struct qcom_slim_ngd_ctrl *ctrl = platform_get_drvdata(pdev);
++
++	if (ctrl->ngd)
++		platform_device_unregister(ctrl->ngd->pdev);
+ }
+ 
+ static void qcom_slim_ngd_remove(struct platform_device *pdev)
+@@ -1752,6 +1762,24 @@ static struct platform_driver qcom_slim_ngd_driver = {
+ 	},
+ };
+ 
+-module_platform_driver(qcom_slim_ngd_ctrl_driver);
++static struct platform_driver * const qcom_slim_ngd_drivers[] = {
++	&qcom_slim_ngd_driver,
++	&qcom_slim_ngd_ctrl_driver,
++};
++
++static int __init qcom_slim_ngd_init(void)
++{
++	return platform_register_drivers(qcom_slim_ngd_drivers,
++					 ARRAY_SIZE(qcom_slim_ngd_drivers));
++}
++module_init(qcom_slim_ngd_init);
++
++static void __exit qcom_slim_ngd_exit(void)
++{
++	platform_unregister_drivers(qcom_slim_ngd_drivers,
++				    ARRAY_SIZE(qcom_slim_ngd_drivers));
++}
++module_exit(qcom_slim_ngd_exit);
++
+ MODULE_LICENSE("GPL v2");
+ MODULE_DESCRIPTION("Qualcomm SLIMBus NGD controller");

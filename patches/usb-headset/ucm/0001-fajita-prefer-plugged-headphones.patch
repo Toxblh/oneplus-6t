@@ -1,0 +1,24 @@
+--- a/OnePlus/fajita/HiFi.conf
++++ b/OnePlus/fajita/HiFi.conf
+@@ -129,7 +129,7 @@
+ 	]
+ 
+ 	Value {
+-		PlaybackPriority 30
++		PlaybackPriority 300
+ 		PlaybackPCM "hw:${CardId},4" # MultiMedia5
+ 		PlaybackMixer "default:${CardId}"
+ 		JackControl "Headphone Jack"
+@@ -150,10 +150,10 @@
+ 	]
+ 
+ 	Value {
+-		CapturePriority 30
++		CapturePriority 300
+ 		CapturePCM "hw:${CardId},5" # MultiMedia6
+ 		CaptureMixerElem "ADC2"
+ 		CaptureVolume "ADC2 Volume"
+-		JackControl "Headphone Jack"
++		JackControl "Headset Mic Jack"
+ 	}
+ }

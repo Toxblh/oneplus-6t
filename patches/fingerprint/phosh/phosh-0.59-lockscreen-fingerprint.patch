@@ -29,7 +29,7 @@ index ced5d2d..75c4d06 100644
  } PhoshLockscreenPrivate;
  
  G_DEFINE_TYPE_WITH_PRIVATE (PhoshLockscreen, phosh_lockscreen, PHOSH_TYPE_LAYER_SURFACE)
-@@ -400,6 +413,242 @@ focus_pin_entry (PhoshLockscreen *self, gboolean enable_osk)
+@@ -400,6 +413,240 @@ focus_pin_entry (PhoshLockscreen *self, gboolean enable_osk)
  }
  
  
@@ -165,11 +165,9 @@ index ced5d2d..75c4d06 100644
 +{
 +  gboolean present;
 +
-+  /* A finger on the sensor wakes a blanked screen, which has to light it */
++  /* A blanked screen is woken by pocketd: only it can tell a finger from a pocket */
 +  if (!g_variant_lookup (changed, "finger-present", "b", &present))
 +    return;
-+  if (present)
-+    g_signal_emit (self, signals[WAKEUP_OUTPUT], 0);
 +  /* The backlight goes up for the sensor: only the spot is to look brighter */
 +  phosh_shell_set_top_panel_hidden (phosh_shell_get_default (), present);
 +}
@@ -272,7 +270,7 @@ index ced5d2d..75c4d06 100644
  static void
  on_auth_authenticate_ready (GObject *source_object, GAsyncResult *result, gpointer user_data)
  {
-@@ -646,6 +895,7 @@ carousel_page_changed_cb (PhoshLockscreen *self,
+@@ -646,6 +893,7 @@ carousel_page_changed_cb (PhoshLockscreen *self,
      clear_input (self, TRUE);
    }
  
@@ -280,7 +278,7 @@ index ced5d2d..75c4d06 100644
    g_object_notify_by_pspec (G_OBJECT (self), props[PROP_PAGE]);
  }
  
-@@ -740,6 +990,7 @@ on_deck_visible_child_changed (PhoshLockscreen *self, GParamSpec *pspec, HdyDeck
+@@ -740,6 +988,7 @@ on_deck_visible_child_changed (PhoshLockscreen *self, GParamSpec *pspec, HdyDeck
  
    hdy_deck_set_can_swipe_forward (deck, swipe_forward);
    hdy_deck_set_can_swipe_back (deck, swipe_back);
@@ -288,7 +286,7 @@ index ced5d2d..75c4d06 100644
  }
  
  
-@@ -996,6 +1247,8 @@ phosh_lockscreen_constructed (GObject *object)
+@@ -996,6 +1245,8 @@ phosh_lockscreen_constructed (GObject *object)
    on_info_reveal_child_changed (self);
  
    phosh_lockscreen_add_background (self);
@@ -297,7 +295,7 @@ index ced5d2d..75c4d06 100644
  }
  
  static void
-@@ -1032,6 +1285,14 @@ phosh_lockscreen_dispose (GObject *object)
+@@ -1032,6 +1283,14 @@ phosh_lockscreen_dispose (GObject *object)
  
    g_clear_pointer (&priv->background, phosh_cp_widget_destroy);
  

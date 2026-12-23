@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""bt-call: перевести идущий звонок на Bluetooth-гарнитуру и держать там до конца.
+
+Запускать от пользователя сеанса, когда гарнитура подключена и звонок идёт.
+Ctrl+C или конец звонка возвращают трубку.
+"""
+import ctypes, json, re, signal, subprocess, sys, time
+
+CARD, PCM = "0", b"hw:0,6"  # VoiceMMode1, как у q6voiced
+RX = "{}_RX Voice Mixer VoiceMMode1"
+TX = "VoiceMMode1 Capture Mixer {}_TX"
+
+
+def run(*cmd, check=True):
+    return subprocess.run(cmd, check=check, text=True, stdout=subprocess.PIPE).stdout
+
+
+def headset(objects):
+    """(id, имя) первой bluez-карты в выводе pw-dump, иначе None"""
+    for o in objects:
+        props = (o.get("info") or {}).get("props") or {}
+        if o.get("type", "").endswith(":Device") and props.get("device.api") == "bluez5":
+            return o["id"], props["device.name"]
+
+
+def call_active(listing):
+    """есть ли в выводе mmcli --voice-list-calls живой звонок"""
+    return bool(re.search(r"\((active|dialing|ringing-in|ringing-out|held|waiting)\)", listing))
+
+
+def route(new, old):
+    # порт запоминает последняя записанная 1, поэтому сначала включаем новый
+    for name in (RX, TX):
+        run("amixer", "-q", "-c", CARD, "cset", f"name={name.format(new)}", "1")
+        run("amixer", "-q", "-c", CARD, "cset", f"name={name.format(old)}", "0")
+
+
+def open_voice(alsa):
+    """то же, что делает q6voiced: открыть и подготовить захват и воспроизведение"""
+    pcms = []
+    for stream in (1, 0):  # CAPTURE, PLAYBACK
+        pcm = ctypes.c_void_p()
+        rc = alsa.snd_pcm_open(ctypes.byref(pcm), PCM, stream, 1)  # NONBLOCK
+        if rc == 0:
+            pcms.append(pcm)
+            # S16_LE, RW_INTERLEAVED, 1 канал, 8 кГц
+            rc = alsa.snd_pcm_set_params(pcm, 2, 3, 1, 8000, 0, 500000)
+        if rc < 0:
+            for p in pcms:
+                alsa.snd_pcm_close(p)
+            raise SystemExit(f"голосовой поток не открылся ({rc}), смотрите journalctl -k")
+    return pcms
+
+
+def main():
+    calls = ("mmcli", "-m", "any", "--voice-list-calls")
+    dev = headset(json.loads(run("pw-dump")))
+    if not dev:
+        sys.exit("гарнитура не подключена")
+    if not call_active(run(*calls, check=False)):
+        sys.exit("нет звонка")
+    dev_id, name = dev
+    alsa = ctypes.CDLL("libasound.so.2")
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+
+    def sco(on):
+        run("pw-cli", "set-param", str(dev_id), "Props",
+            f"{{ bluetoothOffloadActive: {'true' if on else 'false'} }}", check=False)
+
+    pcms = []
+    run("sudo", "systemctl", "stop", "q6voiced")
+    try:
+        run("pactl", "set-card-profile", name, "headset-head-unit")
+        time.sleep(0.5)
+        sco(True)
+        route("SLIMBUS_7", "SLIMBUS_0")
+        pcms = open_voice(alsa)
+        print("звук в гарнитуре, Ctrl+C вернёт трубку")
+        while call_active(run(*calls, check=False)):
+            time.sleep(2)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        for p in pcms:
+            alsa.snd_pcm_close(p)
+        route("SLIMBUS_0", "SLIMBUS_7")
+        sco(False)
+        if call_active(run(*calls, check=False)):
+            # q6voiced не замечает уже идущий звонок, держим поток сами
+            pcms = open_voice(alsa)
+            print("звук в трубке")
+            while call_active(run(*calls, check=False)):
+                time.sleep(2)
+            for p in pcms:
+                alsa.snd_pcm_close(p)
+        run("sudo", "systemctl", "start", "q6voiced")
+
+
+def selftest():
+    assert headset([{"type": "PipeWire:Interface:Device", "id": 5, "info": {"props": {
+        "device.api": "bluez5", "device.name": "bluez_card.X"}}}]) == (5, "bluez_card.X")
+    assert headset([{"type": "PipeWire:Interface:Node", "id": 1, "info": None}]) is None
+    assert call_active("    /org/freedesktop/ModemManager1/Call/1 outgoing (active)")
+    assert not call_active("    /org/freedesktop/ModemManager1/Call/1 outgoing (terminated)")
+    assert not call_active("No calls were found")
+
+
+if __name__ == "__main__":
+    selftest() if sys.argv[1:] == ["--selftest"] else main()

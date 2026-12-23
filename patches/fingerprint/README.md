@@ -107,7 +107,7 @@ fprintd-verify
   `require-unlock`. На странице PIN-клавиатуры и при звонке — `VerifyStop`: круг
   иначе лежал бы на кнопках клавиатуры/звонка (сенсор у нижнего края, y≈2053).
 - `verify-match` → unlock; `verify-no-match` → повтор, до 5 за блокировку, потом только PIN.
-- `finger-present` → `wakeup-output`: палец на погасшем экране его включает.
+- `finger-present` на погасшем экране: экран зажигает `pocketd` (`../pocket/`), сначала спросив датчик приближения, иначе ладонь мигает экраном.
 - При уничтожении lockscreen → `VerifyStop` + `Release` (TA выгружается).
 
 ## PAM

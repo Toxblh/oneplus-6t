@@ -1,0 +1,28 @@
+Subject: [PATCH] scsi: ufs: ufs-qcom: do not enable the lane clocks twice on resume
+
+On resume with the link in hibern8, ufs_qcom_setup_clocks() enables the
+lane clocks and ufs_qcom_resume() enables them again, while suspend
+disables them once. Every runtime or system resume leaks a reference on
+all UFS clocks (host->clks holds every clock of the controller), so after
+the first one they are never gated, XO and GPLL0 stay voted for and the
+SoC cannot reach CX power collapse or AOSS sleep. On a OnePlus 6T
+gcc_ufs_phy_axi_clk had 2491 references after 6.5 hours.
+
+Mainline has the same check. is_lane_clks_enabled already tells the state: check it on enable, as it is
+checked on disable.
+
+---
+diff --git a/drivers/ufs/host/ufs-qcom.c b/drivers/ufs/host/ufs-qcom.c
+index bc037db..c344d97 100644
+--- a/drivers/ufs/host/ufs-qcom.c
++++ b/drivers/ufs/host/ufs-qcom.c
+@@ -356,6 +356,9 @@ static int ufs_qcom_enable_lane_clks(struct ufs_qcom_host *host)
+ {
+ 	int err;
+ 
++	if (host->is_lane_clks_enabled)
++		return 0;
++
+ 	err = clk_bulk_prepare_enable(host->num_clks, host->clks);
+ 	if (err)
+ 		return err;

@@ -1,0 +1,363 @@
+Subject: [PATCH] ASoC: codecs: add WCN3990 SCO over SLIMbus
+
+Port and channel setup of the Bluetooth chip for HFP calls.
+
+---
+ sound/soc/codecs/Kconfig        |   7 +
+ sound/soc/codecs/Makefile       |   2 +
+ sound/soc/codecs/wcn3990-slim.c | 309 ++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 318 insertions(+)
+
+diff --git a/sound/soc/codecs/Kconfig b/sound/soc/codecs/Kconfig
+index 29f1726..0d3ea3c 100644
+--- a/sound/soc/codecs/Kconfig
++++ b/sound/soc/codecs/Kconfig
+@@ -2435,6 +2435,13 @@ config SND_SOC_WCD934X
+ 	  The WCD9340/9341 is a audio codec IC Integrated in
+ 	  Qualcomm SoCs like SDM845.
+ 
++config SND_SOC_WCN3990_SLIM
++	tristate "WCN3990 Bluetooth SCO over SLIMbus"
++	depends on SLIMBUS
++	help
++	  SCO ports of the WCN3990 Bluetooth chip on SLIMbus, used by the audio
++	  DSP of SoCs like SDM845 for phone calls over a Bluetooth headset.
++
+ config SND_SOC_WCD937X
+ 	depends on SND_SOC_WCD937X_SDW
+ 	tristate
+diff --git a/sound/soc/codecs/Makefile b/sound/soc/codecs/Makefile
+index f1ba1ec..ced8899 100644
+--- a/sound/soc/codecs/Makefile
++++ b/sound/soc/codecs/Makefile
+@@ -358,6 +358,7 @@ snd-soc-wcd-common-y := wcd-common.o
+ snd-soc-wcd-mbhc-y := wcd-mbhc-v2.o
+ snd-soc-wcd9335-y := wcd9335.o
+ snd-soc-wcd934x-y := wcd934x.o
++snd-soc-wcn3990-slim-y := wcn3990-slim.o
+ snd-soc-wcd937x-y := wcd937x.o
+ snd-soc-wcd937x-sdw-y := wcd937x-sdw.o
+ snd-soc-wcd938x-y := wcd938x.o
+@@ -807,6 +808,7 @@ obj-$(CONFIG_SND_SOC_WCD_COMMON)	+= snd-soc-wcd-common.o
+ obj-$(CONFIG_SND_SOC_WCD_MBHC)	+= snd-soc-wcd-mbhc.o
+ obj-$(CONFIG_SND_SOC_WCD9335)	+= snd-soc-wcd9335.o
+ obj-$(CONFIG_SND_SOC_WCD934X)	+= snd-soc-wcd934x.o
++obj-$(CONFIG_SND_SOC_WCN3990_SLIM)	+= snd-soc-wcn3990-slim.o
+ obj-$(CONFIG_SND_SOC_WCD937X)	+= snd-soc-wcd937x.o
+ ifdef CONFIG_SND_SOC_WCD937X_SDW
+ # avoid link failure by forcing sdw code built-in when needed
+diff --git a/sound/soc/codecs/wcn3990-slim.c b/sound/soc/codecs/wcn3990-slim.c
+new file mode 100644
+index 0000000..efa25f2
+--- /dev/null
++++ b/sound/soc/codecs/wcn3990-slim.c
+@@ -0,0 +1,309 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * SCO ports of the WCN3990 Bluetooth chip on SLIMbus, for HFP calls that the
++ * audio DSP exchanges with the chip directly.
++ *
++ * Port programming follows the downstream btfm_slim_wcn3990.c,
++ * Copyright (c) 2016-2018, The Linux Foundation. All rights reserved.
++ *
++ * This is a platform device on purpose: the chip only shows up on the bus while
++ * Bluetooth is on, and a slim_driver would defer the whole sound card until
++ * then. The SLIMbus devices are looked up when a stream starts.
++ */
++
++#include <linux/delay.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/slimbus.h>
++#include <sound/pcm_params.h>
++#include <sound/soc.h>
++
++/* port registers, value elements of the interface device */
++#define WCN_REG(r)			(0x800 + (r))
++#define WCN_TX_CFG(p)			WCN_REG(0x50 + (p))
++#define WCN_TX_MULTI_CHNL(p)		WCN_REG(0x100 + 4 * (p))
++#define WCN_TX_OR_UR_CFG(p)		WCN_REG(0x1f0 + (p))
++#define WCN_RX_CFG(p)			WCN_REG(0x40 + (p) - 16)
++#define WCN_RX_MULTI_CHNL(p)		WCN_REG(0x180 + 4 * ((p) - 16))
++
++#define WCN_PORT_ENABLE			BIT(0)
++#define WCN_PORT_WM_L1			(0x1 << 1)
++#define WCN_PORT_WM_LB			(0xb << 1)
++#define WCN_OR_UR_AUTO_RECOVERY		0x3
++
++/* fixed by the chip firmware */
++#define WCN_PORT_TX_SCO			0
++#define WCN_PORT_RX_SCO			16
++/* SLIMbus channels, as downstream msm_wcn_init() assigns them */
++#define WCN_CH_RX_SCO			157
++#define WCN_CH_TX_SCO			161
++
++struct wcn3990_slim {
++	struct device *dev;
++	struct mutex lock;
++	struct slim_device *pgd, *ifd;	/* held while a stream is up */
++	struct slim_stream_runtime *stream[SNDRV_PCM_STREAM_LAST + 1];
++	unsigned int rate;
++};
++
++static struct slim_device *wcn3990_slim_get(struct wcn3990_slim *wcn,
++					    const char *prop)
++{
++	struct device_node *np = of_parse_phandle(wcn->dev->of_node, prop, 0);
++	struct slim_device *sdev;
++	struct device *dev;
++	int ret, retry = 20;
++
++	dev = np ? bus_find_device_by_of_node(&slimbus_bus, np) : NULL;
++	of_node_put(np);
++	if (!dev)
++		return ERR_PTR(-ENODEV);
++
++	sdev = to_slim_device(dev);
++	/* the chip may have been power cycled since: ask for the address again */
++	sdev->is_laddr_valid = false;
++	while ((ret = slim_get_logical_addr(sdev)) && --retry)
++		usleep_range(5000, 5100);
++	if (ret) {
++		dev_err(wcn->dev, "%s: not on the bus, is Bluetooth on? (%d)\n",
++			prop, ret);
++		put_device(dev);
++		return ERR_PTR(ret);
++	}
++	return sdev;
++}
++
++static void wcn3990_slim_put(struct wcn3990_slim *wcn)
++{
++	if (wcn->stream[SNDRV_PCM_STREAM_PLAYBACK] ||
++	    wcn->stream[SNDRV_PCM_STREAM_CAPTURE])
++		return;
++	if (wcn->ifd)
++		put_device(&wcn->ifd->dev);
++	if (wcn->pgd)
++		put_device(&wcn->pgd->dev);
++	wcn->ifd = wcn->pgd = NULL;
++}
++
++static int wcn3990_slim_port_enable(struct wcn3990_slim *wcn, bool rx)
++{
++	int ret;
++
++	if (rx) {
++		ret = slim_writeb(wcn->ifd, WCN_RX_MULTI_CHNL(WCN_PORT_RX_SCO),
++				  BIT(WCN_PORT_RX_SCO - 16));
++		return ret ?: slim_writeb(wcn->ifd, WCN_RX_CFG(WCN_PORT_RX_SCO),
++					  WCN_PORT_ENABLE | WCN_PORT_WM_LB);
++	}
++
++	ret = slim_writeb(wcn->ifd, WCN_TX_MULTI_CHNL(WCN_PORT_TX_SCO),
++			  BIT(WCN_PORT_TX_SCO));
++	ret = ret ?: slim_writeb(wcn->ifd, WCN_TX_OR_UR_CFG(WCN_PORT_TX_SCO),
++				 WCN_OR_UR_AUTO_RECOVERY);
++	return ret ?: slim_writeb(wcn->ifd, WCN_TX_CFG(WCN_PORT_TX_SCO),
++				  WCN_PORT_ENABLE | WCN_PORT_WM_L1);
++}
++
++static void wcn3990_slim_port_disable(struct wcn3990_slim *wcn, bool rx)
++{
++	slim_writeb(wcn->ifd, rx ? WCN_RX_CFG(WCN_PORT_RX_SCO) :
++		    WCN_TX_CFG(WCN_PORT_TX_SCO), 0);
++}
++
++/* a DPCM back end has its own rate only here, substream->runtime is the front end's */
++static int wcn3990_slim_hw_params(struct snd_pcm_substream *substream,
++				  struct snd_pcm_hw_params *params,
++				  struct snd_soc_dai *dai)
++{
++	struct wcn3990_slim *wcn = snd_soc_dai_get_drvdata(dai);
++
++	wcn->rate = params_rate(params);
++	return 0;
++}
++
++/*
++ * The stream comes up here and not in trigger(): the voice front end is
++ * hostless, q6voiced prepares it and never starts it.
++ */
++static int wcn3990_slim_prepare(struct snd_pcm_substream *substream,
++				struct snd_soc_dai *dai)
++{
++	struct wcn3990_slim *wcn = snd_soc_dai_get_drvdata(dai);
++	bool rx = substream->stream == SNDRV_PCM_STREAM_PLAYBACK;
++	unsigned int ch = rx ? WCN_CH_RX_SCO : WCN_CH_TX_SCO;
++	struct slim_stream_config cfg = {
++		.rate = wcn->rate,
++		.bps = 16,
++		.ch_count = 1,
++		.chs = &ch,
++		.port_mask = BIT(rx ? WCN_PORT_RX_SCO : WCN_PORT_TX_SCO),
++		.direction = substream->stream,
++	};
++	struct slim_stream_runtime *stream;
++	int ret = 0;
++
++	guard(mutex)(&wcn->lock);
++
++	if (wcn->stream[substream->stream])
++		return 0;
++
++	if (!wcn->pgd) {
++		struct slim_device *pgd, *ifd;
++
++		pgd = wcn3990_slim_get(wcn, "slim-pgd");
++		if (IS_ERR(pgd))
++			return PTR_ERR(pgd);
++		ifd = wcn3990_slim_get(wcn, "slim-ifd");
++		if (IS_ERR(ifd)) {
++			put_device(&pgd->dev);
++			return PTR_ERR(ifd);
++		}
++		wcn->pgd = pgd;
++		wcn->ifd = ifd;
++	}
++
++	stream = slim_stream_allocate(wcn->pgd, rx ? "bt-sco-rx" : "bt-sco-tx");
++	if (IS_ERR(stream)) {
++		ret = PTR_ERR(stream);
++		goto err_put;
++	}
++
++	ret = wcn3990_slim_port_enable(wcn, rx);
++	if (ret)
++		goto err_free;
++	ret = slim_stream_prepare(stream, &cfg);
++	if (ret)
++		goto err_port;
++	ret = slim_stream_enable(stream);
++	if (ret)
++		goto err_port;
++
++	wcn->stream[substream->stream] = stream;
++	dev_info(wcn->dev, "SCO %s up, %d Hz, channel %u\n", rx ? "rx" : "tx",
++		 cfg.rate, ch);
++	return 0;
++
++err_port:
++	slim_stream_unprepare(stream);
++	wcn3990_slim_port_disable(wcn, rx);
++err_free:
++	slim_stream_free(stream);
++err_put:
++	wcn3990_slim_put(wcn);
++	dev_err(wcn->dev, "SCO %s failed: %d\n", rx ? "rx" : "tx", ret);
++	return ret;
++}
++
++static int wcn3990_slim_hw_free(struct snd_pcm_substream *substream,
++				struct snd_soc_dai *dai)
++{
++	struct wcn3990_slim *wcn = snd_soc_dai_get_drvdata(dai);
++	struct slim_stream_runtime *stream;
++
++	guard(mutex)(&wcn->lock);
++
++	stream = wcn->stream[substream->stream];
++	if (!stream)
++		return 0;
++
++	slim_stream_disable(stream);
++	slim_stream_unprepare(stream);
++	wcn3990_slim_port_disable(wcn, substream->stream == SNDRV_PCM_STREAM_PLAYBACK);
++	slim_stream_free(stream);
++	wcn->stream[substream->stream] = NULL;
++	wcn3990_slim_put(wcn);
++	return 0;
++}
++
++static int wcn3990_slim_get_channel_map(const struct snd_soc_dai *dai,
++					unsigned int *tx_num, unsigned int *tx_slot,
++					unsigned int *rx_num, unsigned int *rx_slot)
++{
++	*rx_num = *tx_num = 1;
++	rx_slot[0] = WCN_CH_RX_SCO;
++	tx_slot[0] = WCN_CH_TX_SCO;
++	return 0;
++}
++
++static const struct snd_soc_dai_ops wcn3990_slim_dai_ops = {
++	.hw_params = wcn3990_slim_hw_params,
++	.prepare = wcn3990_slim_prepare,
++	.hw_free = wcn3990_slim_hw_free,
++	.get_channel_map = wcn3990_slim_get_channel_map,
++};
++
++#define WCN_PCM(_name) {						\
++	.stream_name = _name,						\
++	.channels_min = 1,						\
++	.channels_max = 1,						\
++	.rates = SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000,		\
++	.formats = SNDRV_PCM_FMTBIT_S16_LE,				\
++}
++
++static struct snd_soc_dai_driver wcn3990_slim_dais[] = {
++	{
++		.name = "wcn3990-sco-rx",
++		.id = 0,
++		.playback = WCN_PCM("BT SCO Playback"),
++		.ops = &wcn3990_slim_dai_ops,
++	}, {
++		.name = "wcn3990-sco-tx",
++		.id = 1,
++		.capture = WCN_PCM("BT SCO Capture"),
++		.ops = &wcn3990_slim_dai_ops,
++	},
++};
++
++static const struct snd_soc_dapm_widget wcn3990_slim_widgets[] = {
++	SND_SOC_DAPM_OUTPUT("BT SCO OUT"),
++	SND_SOC_DAPM_INPUT("BT SCO IN"),
++};
++
++static const struct snd_soc_dapm_route wcn3990_slim_routes[] = {
++	{ "BT SCO OUT", NULL, "BT SCO Playback" },
++	{ "BT SCO Capture", NULL, "BT SCO IN" },
++};
++
++static const struct snd_soc_component_driver wcn3990_slim_component = {
++	.dapm_widgets = wcn3990_slim_widgets,
++	.num_dapm_widgets = ARRAY_SIZE(wcn3990_slim_widgets),
++	.dapm_routes = wcn3990_slim_routes,
++	.num_dapm_routes = ARRAY_SIZE(wcn3990_slim_routes),
++	.endianness = 1,
++};
++
++static int wcn3990_slim_probe(struct platform_device *pdev)
++{
++	struct wcn3990_slim *wcn;
++
++	wcn = devm_kzalloc(&pdev->dev, sizeof(*wcn), GFP_KERNEL);
++	if (!wcn)
++		return -ENOMEM;
++	wcn->dev = &pdev->dev;
++	mutex_init(&wcn->lock);
++	platform_set_drvdata(pdev, wcn);
++
++	return devm_snd_soc_register_component(&pdev->dev, &wcn3990_slim_component,
++					       wcn3990_slim_dais,
++					       ARRAY_SIZE(wcn3990_slim_dais));
++}
++
++static const struct of_device_id wcn3990_slim_of_match[] = {
++	{ .compatible = "qcom,wcn3990-slim-audio" },
++	{}
++};
++MODULE_DEVICE_TABLE(of, wcn3990_slim_of_match);
++
++static struct platform_driver wcn3990_slim_driver = {
++	.probe = wcn3990_slim_probe,
++	.driver = {
++		.name = "wcn3990-slim-audio",
++		.of_match_table = wcn3990_slim_of_match,
++	},
++};
++module_platform_driver(wcn3990_slim_driver);
++
++MODULE_DESCRIPTION("WCN3990 Bluetooth SCO audio over SLIMbus");
++MODULE_LICENSE("GPL");
