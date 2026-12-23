@@ -1,0 +1,34 @@
+#!/bin/sh
+# Offline speech on the phone, no service and no network. Files live in ~/.local/share/op6t-speech (see README).
+# usage: op6t-speech text FILE        any audio or video -> text (GigaAM v4, Russian and English)
+#        op6t-speech say TEXT [WAV]   text -> voice (Supertonic 3, LANG_TTS=ru by default); plays it when WAV is not given
+set -eu
+D=${OP6T_SPEECH:-$HOME/.local/share/op6t-speech}
+export LD_LIBRARY_PATH="$D/sherpa/lib"
+T=$(mktemp -d)
+trap 'rm -rf "$T"' EXIT
+case ${1:-} in
+text)
+	ffmpeg -v error -i "$2" -ac 1 -ar 16000 -f segment -segment_time 25 "$T/%04d.wav"
+	# ponytail: cuts every 25 s, a word on the border may break; use sherpa-onnx-vad when that hurts
+	"$D/sherpa/bin/sherpa-onnx-offline" --num-threads=4 --model-type=nemo_transducer --tokens="$D/gigaam-v4/tokens.txt" \
+		--encoder="$D/gigaam-v4/encoder.int8.onnx" --decoder="$D/gigaam-v4/decoder.onnx" \
+		--joiner="$D/gigaam-v4/joiner.onnx" "$T"/*.wav > "$T/log" 2>&1 || { cat "$T/log" >&2; exit 1; }
+	python3 - "$T/log" <<-'P'
+	import json, sys
+	print(" ".join(json.loads(l)["text"].strip() for l in open(sys.argv[1]) if l.startswith("{")))
+	P
+	;;
+say)
+	O=${3:-$T/out.wav}
+	V=$D/supertonic
+	"$D/sherpa/bin/sherpa-onnx-offline-tts" --num-threads=4 --lang="${LANG_TTS:-ru}" \
+		--supertonic-duration-predictor="$V/duration_predictor.int8.onnx" \
+		--supertonic-text-encoder="$V/text_encoder.int8.onnx" \
+		--supertonic-vector-estimator="$V/vector_estimator.int8.onnx" --supertonic-vocoder="$V/vocoder.int8.onnx" \
+		--supertonic-tts-json="$V/tts.json" --supertonic-unicode-indexer="$V/unicode_indexer.bin" \
+		--supertonic-voice-style="$V/voice.bin" --output-filename="$O" "$2" > "$T/log" 2>&1 || { cat "$T/log" >&2; exit 1; }
+	[ -n "${3:-}" ] || pw-play "$O"
+	;;
+*)	sed -n '3,4s/^# //p' "$0"; exit 2 ;;
+esac
