@@ -215,6 +215,7 @@ struct icp_ctx {
 	struct mutex recipe_lock;
 	void *recipe;
 	u32 recipe_size;
+	struct ipe_ica *ica[VIDEO_MAX_FRAME];	/* warps of queued frames, by OUTPUT buffer, under recipe_lock */
 	struct icp_ref ref[IPE_REFS];
 	u32 seq;
 };
@@ -708,7 +709,10 @@ static int icp_refs_alloc(struct icp_ctx *ctx)
 	return 0;
 }
 
-/* The recipe describes the work, the V4L2 formats describe the buffers */
+/*
+ * The recipe describes the work, the V4L2 formats describe the buffers. A buffer may be larger than
+ * the image: the encoder wants the chroma of a 1080 line frame after line 1088.
+ */
 static int icp_apply_formats(struct icp_ctx *ctx, void *recipe)
 {
 	int i;
@@ -717,7 +721,7 @@ static int icp_apply_formats(struct icp_ctx *ctx, void *recipe)
 		struct ipe_image *im = ipe_port(recipe, i ? IPE_PORT_OUT : IPE_PORT_IN);
 		struct icp_fmt *f = &ctx->fmt[i];
 
-		if (im->width != f->width || im->height != f->height)
+		if (im->width > f->width || im->height > f->height)
 			return -EINVAL;
 		im->plane[0].stride = im->plane[1].stride = f->stride;
 		im->plane[0].height = f->height;
@@ -854,6 +858,7 @@ static void icp_device_run(void *priv)
 	struct vb2_v4l2_buffer *dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
 	void *frame = icp->work, *array = frame + IPE_FRAME_SIZE, *recipe = array + IPE_ARRAY_MAX;
 	u32 addr[IPE_PORTS] = { 0 }, size, i, id = ctx->seq & 1;
+	struct ipe_ica *ica;
 	const u32 cmd[] = { 40, CMD_ASYNC_INDIRECT, OP_IPE_FRAME, 0, 0, ctx->seq, 0, 1, icp->handle, l.frame };
 
 	v4l2_m2m_buf_copy_metadata(src, dst);
@@ -870,6 +875,12 @@ static void icp_device_run(void *priv)
 	scoped_guard(mutex, &ctx->recipe_lock) {
 		size = ctx->recipe_size;
 		memcpy(recipe, ctx->recipe, size);
+		ica = ctx->ica[src->vb2_buf.index];
+		ctx->ica[src->vb2_buf.index] = NULL;
+		i = ica ? ipe_ica_table(recipe) : 0;
+		if (i)
+			memcpy(recipe + i, ica->table, sizeof(ica->table));
+		kfree(ica);
 	}
 	ipe_frame_build(frame, array, recipe, &l, addr, ctx->seq);
 	memcpy(icp_sh(icp, SH_FRAME), frame, IPE_FRAME_SIZE);
@@ -1103,9 +1114,31 @@ static int icp_load_recipe(struct icp_ctx *ctx, const struct ipe_recipe_load *a)
 	return 0;
 }
 
+static int icp_set_ica(struct icp_ctx *ctx, const struct ipe_ica *a)
+{
+	struct ipe_ica *new;
+
+	guard(mutex)(&ctx->recipe_lock);
+	if (a->index >= ARRAY_SIZE(ctx->ica) || !ctx->recipe || !ipe_ica_table(ctx->recipe))
+		return -EINVAL;
+	new = kmemdup(a, sizeof(*a), GFP_KERNEL);
+	if (!new)
+		return -ENOMEM;
+	kfree(ctx->ica[a->index]);
+	ctx->ica[a->index] = new;
+	return 0;
+}
+
 static long icp_default(struct file *file, void *priv, bool valid_prio, unsigned int cmd, void *arg)
 {
-	return cmd == VIDIOC_IPE_RECIPE ? icp_load_recipe(icp_ctx(file), arg) : -ENOTTY;
+	switch (cmd) {
+	case VIDIOC_IPE_RECIPE:
+		return icp_load_recipe(icp_ctx(file), arg);
+	case VIDIOC_IPE_ICA:
+		return icp_set_ica(icp_ctx(file), arg);
+	default:
+		return -ENOTTY;
+	}
 }
 
 static const struct v4l2_ioctl_ops icp_ioctls = {
@@ -1163,6 +1196,8 @@ static int icp_release(struct file *file)
 	v4l2_fh_del(&ctx->fh, file);
 	v4l2_fh_exit(&ctx->fh);
 	kvfree(ctx->recipe);
+	for (int i = 0; i < ARRAY_SIZE(ctx->ica); i++)
+		kfree(ctx->ica[i]);
 	kfree(ctx);
 	return 0;
 }

@@ -9,3 +9,5 @@
     git -C camera-ppp apply ../patches/camera-ppp/*.patch
 
 Закрытых файлов OnePlus и Qualcomm (прошивки, калибровки, TA) здесь нет, только скрипты, которые берут их с самого телефона.
+
+Состояние железа: `docs/hardware-status.md`. Что проверить с человеком: `docs/human-checks.md`.
