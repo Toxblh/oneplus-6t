@@ -1,0 +1,4 @@
+cd ~/isp; P=~/git/camera-ppp-op6t; gcc -O2 -w -I. -I$P/src ispgen.c $P/build/libengine.a.p/src_process-imx519-film.c.o -o ispgen $(pkg-config --cflags --libs gio-2.0 epoxy) -lm || exit
+SE=$(media-ctl -d /dev/media0 -e "imx519 16-001a"); VI=$(media-ctl -d /dev/media0 -e msm_vfe0_video3); DD=/sys/kernel/debug/camss/vfe0
+t=0; for m in none cc,show tone cc+tone lsc abf bpc; do ./ispgen r$t d$t k=1 mods=$m 2>&1 | head -1; sudo cp r$t $DD/isp_regs; sudo cp d$t $DD/isp_dmi
+( for x in "128 128 128 128" "256 256 256 256" "400 400 400 400" "300 150 100 150" "100 300 100 300" "100 150 300 150" "80 80 80 80" "68 68 68 68"; do echo "solid $x"; echo "wait 6"; echo mean; [ $m = lsc ] && echo "mean 100 100 40 40"; done ) | sudo ./isplab $VI $SE 1920 1080 | cut -d" " -f1-3 | tr '\n' ';'; echo " $m"; t=$((t+1)); done; sudo cat $DD/status | grep -E "err|frames"
