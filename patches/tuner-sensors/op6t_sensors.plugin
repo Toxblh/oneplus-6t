@@ -1,0 +1,4 @@
+[Plugin]
+Name=Датчики OnePlus 6T
+Module=op6t_sensors
+Loader=python
