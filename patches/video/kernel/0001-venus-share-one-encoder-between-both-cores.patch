@@ -1,0 +1,24 @@
+media: venus: let one encoder use both cores
+
+4K60 and 1080p240 are more than one core can do even in low power mode, and
+decide_core() refused them. The vendor's driver shares such a session between
+the cores. Built, not tested yet.
+--- a/drivers/media/platform/qcom/venus/pm_helpers.c
++++ b/drivers/media/platform/qcom/venus/pm_helpers.c
+@@ -688,6 +688,17 @@
+ 		inst->clk_data.core_id = min_lp_coreid;
+ 		cu.video_core_enable_mask = min_lp_coreid;
+ 		move_core_to_power_save_mode(core, min_lp_coreid);
++	} else if (inst->session_type == VIDC_SESSION_TYPE_ENC &&
++		   core->res->vcodec_num > 1 && !min_load &&
++		   cur_inst_lp_load / 2 + min_lp_load <= max_freq) {
++		/*
++		 * 4K60 and 1080p240 are more than one core can do: share the
++		 * work, as the vendor's driver does in work mode 2.
++		 */
++		inst->clk_data.core_id = VIDC_CORE_ID_3;
++		cu.video_core_enable_mask = VIDC_CORE_ID_3;
++		power_save_mode_enable(inst, true);
+ 	} else {
+ 		dev_warn(core->dev, "HW can't support this load");
+ 		return -EINVAL;
