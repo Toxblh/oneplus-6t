@@ -5,17 +5,19 @@ Watches the touchscreen evdev node; when the display is off and two short taps l
 close together, emits KEY_WAKEUP from a uinput device. phoc treats every key of a
 keyboard as a wakeup key (gmobile GM_WAKEUP_KEY_DEFAULT=1) and unblanks; phoc itself
 drops touches while the output is disabled, so taps never reach apps.
+A tap with the proximity sensor covered (pocket) is ignored; no answer counts as not covered.
 
 Usage: dt2w.py            run (root: needs the evdev node and /dev/uinput)
        dt2w.py --selftest check the tap detector
-Knobs via env: DT2W_TAP_MS, DT2W_GAP_MS, DT2W_SLOP_PX, DT2W_DIST_PX, DT2W_DEV, DT2W_DPMS.
+Knobs via env: DT2W_TAP_MS, DT2W_GAP_MS, DT2W_SLOP_PX, DT2W_DIST_PX, DT2W_DEV, DT2W_DPMS, DT2W_PROX_MS.
 """
-import fcntl, glob, os, struct, sys, time
+import fcntl, glob, os, struct, sys, threading, time
 
 TAP_MS = int(os.environ.get("DT2W_TAP_MS", 250))    # max finger-down time of one tap
 GAP_MS = int(os.environ.get("DT2W_GAP_MS", 300))    # max pause between the two taps
 SLOP_PX = int(os.environ.get("DT2W_SLOP_PX", 40))   # max movement within one tap
 DIST_PX = int(os.environ.get("DT2W_DIST_PX", 120))  # max distance between the two taps
+PROX_MS = int(os.environ.get("DT2W_PROX_MS", 300))  # wait for the proximity sensor, 0 = do not ask
 DEV_NAME = os.environ.get("DT2W_DEV", "Synaptics S3706B")
 DPMS = os.environ.get("DT2W_DPMS", "/sys/class/drm/card0-DSI-1/dpms")
 
@@ -91,6 +93,27 @@ def screen_off():
         return False
 
 
+def ask_proximity(out):
+    sys.path.insert(0, "/usr/local/lib/motiond")
+    import see
+    s = see.See()   # closed with the socket, which also turns the sensor off
+    uid = s.lookup(["proximity"])["proximity"][0]
+    s.request(uid, 514)
+    end = time.monotonic() + 1
+    while not out and time.monotonic() < end:
+        out += [dict(see.parse(p)).get(1) == 1 for u, mid, _, p in s.recv(1) or [] if (u, mid) == (uid, 769)]
+
+
+def covered(ask=ask_proximity):
+    """Whether something covers the proximity sensor; False if it does not say so in PROX_MS."""
+    out = []
+    if PROX_MS:
+        t = threading.Thread(target=ask, args=(out,), daemon=True)
+        t.start()
+        t.join(PROX_MS / 1000)
+    return bool(out and out[-1])
+
+
 def wake(fd):
     for c, v in ((KEY_WAKEUP, 1), (0, 0), (KEY_WAKEUP, 0), (0, 0)):
         os.write(fd, EV.pack(0, 0, EV_KEY if c else EV_SYN, c, v))
@@ -107,8 +130,11 @@ def main():
             for i in range(0, len(data), EV.size):
                 sec, usec, type_, code, value = EV.unpack_from(data, i)
                 if det.feed(sec + usec / 1e6, type_, code, value) and screen_off():
-                    print("dt2w: double tap -> KEY_WAKEUP", flush=True)
-                    wake(ufd)
+                    if covered():
+                        print("dt2w: double tap, but proximity is covered", flush=True)
+                    else:
+                        print("dt2w: double tap -> KEY_WAKEUP", flush=True)
+                        wake(ufd)
 
 
 def selftest():
@@ -133,6 +159,12 @@ def selftest():
     tap(d, 0.0, 500, 1000, move=200); assert not tap(d, 0.25, 500, 1000), "swipe is no tap"
     d = Detector()
     tap(d, 0.0, 500, 1000, dur=0.6); assert not tap(d, 0.8, 500, 1000), "long press is no tap"
+    assert covered(lambda out: out.append(True)), "pocket"
+    assert not covered(lambda out: out.append(False)), "open"
+    t = time.monotonic()
+    assert not covered(lambda out: time.sleep(5)) and time.monotonic() - t < 1, "silent sensor"
+    threading.excepthook = lambda a: None
+    assert not covered(lambda out: 1 / 0), "broken sensor"
     print("selftest ok")
 
 
