@@ -139,6 +139,17 @@
 - Само назначение B1+B7+B40 в списке несущих не застали: модем падает раньше.
 - Вернуть все диапазоны: `sudo python3 /usr/local/lib/op6t-bands.py restore` (список в `/var/lib/op6t-bands.json`).
 
+### Список сочетаний OnePlus для России (`prune_ca_combos`), 23.12.2026
+
+- Вероятная причина падений: для VoLTE сменили MBN `Oversea-Commercial_DS` на `ROW_Commercial`, а список разрешённых сочетаний был только в первом
+  (`/policyman/carrier_policy.xml`, `russia_mccs`: 69 сочетаний, ни одного с B1). NV 28874 объявляет 1A-7A-40A, таблица РЧ его не знает.
+- `efs-read/prune-ca.py write ca-russia.txt` кладёт этот список в `/nv/item_files/modem/lte/rrc/cap/prune_ca_combos`; `off` убирает. Нужен `diag-router`.
+  Запись идёт командой EFS2 PUT (38): тело `len u32, flags u32, seq u16, данные, путь`, ответ `seq u16, errno i32`. Восемь байт стали item-файлом
+  (0160777), 820 байт обычным (0100777). На диск модем пишет при выключении, файл пережил две перезагрузки.
+- **Действует ли список, не доказано.** При возврате B1 на ходу (`mmcli --set-current-bands`) падения не было, но LTE пропала, модем застрял
+  на чужой GSM, повторный запрет не помог, помогла перезагрузка. Диапазоны менять только перед перезагрузкой.
+- Сейчас: список записан и B1 запрещён. Полный список диапазонов: `~/modem-before-b1.txt` на телефоне. Копия EFS: `/var/lib/rmtfs-volte.before-prune`.
+
 ### Предел числа несущих (`max_cc_supported`): пока не работает
 
 - В прошивке есть `/nv/item_files/modem/lte/rrc/cap/max_cc_supported` и `prune_ca_combos`, в EFS их нет. Формат нигде не описан.

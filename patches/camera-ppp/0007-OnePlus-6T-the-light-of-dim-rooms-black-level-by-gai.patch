@@ -1,0 +1,197 @@
+From fc6d8af5ee6c37611d1a681106b4a763e6d8e245 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Wed, 23 Dec 2026 19:09:17 +0000
+Subject: [PATCH] OnePlus 6T: the light of dim rooms, black level by gain,
+ focus that follows
+
+The estimate of the light wanted blue in every place it looked at and so kept only the bluish ones: lamp light came out yellow.
+Black of the IMX519 lies up to 1.3 below 64, by colour and gain; the shadows were cut off. Sharpness was measured on single pixels,
+which in a dim room is noise: now by blocks, and between taps the lens walks uphill from where it is instead of a sweep.
+---
+ src/camera-private.h      |  2 +-
+ src/camera.c              | 47 +++++++++++++++++++++++++++++++++------
+ src/process-imx519-film.c |  2 ++
+ src/process-imx519.c      |  2 ++
+ src/process.c             | 12 +++++++++-
+ tools/follow.c            |  8 +++++++
+ 6 files changed, 64 insertions(+), 9 deletions(-)
+ create mode 100644 tools/follow.c
+
+diff --git a/src/camera-private.h b/src/camera-private.h
+index 5c86e27..92143fc 100644
+--- a/src/camera-private.h
++++ b/src/camera-private.h
+@@ -71,7 +71,7 @@ struct _PppCamera {
+ 	float us, gain, tus, tgain, tev; int settle;       /* exposure now, and frames until it is on the sensor */
+ 	float mean, level;                            /* brightness of the newest frame, and its slow average */ float rg, bg, white;                          /* light estimate, 97th percentile for display */
+ 	float roix, roiy; gboolean tapped; gint64 tap_until;
+-	PppFocus fstate; int fpos, fwait, fiter, foff; gint64 fstart; int ffrom, fmoves; PppFocus flast; float slope, plast; int poslast; int sweep; float swept[8], ftrack; float pd, pdconf;
++	PppFocus fstate; int fpos, fwait, fiter, foff; gint64 fstart; int ffrom, fmoves; PppFocus flast; float slope, plast; int poslast; int sweep; float swept[8], ftrack; int climb, cdir, cbpos, clow; float cref, cbest, cside, cprev; gint64 cswept; float pd, pdconf;
+ 	Shot *want;                                   /* tripod burst being collected */ int wskip; float saved_us, saved_gain;
+ 	guint16 prow[192], pcol[256]; gboolean pvalid; float speed; int calm; float tmax; float px, py, sx, sy, step; /* path of the picture and its smoothed copy, sensor px */   /* hand movement, sensor px per ms */
+ 	double fps; gint64 last; int rot;            /* quarter turns of the picture: 1 portrait, 0 and 2 landscape */ double zoom, ev;
+diff --git a/src/camera.c b/src/camera.c
+index 7a98f32..45fa6e2 100644
+--- a/src/camera.c
++++ b/src/camera.c
+@@ -298,20 +298,53 @@ static gboolean phase_in(PppCamera *c, const Buf *b, float cx, float cy, int big
+ 	return *conf > .28f && ABS(bi - R) < R - 1;
+ }
+ /* contrast fallback for scenes without vertical structure */
++/* Differences between neighbouring blocks of 8 and of 16 pixels over the light itself. Single pixels showed nothing but noise in a dim room:
++ * their contrast had no peak at all where this one is 1.6 times what it is out of focus, and steady to 2 %. */
+ static float contrast(PppCamera *c, const Buf *b)
+ {
+-	int x0 = CLAMP((int) (c->roix * c->w) - 400, 8, c->w - 808) & ~1, y0 = CLAMP((int) (c->roiy * c->h) - 300, 8, c->h - 608) & ~1; double s = 0; guint8 r[3][1632];
+-	for (int y = y0; y < y0 + 600; y += 6) { for (int j = 0; j < 3; j++) memcpy(r[j], b->map + (size_t) (y + 2 * (j - 1)) * c->stride + (size_t) x0 * 2, sizeof r[j]); for (int x = 5; x < 800; x += 2) { int d = 4 * r[1][2*x] - r[0][2*x] - r[2][2*x] - r[1][2*x-4] - r[1][2*x+4]; d = MIN(ABS(d), 160); s += d * d; } }
+-	return s;
++	enum { N = 144, M = 112 }; const int w = MIN(N, (c->w - 16) / 8) & ~1, h = MIN(M, (c->h - 16) / 8) & ~1; static float g[M][N]; guint8 row[N * 16]; double s4 = 0, s8 = 0, sum = 0;
++	const int x0 = CLAMP((int) (c->roix * c->w) - w * 4, 8, c->w - w * 8 - 8) & ~1, y0 = CLAMP((int) (c->roiy * c->h) - h * 4, 8, c->h - h * 8 - 8) & ~1; memset(g, 0, sizeof g);
++	for (int y = 0; y < h * 8; y++) { memcpy(row, b->map + (size_t) (y0 + y) * c->stride + (size_t) x0 * 2, w * 16); float *o = g[y >> 3]; const guint8 *r = row + (y & 1 ? 0 : 2); for (int x = 0; x < w; x++, r += 16) o[x] += r[0] + r[4] + r[8] + r[12]; }
++	for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) { sum += g[y][x]; if (x) { float d = g[y][x] - g[y][x-1]; s4 += d * d; } if (y) { float d = g[y][x] - g[y-1][x]; s4 += d * d; } }
++#define Q(y, x) (.25f * (g[y][x] + g[y][(x) + 1] + g[(y) + 1][x] + g[(y) + 1][(x) + 1]))
++	for (int y = 0; y < h; y += 2) for (int x = 0; x < w; x += 2) { if (x) { float d = Q(y, x) - Q(y, x - 2); s8 += d * d; } if (y) { float d = Q(y, x) - Q(y - 2, x); s8 += d * d; } }
++#undef Q
++	const double n = w * h, mean = MAX(sum / n - 32 * c->m->eng->black, 8); return 1000 * (s4 / n + 8 * s8 / n) / (mean * mean);
+ }
+ /* a plain wall inside the small window: look wider before giving up */
+ static gboolean phase(PppCamera *c, const Buf *b, float cx, float cy, float *shift, float *conf) { *shift = *conf = 0; return c->m->pdaf && (phase_in(c, b, cx, cy, 1, shift, conf) || phase_in(c, b, cx, cy, 2, shift, conf)); }
++/* No phase: follow by sharpness. At rest the sharpness is only watched; when it has changed for a fifth of a second the lens walks
++ * uphill from where it is, turning round once if the first step was the wrong way. The whole range is swept only when neither
++ * side is better and the picture is much softer than it was. A tap walks the same way. */
++static void follow(PppCamera *c, const Buf *b)
++{
++	enum { STEP = 30, LOW = 60, HIGH = 560 }; const gboolean tap = c->fstate == PPP_FOCUS_SEEKING;
++	if (c->settle) return; const float v = contrast(c, b);
++	if (!c->climb) {
++		if (!tap) {
++			if (c->cref <= 0) { c->cref = v; c->clow = 0; return; }
++			if (fabsf(v - c->cref) < .12f * c->cref) { c->cref += .03f * (v - c->cref); c->clow = 0; return; }
++			if (++c->clow < 6 || c->speed > .2f) return; /* a passing hand, or the phone still turning */
++		}
++		c->climb = 1; c->cbest = v; c->cbpos = c->fpos; c->cside = c->cprev = 0; if (!c->cdir) c->cdir = 1; if (c->fpos + c->cdir * STEP > HIGH || c->fpos + c->cdir * STEP < LOW) c->cdir = -c->cdir; ppp_lens(c, c->fpos + c->cdir * STEP); return;
++	}
++	const int next = c->fpos + c->cdir * STEP;
++	if (v > c->cbest * 1.015f) { c->cprev = c->cbest; c->cbest = v; c->cbpos = c->fpos; c->climb = 3; if (next >= LOW && next <= HIGH) { ppp_lens(c, next); return; } c->cside = 0; }
++	else if (c->climb == 1) { c->climb = 2; c->cside = v; c->cprev = v; c->cdir = -c->cdir; const int back = c->cbpos + c->cdir * STEP; if (back >= LOW && back <= HIGH) { ppp_lens(c, back); return; } }
++	else c->cside = v;
++	/* the top lies between the two lower sides */
++	float a = c->cprev, e = c->cside, g = a - 2 * c->cbest + e, d = a > 0 && e > 0 && g < 0 ? CLAMP(.5f * (a - e) / g, -.5f, .5f) : 0; const gboolean peak = c->climb == 3 || MIN(a, e) < .96f * c->cbest;
++	const gboolean lost = !peak && (tap || c->cbest < .5f * c->cref) && g_get_monotonic_time() - c->cswept > 4 * G_USEC_PER_SEC;
++	ppp_lens(c, c->cbpos + lrintf(d * STEP * c->cdir)); c->climb = c->clow = 0; c->cref = 0;
++	if (lost) { c->cswept = g_get_monotonic_time(); c->fstate = PPP_FOCUS_SEEKING; c->sweep = 1; ppp_lens(c, 150); c->fwait = 3; } else c->fstate = PPP_FOCUS_LOCKED;
++}
+ static void focus_step(PppCamera *c, const Buf *b)
+ {
+ 	const gboolean moving = c->fwait > 0; if (moving) c->fwait--; /* counted down in any case: a long shot begun while the lens moved used to wait for it forever */
+ 	if (c->lfd < 0 || (c->want && (c->want->n || c->want->fixed))) return;
+ 	if (c->tapped && g_get_monotonic_time() > c->tap_until && c->fstate != PPP_FOCUS_SEEKING) { c->tapped = FALSE; c->roix = c->roiy = .5f; }
+ 	if (moving) return;
++	if (!c->m->pdaf && !c->sweep) { follow(c, b); return; }
+ 	float s, q; gboolean ok = phase(c, b, c->roix, c->roiy, &s, &q); c->pd = s; c->pdconf = q;
+ 	if (c->fstate != PPP_FOCUS_SEEKING) {
+ 		/* Follow, as dual-pixel cameras do: every frame, a share of the measured error straight away. The average of the last
+@@ -326,7 +359,7 @@ static void focus_step(PppCamera *c, const Buf *b)
+ 		enum { FIRST = 150, STEP = 48, COUNT = 8 }; int k = c->sweep - 1; c->swept[k] = contrast(c, b); if (++c->sweep <= COUNT) { ppp_lens(c, FIRST + STEP * (k + 1)); c->fwait = 1; return; }
+ 		int t = 0; float lo = c->swept[0]; for (int i = 1; i < COUNT; i++) { if (c->swept[i] > c->swept[t]) t = i; lo = MIN(lo, c->swept[i]); }
+ 		float d = 0; if (t && t < COUNT - 1) { float a = c->swept[t - 1], e = c->swept[t + 1], g = a - 2 * c->swept[t] + e; if (g < 0) d = .5f * (a - e) / g; }
+-		gboolean sure = c->swept[t] > 1.12f * lo; ppp_lens(c, sure ? lrintf(FIRST + STEP * (t + d)) : 240); c->sweep = 0; c->fstate = sure ? PPP_FOCUS_LOCKED : PPP_FOCUS_FAILED; return;
++		gboolean sure = c->swept[t] > 1.12f * lo; ppp_lens(c, sure ? lrintf(FIRST + STEP * (t + d)) : 240); c->sweep = 0; c->cref = 0; c->fstate = sure ? PPP_FOCUS_LOCKED : PPP_FOCUS_FAILED; return;
+ 	}
+ 	if (ok) {
+ 		if (fabsf(s) < (c->fiter > 2 ? .3f : c->tapped && !c->fiter ? PD_GOOD : .22f)) { c->fstate = PPP_FOCUS_LOCKED; return; }
+@@ -789,10 +822,10 @@ int ppp_get_pending(void) { return g_atomic_int_get(&pending); }
+ void ppp_camera_focus_at(PppCamera *c, double x, double y)
+ {
+ 	float m[6]; g_mutex_lock(&c->lock); ppp_mapping(c, c->video ? 1 : c->zoom, 0, 0, m); c->roix = CLAMP(m[0] * x + m[2] * y + m[4], .05, .95); c->roiy = CLAMP(m[1] * x + m[3] * y + m[5], .05, .95);
+-	c->tapped = TRUE; c->tap_until = g_get_monotonic_time() + 15 * G_USEC_PER_SEC; if (c->lfd >= 0) { c->fstate = PPP_FOCUS_SEEKING; c->fiter = c->sweep = c->foff = 0; } else c->fstate = PPP_FOCUS_LOCKED; if (c->video) ppp_video_focus(c); g_mutex_unlock(&c->lock);
++	c->tapped = TRUE; c->tap_until = g_get_monotonic_time() + 15 * G_USEC_PER_SEC; if (c->lfd >= 0) { c->fstate = PPP_FOCUS_SEEKING; c->fiter = c->sweep = c->foff = c->climb = 0; } else c->fstate = PPP_FOCUS_LOCKED; if (c->video) ppp_video_focus(c); g_mutex_unlock(&c->lock);
+ }
+ void ppp_camera_set_rotation(PppCamera *c, int quarter_turns) { g_mutex_lock(&c->lock); c->rot = quarter_turns; g_mutex_unlock(&c->lock); }
+-void ppp_camera_move_lens(PppCamera *c, int pos) { g_mutex_lock(&c->lock); ppp_lens(c, pos); c->foff = 0; c->fstart = g_get_monotonic_time(); g_mutex_unlock(&c->lock); }
++void ppp_camera_move_lens(PppCamera *c, int pos) { g_mutex_lock(&c->lock); ppp_lens(c, pos); c->foff = 0; c->climb = 0; c->fstart = g_get_monotonic_time(); g_mutex_unlock(&c->lock); }
+ void ppp_camera_set_zoom(PppCamera *c, double z) { g_mutex_lock(&c->lock); c->zoom = CLAMP(z, 1, 8); g_mutex_unlock(&c->lock); }
+ void ppp_camera_set_brightness(PppCamera *c, double ev) { g_mutex_lock(&c->lock); c->ev = CLAMP(ev, -3, 3); g_mutex_unlock(&c->lock); }
+ double ppp_camera_get_progress(PppCamera *c) { if (g_mutex_trylock(&c->lock)) { c->progress = c->want && c->want->fixed ? c->want->n / (double) c->want->target : -1; /* ordinary photos queue up, the button stays free */ g_mutex_unlock(&c->lock); } return c->progress; }
+@@ -815,7 +848,7 @@ PppCamera *ppp_camera_new(int which, gboolean video, GError **error)
+ 	c->plain = c->m->front && !video && !g_getenv("PPP_FILTER") && !ppp_set_ctrl(c->sfd, PPP_PIXEL_FILTER, 0); if (c->m->front && !c->plain) ppp_set_ctrl(c->sfd, PPP_PIXEL_FILTER, 1); c->m->eng->plain(c->plain); if (c->plain) g_message("front: the sensor's pixel filter is off");
+ 	c->tmax = 20000; c->tev = 120000; ppp_expose(c, 20000, 6); c->us = c->tus; c->gain = c->tgain; if (c->lfd >= 0) ppp_lens(c, last_focus);
+ 	if (video ? !ppp_video_start(c, error) : !stream(c, error)) { ppp_camera_free(c); return NULL; }
+-	if (film) ppp_film_new(c); c->slope = PD_STEP; c->fstate = c->lfd >= 0 && !video ? PPP_FOCUS_SEEKING : PPP_FOCUS_IDLE; c->fwait = c->lfd >= 0 ? 8 : 0; c->thread = g_thread_new("camera", video ? ppp_video_run : run, c); return c;
++	if (film) ppp_film_new(c); c->slope = PD_STEP; c->fstate = c->lfd >= 0 && (!video || film) ? PPP_FOCUS_SEEKING : PPP_FOCUS_IDLE; c->fwait = c->lfd >= 0 ? 8 : 0; c->thread = g_thread_new("camera", video ? ppp_video_run : run, c); return c;
+ }
+ void ppp_camera_free(PppCamera *c)
+ {
+diff --git a/src/process-imx519-film.c b/src/process-imx519-film.c
+index a0a829f..558af2a 100644
+--- a/src/process-imx519-film.c
++++ b/src/process-imx519-film.c
+@@ -10,5 +10,7 @@
+ #define OP_LSC_DAY CAL_IMX519_DAY
+ #define OP_M CAL_IMX519_M
+ #define OP_M_DAY CAL_IMX519_M_DAY
++/* over 64, R Gr Gb B at gains 1 2 4 8 16: two exposures of one scene, carried on to none */
++#define OP_BLACKS { { -.47f, -.26f, -.26f, .02f }, { -.60f, -.34f, -.38f, -.02f }, { -.67f, -.39f, -.43f, -.02f }, { -.91f, -.59f, -.60f, -.11f }, { -1.30f, -.88f, -.93f, -.24f } }
+ #define OP_LIGHTS { { .847f, .309f }, { .550f, .507f }, { .451f, .646f } }   /* A, D50, D75: com.qti.tuned.semco_imx519 0xda186e */
+ #include "process.c"
+diff --git a/src/process-imx519.c b/src/process-imx519.c
+index 8bbc62c..94a3f36 100644
+--- a/src/process-imx519.c
++++ b/src/process-imx519.c
+@@ -7,6 +7,8 @@
+ #define OP_LSC_DAY CAL_IMX519_DAY
+ #define OP_M CAL_IMX519_M
+ #define OP_M_DAY CAL_IMX519_M_DAY
++/* over 64, R Gr Gb B at gains 1 2 4 8 16: two exposures of one scene, carried on to none */
++#define OP_BLACKS { { -.47f, -.26f, -.26f, .02f }, { -.60f, -.34f, -.38f, -.02f }, { -.67f, -.39f, -.43f, -.02f }, { -.91f, -.59f, -.60f, -.11f }, { -1.30f, -.88f, -.93f, -.24f } }
+ #define OP_LIGHTS { { .847f, .309f }, { .550f, .507f }, { .451f, .646f } }   /* A, D50, D75: com.qti.tuned.semco_imx519 0xda186e */
+ #define OP_ENGINE ppp_imx519
+ #include "process.c"
+diff --git a/src/process.c b/src/process.c
+index 32c35f8..1d696e1 100644
+--- a/src/process.c
++++ b/src/process.c
+@@ -265,7 +265,11 @@ static void black_sites(float gain, float o[4])
+ 	static const float open[4][5] = { { 1, .13f, .24f, -.07f, -.02f }, { 4, -.24f, -.28f, -.72f, -.84f }, { 8, -1.05f, -1.66f, -2.84f, -1.21f }, { 16, -1.67f, -2.94f, -5.31f, -2.13f } }; const float (*at)[5] = g_plain ? open : filtered;
+ 	int k = 0; while (k < 2 && gain > at[k+1][0]) k++; const float t = CLAMP((gain - at[k][0]) / (at[k+1][0] - at[k][0]), 0.f, 1.f); for (int i = 0; i < 4; i++) o[i] = at[k][i+1] + t * (at[k+1][i+1] - at[k][i+1]);
+ #elif defined(PPP_OP6T)
++#ifdef OP_BLACKS
++	static const float at[5][4] = OP_BLACKS; const float e = CLAMP(log2f(MAX(gain, 1.f)), 0.f, 3.999f); const int k = e; for (int i = 0; i < 4; i++) o[i] = at[k][i] + (e - k) * (at[k+1][i] - at[k][i]);
++#else
+ 	(void) gain; memset(o, 0, 4 * sizeof *o);
++#endif
+ #else
+ 	static const float at[5][2] = { { 1, .27f }, { 4, 1.3f }, { 8, 1.5f }, { 14, .5f }, { 16, .5f } }; float b = at[0][1];
+ 	for (int i = 0; i < 4; i++) if (gain > at[i][0]) b = at[i][1] + (at[i+1][1] - at[i][1]) * MIN((gain - at[i][0]) / (at[i+1][0] - at[i][0]), 1.f);
+@@ -289,7 +293,13 @@ static void light_from_cells(const float cells[48 * 64][3], float *orr, float *o
+ 	for (int cy = 1; cy < 48; cy++) for (int cx = 1; cx < 64; cx++) {
+ 		float s[3]; memcpy(s, cells[cy * 64 + cx], sizeof s); int li = (cy * 16 / 48) * 17 + cx * 16 / 64;
+ 		for (int c = 0; c < 3; c++) s[c] *= g_lsc[c][li];
+-		s[0] /= SEE_R; s[2] /= SEE_B; if (s[1] < 4 || s[0] < 1 || s[2] < 1) continue;
++		s[0] /= SEE_R; s[2] /= SEE_B; 
++#ifdef PPP_OP6T
++		/* green alone decides: asking for blue as well kept only the bluish places of a dim room, and it came out yellow */
++		if (s[1] < 1.5f || s[0] < .1f || s[2] < .1f) continue;
++#else
++		if (s[1] < 4 || s[0] < 1 || s[2] < 1) continue;
++#endif
+ 		/* along u - v the tint cancels: that gives the place on the line, what is left is the tint */
+ 		float u = logf(s[0] / s[1]), v = logf(s[2] / s[1]), d = u - v, t, at; int k = d < P[1][0] - P[1][1]; float a0 = P[k][0] - P[k][1], a1 = P[k+1][0] - P[k+1][1]; at = (d - a0) / (a1 - a0);
+ 		if (at < -.15f || at > 1.15f) continue; at = CLAMP(at, 0.f, 1.f); float tint = P[k][0] + at * (P[k+1][0] - P[k][0]) - u; t = (k * len[0] + at * len[k]) / all * (NT - 1); float g = (tint - G0) / DG;
+diff --git a/tools/follow.c b/tools/follow.c
+new file mode 100644
+index 0000000..6d627ee
+--- /dev/null
++++ b/tools/follow.c
+@@ -0,0 +1,8 @@
++/* Focus that follows: knocks the lens off to both sides and prints how it comes back. follow [CAMERA] */
++#include "../src/camera-private.h"
++int main(int argc, char **argv)
++{
++	GError *e = NULL; PppCamera *c = ppp_camera_new(argc > 1 ? atoi(argv[1]) : 0, FALSE, &e); if (!c) { puts(e->message); return 1; } g_usleep(4000000); int home = c->fpos; printf("start %d\n", home);
++	const int off[] = { 120, -90, 0 }; for (int k = 0; k < 3; k++) { if (off[k]) ppp_camera_move_lens(c, home + off[k]); else ppp_camera_focus_at(c, .5, .5); int n = 0, was = -1; for (int i = 0; i < 150; i++) { g_usleep(20000); if (c->fpos != was) { printf("%d@%d ", was = c->fpos, i * 20); n++; } } printf("| %+d, %d moves, sharpness %.4f\n", c->fpos - home, n, c->cref); }
++	ppp_camera_free(c); return 0;
++}
+-- 
+2.50.1
+

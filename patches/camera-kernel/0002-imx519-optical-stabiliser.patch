@@ -10,7 +10,7 @@ offer V4L2_CID_IMAGE_STABILIZATION.
 Signed-off-by: Anton Palgunov <toxblh@gmail.com>
 ---
 --- a/drivers/media/i2c/imx519.c	2026-12-23 18:22:19.134726088 +0000
-+++ b/drivers/media/i2c/imx519.c	2026-12-23 18:22:19.139312962 +0000
++++ b/drivers/media/i2c/imx519.c	2026-12-23 19:04:41.724853586 +0000
 @@ -10,6 +10,7 @@
  #include <linux/clk.h>
  #include <linux/delay.h>
@@ -32,7 +32,7 @@ Signed-off-by: Anton Palgunov <toxblh@gmail.com>
  	/* PHY configuration (C-PHY or D-PHY), set at probe */
  	const struct imx519_phy_config *phy_cfg;
  
-@@ -1395,6 +1402,190 @@
+@@ -1395,6 +1402,203 @@
  	return ret;
  }
  
@@ -44,7 +44,8 @@ Signed-off-by: Anton Palgunov <toxblh@gmail.com>
 + */
 +#define BU24218_ADDR		0x3e
 +#define BU24218_EEPROM		0x50
-+#define BU24218_EEPROM_CAL	0x0110
++#define BU24218_EEPROM_ID	0x0110
++#define BU24218_EEPROM_CAL	0x0112	/* right after the ID */
 +#define BU24218_PROG		0x0000
 +#define BU24218_PROG_LEN	0x0854
 +#define BU24218_COEF		0x1c00
@@ -160,6 +161,12 @@ Signed-off-by: Anton Palgunov <toxblh@gmail.com>
 +		goto out;
 +	}
 +
++	/* 0x24 is this chip; another one needs another program */
++	ret = bu24218_read(imx519, BU24218_EEPROM, BU24218_EEPROM_ID, sum, 2);
++	if (!ret && get_unaligned_le16(sum) != 0x24)
++		ret = -ENODEV;
++	if (ret)
++		goto out;
 +	ret = bu24218_read(imx519, BU24218_EEPROM, BU24218_EEPROM_CAL, cal,
 +			   sizeof(cal));
 +	if (ret)
@@ -205,6 +212,12 @@ Signed-off-by: Anton Palgunov <toxblh@gmail.com>
 +		ret = -ETIMEDOUT;
 +	if (!ret)
 +		ret = bu24218_write8(imx519, BU24218_CTRL, BU24218_CTRL_CENTRE);
++	msleep(30);
++	/* what the vendor's kernel sends once after the calibration */
++	if (!ret)
++		ret = bu24218_write8(imx519, 0x614f, 1);
++	if (!ret)
++		ret = bu24218_write8(imx519, 0x6023, 0);
 +	if (ret)
 +		goto out;
 +	msleep(30);
@@ -223,7 +236,7 @@ Signed-off-by: Anton Palgunov <toxblh@gmail.com>
  static int imx519_set_ctrl(struct v4l2_ctrl *ctrl)
  {
  	struct imx519 *imx519 =
-@@ -1458,6 +1649,10 @@
+@@ -1458,6 +1662,10 @@
  		ret = imx519_set_frame_length(imx519,
  					      imx519->mode->height + ctrl->val);
  		break;
@@ -234,7 +247,7 @@ Signed-off-by: Anton Palgunov <toxblh@gmail.com>
  	case V4L2_CID_HBLANK:
  	case V4L2_CID_LINK_FREQ:
  	case V4L2_CID_PIXEL_RATE:
-@@ -1795,8 +1990,11 @@
+@@ -1795,8 +2003,11 @@
  		return ret;
  
  	/* set stream on register */
@@ -247,7 +260,7 @@ Signed-off-by: Anton Palgunov <toxblh@gmail.com>
  }
  
  /* Stop streaming */
-@@ -1818,6 +2016,10 @@
+@@ -1818,6 +2029,10 @@
  	struct i2c_client *client = v4l2_get_subdevdata(sd);
  	int ret = 0;
  
@@ -258,7 +271,7 @@ Signed-off-by: Anton Palgunov <toxblh@gmail.com>
  	mutex_lock(&imx519->mutex);
  	if (imx519->streaming == enable) {
  		mutex_unlock(&imx519->mutex);
-@@ -1884,6 +2086,10 @@
+@@ -1884,6 +2099,10 @@
  		goto reg_off;
  	}
  
@@ -269,7 +282,7 @@ Signed-off-by: Anton Palgunov <toxblh@gmail.com>
  	gpiod_set_value_cansleep(imx519->reset_gpio, 0);
  	usleep_range(IMX519_XCLR_MIN_DELAY_US,
  		     IMX519_XCLR_MIN_DELAY_US + IMX519_XCLR_DELAY_RANGE_US);
-@@ -1901,6 +2107,9 @@
+@@ -1901,6 +2120,9 @@
  	struct v4l2_subdev *sd = i2c_get_clientdata(client);
  	struct imx519 *imx519 = to_imx519(sd);
  
@@ -279,7 +292,7 @@ Signed-off-by: Anton Palgunov <toxblh@gmail.com>
  	gpiod_set_value_cansleep(imx519->reset_gpio, 1);
  	regulator_bulk_disable(ARRAY_SIZE(imx519_supply_name), imx519->supplies);
  	clk_disable_unprepare(imx519->xclk);
-@@ -1917,6 +2126,7 @@
+@@ -1917,6 +2139,7 @@
  	struct v4l2_subdev *sd = i2c_get_clientdata(client);
  	struct imx519 *imx519 = to_imx519(sd);
  
@@ -287,7 +300,7 @@ Signed-off-by: Anton Palgunov <toxblh@gmail.com>
  	if (imx519->streaming)
  		imx519_stop_streaming(imx519);
  
-@@ -2054,6 +2264,11 @@
+@@ -2054,6 +2277,11 @@
  	if (imx519->hblank)
  		imx519->hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
  
@@ -299,7 +312,7 @@ Signed-off-by: Anton Palgunov <toxblh@gmail.com>
  	imx519->exposure = v4l2_ctrl_new_std(ctrl_hdlr, &imx519_ctrl_ops,
  					     V4L2_CID_EXPOSURE,
  					     IMX519_EXPOSURE_MIN,
-@@ -2238,6 +2453,16 @@
+@@ -2238,6 +2466,16 @@
  	if (ret)
  		return dev_err_probe(dev, ret, "failed to get regulators\n");
  
@@ -316,7 +329,7 @@ Signed-off-by: Anton Palgunov <toxblh@gmail.com>
  	/* Request optional enable pin */
  	imx519->reset_gpio = devm_gpiod_get_optional(dev, "reset",
  						     GPIOD_OUT_LOW);
-@@ -2312,6 +2537,7 @@
+@@ -2312,6 +2550,7 @@
  	struct imx519 *imx519 = to_imx519(sd);
  
  	v4l2_async_unregister_subdev(sd);
@@ -324,7 +337,7 @@ Signed-off-by: Anton Palgunov <toxblh@gmail.com>
  	media_entity_cleanup(&sd->entity);
  	imx519_free_controls(imx519);
  
-@@ -2343,3 +2569,4 @@
+@@ -2343,3 +2582,4 @@
  MODULE_AUTHOR("Lee Jackson <info@arducam.com>");
  MODULE_DESCRIPTION("Sony IMX519 sensor driver");
  MODULE_LICENSE("GPL");
