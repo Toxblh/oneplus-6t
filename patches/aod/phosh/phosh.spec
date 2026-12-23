@@ -64,6 +64,7 @@ Patch5: %name-0.48.0-alt-app-grig-keyboard-fix.patch
 # OnePlus 6T: unlock the lock screen with fprintd (fingerprint) besides the PIN
 Patch10: %name-0.59-lockscreen-fingerprint.patch
 Patch11: %name-0.59-hide-top-panel-for-aod.patch
+Patch12: %name-0.59-brightness.patch
 
 %define gmobile_ver 0.1.0
 %define feedback_ver 0.7.0
@@ -207,6 +208,7 @@ mv libcall-ui-%callui_ver subprojects/libcall-ui
 #%%patch5 -p1 -b .osk
 %patch10 -p1 -b .fp
 %patch11 -p1 -b .aod
+%patch12 -p1 -b .brightness
 sed -i 's|\(User=\)1000|\1%dev_uid|' data/%name.service
 # full path to capsh
 sed -i 's|\(capsh\)|/sbin/\1|' data/%name.service
@@ -361,6 +363,7 @@ xvfb-run %__meson_test
 %changelog
 * Wed Dec 23 2026 OnePlus 6T local build <root@localhost> 0.59.0-alt1.op6t3
 - hide the top panel while the always-on display is shown
+- smooth automatic brightness, high brightness mode in sunlight, DC dimming
 
 * Tue Dec 22 2026 OnePlus 6T local build <root@localhost> 0.59.0-alt1.op6t1
 - lockscreen: unlock with a fingerprint through fprintd (PIN unchanged)

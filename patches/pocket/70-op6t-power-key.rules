@@ -1,2 +1,2 @@
-# pocketd (user session) has to know that the screen was turned on with the power key
-SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="pm8941_pwrkey", TAG+="uaccess"
+# pocketd (user session) has to know that the screen was turned on with the power key, and to grab the touchscreen
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="pm8941_pwrkey|Synaptics S3706B", TAG+="uaccess"

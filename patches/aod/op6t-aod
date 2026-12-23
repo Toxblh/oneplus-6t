@@ -12,7 +12,7 @@ for a finger or a double tap, as pocketd does. Pocketd leaves the screen alone w
 Raw Wayland client on the connection class of fp-spot, proximity from pocketd. Knobs (environment of the unit):
   AOD_NITS=5             brightness of the clock; 2..50, OnePlus uses 10 and 50
   AOD_OFF=23:00-07:00    hours without it, empty = never off
-  AOD_PANEL_LP=0         10 or 50 = use the panel's low power mode of so many nits (module in kernel/)
+  AOD_PANEL_LP=0         10 or 50 = use the panel's low power mode of so many nits (../display/kernel/0066)
 Usage: op6t-aod | op6t-aod --selftest | op6t-aod --png FILE
 """
 import datetime
@@ -44,7 +44,7 @@ FULL_NITS, GAMMA = 430, 2.2             # the panel at full backlight, and its g
 W, H = 1080, 2340                       # panel, physical pixels
 CW, CH = 760, 420                       # the clock's picture
 BACKLIGHT = "/sys/class/backlight/ae94000.dsi.0/"
-LP_ATTR = "/sys/devices/op6t-aod/aod"
+LP_ATTR = BACKLIGHT + "device/aod"      # ../display/kernel/0066
 NAME = "ru.op6t.Aod"                    # on the session bus while shown: phosh hides its top bar
 TAP, GAP, NEAR = 0.25, 0.3, 120         # double tap as in dt2w: s, s, panel pixels
 ASK = 0.3                               # s to wait for proximity

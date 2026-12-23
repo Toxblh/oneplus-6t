@@ -44,6 +44,26 @@ the detector.
    wake. Look at `G_MESSAGES_DEBUG=all` from phoc: it logs "Keycode 143 pressed.
    is_wakeup=1".
 
+## Жесты на погашенном экране (23.12.2026)
+
+| Рисунок | По умолчанию |
+|---|---|
+| V | фонарик (белый светодиод, 40 %; ещё раз V: выключить) |
+| два пальца вниз | музыка: пуск / пауза |
+| < и > | предыдущая и следующая песня |
+| O | распознаётся, действия нет: `O=wake` зажжёт экран |
+
+Настройка: `DT2W_GESTURES="V=torch II=play <=prev >=next"` в unit, пусто = выключить. Рисунок от 250 точек, до 2 с, одним движением.
+При закрытом датчике приближения не работают. Работают, пока телефон не спит: во сне сенсор сообщает только касания (`../kernel/0063`).
+Камеру по O не сделали: поверх экрана блокировки phosh её не покажет.
+Кнопки плеера идут с отдельного устройства `dt2w media`; `70-dt2w.rules` не даёт им зажигать экран.
+
+Проверено на телефоне: поддельный тачскрин через uinput, все пять рисунков узнаны, с закрытым датчиком ни одного; рукой не проверено.
+
+    sudo install -m644 70-dt2w.rules /etc/udev/rules.d/; sudo udevadm control --reload; sudo systemctl restart dt2w
+
+Откат: `sudo install -m755 ~/agent-display/backup/dt2w /usr/local/bin/dt2w; sudo systemctl restart dt2w`.
+
 ## Battery
 
 Nothing new is drawn. The controller already runs at full scan rate while the

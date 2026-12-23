@@ -1,6 +1,6 @@
 # /etc/systemd/user/pocketd.service
 [Unit]
-Description=Pocket mode (turns a locked screen off again when proximity is covered)
+Description=Pocket mode (a locked screen ignores touches while proximity is covered)
 PartOf=graphical-session.target
 After=graphical-session.target mobi.phosh.Shell.service
 StartLimitIntervalSec=0

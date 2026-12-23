@@ -1,0 +1,2 @@
+# media keys from gestures on the dark screen must not light it (phoc wakes up on any other key)
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="dt2w media", ENV{GM_WAKEUP_KEY_DEFAULT}="0"

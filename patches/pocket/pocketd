@@ -1,28 +1,36 @@
 #!/usr/bin/python3
-"""Pocket mode for phosh on the OnePlus 6T: a locked screen that lights up in a pocket goes dark again.
+"""Pocket mode for phosh on the OnePlus 6T: a locked screen that lights up in a pocket ignores touches.
 
 As OpPreventModeCtrl in OxygenOS: proximity is asked only while the lock screen is lit. Covered
-when it lights up: off at once; covered later: off after 2 s. OxygenOS covers the lock screen
-with a blocking picture instead. Never during a call or after an urgent notification (alarm).
-Turned on with the power key while covered: stays on until it is uncovered and covered again, so a
-stuck sensor cannot lock anyone out. No answer from the sensor: nothing happens.
+when it lights up: no touches at once; covered later: after 2 s. Uncovered: they work again. OxygenOS
+shows a picture on top, here the touchscreen is grabbed: the kernel gives it back whenever this ends.
+Still covered BLANK_S later the screen goes off, as phosh itself would only do that after minutes.
+Never sooner and at most BLANKS times in BLANK_WINDOW_S: turning the panel on and off many times a minute hung
+the phone (a brightness fade of phosh written to a panel already off, see kernel/0065).
+
+Never during a call or after an urgent notification (alarm). Turned on with the power key while
+covered: touches work until it is uncovered and covered again, so a stuck sensor cannot lock anyone
+out. No answer from the sensor: nothing happens.
 
 Also lights the dark screen for a finger on the fingerprint sensor, unless covered: a palm is a finger too.
 
 pocketd | pocketd --selftest | pocketd --sensor (one reading and its delay)
-Knobs (environment of the unit): POCKET_COVER_S=2, POCKET_ALARM_S=300
+Knobs (environment of the unit): POCKET_COVER_S=2, POCKET_ALARM_S=300, POCKET_BLANK_S=8 (0 = never)
 """
-import json, os, struct, sys, time
+import fcntl, json, os, struct, sys, time
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, "/usr/local/lib/motiond")
 
 COVER_S = float(os.environ.get("POCKET_COVER_S", 2))    # covered this long under a lit lock screen
+BLANK_S = float(os.environ.get("POCKET_BLANK_S", 8))    # longer than phosh's fade of 4 s
+BLANKS, BLANK_WINDOW_S = 3, 300
 FINGER_S = 0.3                  # a dark screen waits this long for proximity, then lights up anyway
 ALARM_S = float(os.environ.get("POCKET_ALARM_S", 300))  # hands off after an urgent notification
 AOD = "ru.op6t.Aod"             # on the session bus while the clock is shown; it minds the pocket itself
 EV = struct.Struct("llHHi")     # struct input_event, 64-bit
 EV_KEY, KEY_POWER = 1, 116
+EVIOCGRAB, EVIOCGKEY, BTN_TOUCH = 0x40044590, 0x80604518, 0x14a     # EVIOCGKEY(96)
 ON_CHANGE, NEAR_EVENT = 514, 769
 
 
@@ -31,14 +39,15 @@ def log(*a):
 
 
 class Logic:
-    """io: sensor(on), screen(on), after(seconds, function) -> function that cancels it."""
+    """io: sensor(on), screen(on), touch(on), after(seconds, function) -> function that cancels it."""
 
     def __init__(self, io):
         self.io = io
         self.lit = self.locked = self.power = self.aod = self.alarm = False
         self.calls = set()
-        self.sensing = self.first = self.blanked = self.finger = False
-        self.cancel = self.cancel_alarm = lambda: None
+        self.sensing = self.first = self.blanked = self.finger = self.blocked = False
+        self.cancel = self.cancel_alarm = self.cancel_blank = lambda: None
+        self.budget = BLANKS
 
     def busy(self):
         return bool(self.calls) or self.alarm
@@ -48,6 +57,7 @@ class Logic:
         if want != self.sensing:
             self.sensing = want
             self.cancel()
+            self.block(False)
             self.io.sensor(want)
 
     def on_finger(self):
@@ -99,16 +109,34 @@ class Logic:
         if near and self.first and self.power:
             pass
         elif near and self.first:
-            self.blank("lit up in a pocket")
-        elif near:
-            self.cancel = self.io.after(COVER_S, lambda: self.blank("covered"))
+            self.block(True, "lit up in a pocket")
+        elif near and not self.blocked:
+            self.cancel = self.io.after(COVER_S, lambda: self.block(True, "covered"))
+        elif not near:
+            self.block(False)
         self.first = False
 
-    def blank(self, why):
-        if self.sensing:
-            log(f"pocketd: {why}, screen off")
-            self.blanked = True
-            self.io.screen(False)
+    def block(self, on, why=""):
+        """Touches off, and the screen a while later; or touches on."""
+        if on == self.blocked:
+            return
+        self.blocked = on
+        self.cancel_blank()
+        log(f"pocketd: {why}, touch off" if on else "pocketd: touch on")
+        self.io.touch(not on)
+        if on and BLANK_S:
+            self.cancel_blank = self.io.after(BLANK_S, self.blank)
+
+    def blank(self):
+        if not self.budget:
+            return log("pocketd: screen off too often, leaving it to phosh")
+        self.budget -= 1
+        self.io.after(BLANK_WINDOW_S, self.refill)
+        self.blanked = True
+        self.io.screen(False)
+
+    def refill(self):
+        self.budget += 1
 
     def set(self, **kw):
         """locked, aod or calls changed: whatever is covered now was not lit up by a tap."""
@@ -137,6 +165,7 @@ class Io:
 
     def __init__(self, ses):
         self.ses, self.sock, self.watch = ses, None, 0
+        self.touchscreen, self.touch_wanted = open_input("Synaptics S3706B"), True
 
     def after(self, seconds, fn):
         done = []
@@ -151,6 +180,24 @@ class Io:
     def screen(self, on):
         self.ses.call("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver", "org.gnome.ScreenSaver",
                       "SetActive", GLib.Variant("(b)", (not on,)), None, 0, 2000, None, None)
+
+    def touch(self, on):
+        """Grabbed, the touchscreen's events go nowhere else. Ends with this process at the latest."""
+        self.touch_wanted = on
+        if not self.touch_try():
+            GLib.timeout_add(50, lambda: not self.touch_try())
+
+    def touch_try(self):
+        """Not in the middle of a touch: phoc would never see the finger lifted."""
+        keys = bytearray(96)
+        fcntl.ioctl(self.touchscreen, EVIOCGKEY, keys)
+        if not self.touch_wanted and keys[BTN_TOUCH // 8] >> BTN_TOUCH % 8 & 1:
+            return False
+        try:
+            fcntl.ioctl(self.touchscreen, EVIOCGRAB, int(not self.touch_wanted))
+        except OSError as e:    # already so
+            log("pocketd: touchscreen:", e)
+        return True
 
     def sensor(self, on):
         if self.watch:
@@ -188,19 +235,19 @@ def urgent(msg):
             or hints.get("priority", {}).get("data") == "urgent")
 
 
-def power_key():
+def open_input(name):
     for i in range(32):
         try:
             with open(f"/sys/class/input/event{i}/device/name") as f:
-                if f.read().strip() == "pm8941_pwrkey":
+                if f.read().strip() == name:
                     return os.open(f"/dev/input/event{i}", os.O_RDONLY | os.O_NONBLOCK)
         except FileNotFoundError:
             continue
-    sys.exit("pocketd: no power key")
+    sys.exit(f"pocketd: no input device {name}")
 
 
 def main():
-    key = power_key()       # without it the user could be locked out: do not run at all
+    key = open_input("pm8941_pwrkey")       # without it the user could be locked out: do not run at all
     system, ses = (Gio.bus_get_sync(t, None) for t in (Gio.BusType.SYSTEM, Gio.BusType.SESSION))
     io = Io(ses)
     lg = io.logic = Logic(io)
@@ -276,6 +323,7 @@ def selftest():
     class Fake:
         def sensor(self, on): out.append("sensor on" if on else "sensor off")
         def screen(self, on): out.append("light" if on else "dark")
+        def touch(self, on): out.append("touch on" if on else "touch off")
 
         def after(self, s, fn):
             t = [s, fn]
@@ -294,20 +342,30 @@ def selftest():
         t[1]()
 
     lg = fresh(); assert out == [], "screen off: sensor off"
-    lg.on_screen(True); lg.on_near(True); lg.on_screen(False)
-    assert out == ["sensor on", "dark", "sensor off"], "in a pocket"
-    lg = fresh(); lg.on_screen(True); lg.on_near(False); lg.on_near(True); assert "dark" not in out
-    expire(COVER_S); assert out[-1] == "dark", "put into a pocket while lit"
+    lg.on_screen(True); lg.on_near(True); assert out == ["sensor on", "touch off"], "in a pocket"
+    lg.on_near(True); assert len(timers) == 1, "said twice"
+    expire(BLANK_S); assert out[-1] == "dark"
+    lg.on_screen(False); assert out[-2:] == ["touch on", "sensor off"], "dt2w needs the touchscreen"
+    lg.on_screen(True); lg.on_near(True); lg.on_near(False)
+    assert out[-1] == "touch on" and [t[0] for t in timers] == [BLANK_WINDOW_S], "out of the pocket"
+    lg = fresh()
+    for i in range(BLANKS + 2):
+        lg.on_screen(True); lg.on_near(True); expire(BLANK_S); lg.on_screen(False)
+    assert out.count("dark") == BLANKS, "never on and off without end"
+    expire(BLANK_WINDOW_S); lg.on_screen(True); lg.on_near(True); expire(BLANK_S); assert out[-1] == "dark"
+    lg = fresh(); lg.on_screen(True); lg.on_near(False); lg.on_near(True); assert "touch off" not in out
+    expire(COVER_S); assert out[-1] == "touch off", "put into a pocket while lit"
     lg = fresh(); lg.on_screen(True); lg.on_near(False); lg.on_near(True); lg.on_near(False)
-    assert not timers, "a hand passing by"
+    assert not timers and "touch off" not in out, "a hand passing by"
     lg.on_near(True); lg.set(locked=False); assert out[-1] == "sensor off" and not timers, "unlocked"
     lg = fresh(); lg.on_power_key(); lg.on_screen(True); lg.on_near(True)
     assert out == ["sensor on"] and not timers, "power key while covered"
-    lg.on_near(False); lg.on_near(True); expire(COVER_S); assert out[-1] == "dark", "power key, then a pocket"
-    lg.on_screen(False); lg.on_screen(True); lg.on_near(True); assert out[-1] == "dark", "power key counts once"
+    lg.on_near(False); lg.on_near(True); expire(COVER_S); assert out[-1] == "touch off", "power key, then a pocket"
+    lg.on_screen(False); lg.on_screen(True); lg.on_near(True); assert out[-1] == "touch off", "power key counts once"
+    lg.set(calls={1}); assert out[-2:] == ["touch on", "sensor off"] and not timers, "called in a pocket"
     lg = fresh(calls={1}); lg.on_screen(True); assert out == [], "call"
     lg.set(calls=set()); lg.on_near(True); assert out == ["sensor on"], "call over, still at the ear"
-    expire(COVER_S); assert out[-1] == "dark", "call over, in a pocket"
+    expire(COVER_S); expire(BLANK_S); assert out[-1] == "dark", "call over, in a pocket"
     lg.set(calls={2}); lg.on_screen(False); assert out[-1] == "light", "call while turning it off"
     lg = fresh(); lg.on_alarm(); lg.on_screen(True); assert out == [], "alarm"
     expire(ALARM_S); assert out == ["sensor on"], "alarm over"

@@ -1,0 +1,477 @@
+Smooth automatic brightness (a step every frame or two instead of every 150-400 ms), the high
+brightness mode of the OnePlus 6T's panel in direct sunlight, and DC dimming (GSettings
+mobi.phosh.shell.brightness dc-dimming). Needs ../kernel/0066 for the high brightness mode.
+On top of ../../aod/phosh/.
+
+diff --git a/data/mobi.phosh.shell.gschema.xml b/data/mobi.phosh.shell.gschema.xml
+index 12df724..064f6f2 100644
+--- a/data/mobi.phosh.shell.gschema.xml
++++ b/data/mobi.phosh.shell.gschema.xml
+@@ -123,6 +123,16 @@
+         Fixed offset added to the calculated auto brightnes value.
+       </description>
+     </key>
++    <key name="dc-dimming" type="b">
++      <default>false</default>
++      <summary>Dim the picture instead of the backlight at low brightness</summary>
++      <description>
++        An OLED panel flickers more the lower its brightness. When
++        enabled the panel isn't set below a quarter of its range, the
++        rest is done by darkening the picture. Costs shades in dark
++        areas. Needs a display that supports gamma tables.
++      </description>
++    </key>
+   </schema>
+ 
+   <schema id="mobi.phosh.shell.cell-broadcast" path="/mobi/phosh/shell/cell-broadcast/">
+diff --git a/src/backlight-sysfs.c b/src/backlight-sysfs.c
+index 40a9656..d81cfae 100644
+--- a/src/backlight-sysfs.c
++++ b/src/backlight-sysfs.c
+@@ -19,6 +19,15 @@
+ 
+ #include <gudev/gudev.h>
+ 
++#include <math.h>
++
++#define BRIGHTNESS_SCHEMA_ID "mobi.phosh.shell.brightness"
++#define KEY_DC_DIMMING "dc-dimming"
++
++/* The OnePlus 6T's panel: the lowest level without much flicker, as in OxygenOS */
++#define DC_LEVEL 260
++#define DC_GAMMA 2.2
++
+ /**
+  * PhoshBacklightSysfs:
+  *
+@@ -28,6 +37,7 @@
+ enum {
+   PROP_0,
+   PROP_CONNECTOR_NAME,
++  PROP_DIM,
+   PROP_LAST_PROP
+ };
+ static GParamSpec *props[PROP_LAST_PROP];
+@@ -43,6 +53,11 @@ struct _PhoshBacklightSysfs {
+ 
+   GUdevDevice   *device;
+   PhoshDBusLoginSession *session_proxy;
++
++  /* DC dimming: the panel stays at DC_LEVEL, the picture gets darker */
++  GSettings     *settings;
++  int            level;         /* The level asked for */
++  double         dim;           /* What to multiply the picture with */
+ };
+ 
+ static void initable_iface_init (GInitableIface *iface);
+@@ -50,6 +65,28 @@ static void initable_iface_init (GInitableIface *iface);
+ G_DEFINE_TYPE_WITH_CODE (PhoshBacklightSysfs, phosh_backlight_sysfs, PHOSH_TYPE_BACKLIGHT,
+                          G_IMPLEMENT_INTERFACE (G_TYPE_INITABLE, initable_iface_init))
+ 
++static void
++set_dim (PhoshBacklightSysfs *self, double dim)
++{
++  if (G_APPROX_VALUE (self->dim, dim, DBL_EPSILON))
++    return;
++
++  self->dim = dim;
++  g_object_notify_by_pspec (G_OBJECT (self), props[PROP_DIM]);
++}
++
++
++static double
++level_to_dim (PhoshBacklightSysfs *self, int level)
++{
++  if (level <= 0 || level >= DC_LEVEL ||
++      !g_settings_get_boolean (self->settings, KEY_DC_DIMMING))
++    return 1.0;
++
++  return pow ((double)level / DC_LEVEL, 1.0 / DC_GAMMA);
++}
++
++
+ static void
+ on_dbus_login_session_brightness_set (GObject      *source_object,
+                                       GAsyncResult *res,
+@@ -104,6 +141,11 @@ phosh_backlight_sysfs_set_level (PhoshBacklight      *backlight,
+   if (!self->session_proxy)
+     return;
+ 
++  self->level = brightness;
++  set_dim (self, level_to_dim (self, brightness));
++  if (self->dim < 1.0)
++    brightness = DC_LEVEL;
++
+   g_debug ("Setting brightness via logind: %d", brightness);
+   phosh_dbus_login_session_call_set_brightness (self->session_proxy,
+                                                 "backlight",
+@@ -130,6 +172,14 @@ phosh_backlight_sysfs_update (PhoshBacklightSysfs *self)
+   }
+ 
+   level = g_ascii_strtoll (contents, NULL, 0);
++  if (level == DC_LEVEL && level_to_dim (self, self->level) < 1.0) {
++    /* Our own doing, or somebody else restored what they had found */
++    level = self->level;
++    set_dim (self, level_to_dim (self, level));
++  } else {
++    /* Somebody else's level, e.g. to light a fingerprint sensor: show it as is */
++    set_dim (self, 1.0);
++  }
+   phosh_backlight_backend_update_level (PHOSH_BACKLIGHT (self), level);
+ }
+ 
+@@ -149,6 +199,14 @@ on_backlight_changed (PhoshBacklightSysfs *self,
+ }
+ 
+ 
++static void
++on_dc_dimming_changed (PhoshBacklightSysfs *self)
++{
++  if (self->level > 0)
++    phosh_backlight_sysfs_set_level (PHOSH_BACKLIGHT (self), self->level, NULL, NULL, NULL);
++}
++
++
+ static gboolean
+ phosh_backlight_sysfs_get_udev_info (GUdevDevice         *device,
+                                      int                 *minout,
+@@ -274,6 +332,25 @@ phosh_backlight_sysfs_set_property (GObject      *object,
+ }
+ 
+ 
++static void
++phosh_backlight_sysfs_get_property (GObject    *object,
++                                    guint       property_id,
++                                    GValue     *value,
++                                    GParamSpec *pspec)
++{
++  PhoshBacklightSysfs *self = PHOSH_BACKLIGHT_SYSFS (object);
++
++  switch (property_id) {
++  case PROP_DIM:
++    g_value_set_double (value, self->dim);
++    break;
++  default:
++    G_OBJECT_WARN_INVALID_PROPERTY_ID (object, property_id, pspec);
++    break;
++  }
++}
++
++
+ static void
+ phosh_backlight_sysfs_dispose (GObject *object)
+ {
+@@ -285,6 +362,7 @@ phosh_backlight_sysfs_dispose (GObject *object)
+   g_clear_pointer (&self->connector_name, g_free);
+   g_clear_object (&self->device);
+   g_clear_object (&self->session_proxy);
++  g_clear_object (&self->settings);
+ 
+   G_OBJECT_CLASS (phosh_backlight_sysfs_parent_class)->dispose (object);
+ }
+@@ -297,6 +375,7 @@ phosh_backlight_sysfs_class_init (PhoshBacklightSysfsClass *klass)
+   PhoshBacklightClass *backlight_class = PHOSH_BACKLIGHT_CLASS (klass);
+ 
+   object_class->set_property = phosh_backlight_sysfs_set_property;
++  object_class->get_property = phosh_backlight_sysfs_get_property;
+   object_class->dispose = phosh_backlight_sysfs_dispose;
+ 
+   backlight_class->set_level = phosh_backlight_sysfs_set_level;
+@@ -306,6 +385,15 @@ phosh_backlight_sysfs_class_init (PhoshBacklightSysfsClass *klass)
+     g_param_spec_string ("connector-name", "", "",
+                          NULL,
+                          G_PARAM_WRITABLE | G_PARAM_CONSTRUCT_ONLY | G_PARAM_STATIC_STRINGS);
++  /**
++   * PhoshBacklightSysfs:dim:
++   *
++   * What the picture has to be multiplied with to get the brightness asked for
++   */
++  props[PROP_DIM] =
++    g_param_spec_double ("dim", "", "",
++                         0.0, 1.0, 1.0,
++                         G_PARAM_READABLE | G_PARAM_EXPLICIT_NOTIFY | G_PARAM_STATIC_STRINGS);
+ 
+   g_object_class_install_properties (object_class, PROP_LAST_PROP, props);
+ }
+@@ -314,6 +402,10 @@ phosh_backlight_sysfs_class_init (PhoshBacklightSysfsClass *klass)
+ static void
+ phosh_backlight_sysfs_init (PhoshBacklightSysfs *self)
+ {
++  self->dim = 1.0;
++  self->settings = g_settings_new (BRIGHTNESS_SCHEMA_ID);
++  g_signal_connect_swapped (self->settings, "changed::" KEY_DC_DIMMING,
++                            G_CALLBACK (on_dc_dimming_changed), self);
+ }
+ 
+ 
+diff --git a/src/brightness-manager.c b/src/brightness-manager.c
+index 1585fa1..d15d6e2 100644
+--- a/src/brightness-manager.c
++++ b/src/brightness-manager.c
+@@ -16,6 +16,10 @@
+ #include "shell-priv.h"
+ #include "util.h"
+ 
++#include <fcntl.h>
++#include <glib/gstdio.h>
++#include <unistd.h>
++
+ #define KEYBINDINGS_SCHEMA_ID "org.gnome.shell.keybindings"
+ #define KEYBINDING_KEY_BRIGHTNESS_UP "screen-brightness-up"
+ #define KEYBINDING_KEY_BRIGHTNESS_DOWN "screen-brightness-down"
+@@ -27,6 +31,17 @@
+ #define BRIGHTNESS_SCHEMA_ID "mobi.phosh.shell.brightness"
+ #define BRIGHTNESS_KEY_AUTO_BRIGHTNESS_OFFSET "auto-brightness-offset"
+ 
++/*
++ * High brightness mode of the OnePlus 6T's panel, for direct sunlight. The
++ * driver leaves it by itself two minutes after the last request.
++ */
++#define HBM_PATH          "/sys/class/backlight/ae94000.dsi.0/device/hbm"
++#define HBM_TEMP_PATH     "/sys/class/power_supply/bq27411-0/temp"
++#define HBM_MIN_BASE      1.25 /* Only the brightest bucket: on over 7000 lux, off below 5000 */
++#define HBM_MAX_TEMP      450  /* Battery, 0.1 °C */
++#define HBM_RESUME_TEMP   420
++#define HBM_RENEW_SECONDS 60
++
+ /**
+  * PhoshBrightnessManager:
+  *
+@@ -75,6 +90,11 @@ struct _PhoshBrightnessManager {
+     gboolean can_night_light;
+   } auto_brightness;
+ 
++  struct {
++    gboolean on;
++    uint     id;
++  } hbm;
++
+   struct {
+     double target;
+     double start;
+@@ -97,6 +117,69 @@ G_DEFINE_TYPE_WITH_CODE (PhoshBrightnessManager,
+                          G_IMPLEMENT_INTERFACE (PHOSH_DBUS_TYPE_BRIGHTNESS,
+                                                 phosh_brightness_manager_brightness_init))
+ 
++static gboolean
++hbm_write (gboolean on)
++{
++  g_autofd int fd = open (HBM_PATH, O_WRONLY | O_CLOEXEC);
++
++  return fd >= 0 && write (fd, on ? "1" : "0", 1) == 1;
++}
++
++
++static gboolean
++hbm_too_hot (gboolean on)
++{
++  g_autofree char *temp = NULL;
++
++  /* Not knowing is a reason not to */
++  if (!g_file_get_contents (HBM_TEMP_PATH, &temp, NULL, NULL))
++    return TRUE;
++
++  return g_ascii_strtoll (temp, NULL, 10) >= (on ? HBM_MAX_TEMP : HBM_RESUME_TEMP);
++}
++
++
++static gboolean on_hbm_renew (gpointer user_data);
++
++static void
++update_hbm (PhoshBrightnessManager *self)
++{
++  gboolean want;
++
++  /* Only on top of a backlight that got all the way up and wasn't turned down by the user */
++  want = self->backlight &&
++    self->auto_brightness.enabled &&
++    !self->dimmed &&
++    phosh_auto_brightness_get_brightness (self->auto_brightness.tracker) > HBM_MIN_BASE &&
++    phosh_backlight_get_relative (self->backlight) > 0.999;
++
++  /* Look again later in case it's only too hot */
++  if (want && !self->hbm.id)
++    self->hbm.id = g_timeout_add_seconds (HBM_RENEW_SECONDS, on_hbm_renew, self);
++  else if (!want)
++    g_clear_handle_id (&self->hbm.id, g_source_remove);
++
++  want = want && !hbm_too_hot (self->hbm.on);
++  if (!want && !self->hbm.on)
++    return;
++
++  self->hbm.on = hbm_write (want) && want;
++  g_debug ("High brightness mode: %d", self->hbm.on);
++}
++
++
++static gboolean
++on_hbm_renew (gpointer user_data)
++{
++  PhoshBrightnessManager *self = user_data;
++
++  self->hbm.id = 0;
++  update_hbm (self);
++
++  return G_SOURCE_REMOVE;
++}
++
++
+ /* https://en.wikipedia.org/wiki/Smoothstep */
+ static double
+ smoothstep (float t)
+@@ -124,6 +207,7 @@ on_transition_step (gpointer user_data)
+   if (self->transition.elapsed >= self->transition.duration) {
+     g_debug ("Brightness transition done at %f, target: %f", next, self->transition.target);
+     phosh_backlight_set_relative (self->backlight, next);
++    update_hbm (self);
+     goto end;
+   }
+ 
+@@ -142,12 +226,13 @@ on_transition_step (gpointer user_data)
+ #define AUTO_DOWN_INTERVAL 400 /* ms */
+ #define AUTO_MAX_DURATION  4000 /* ms */
+ #define AUTO_STEP_CHANGE   0.025
++#define AUTO_STEP_INTERVAL 33 /* ms, how often the backlight changes meanwhile */
+ 
+ static void
+ transition_to_brightness (PhoshBrightnessManager *self, double target)
+ {
+   double current = phosh_backlight_get_relative (self->backlight);
+-  uint steps;
++  double interval;
+ 
+   g_clear_handle_id (&self->transition.id, g_source_remove);
+ 
+@@ -155,17 +240,13 @@ transition_to_brightness (PhoshBrightnessManager *self, double target)
+   if (G_APPROX_VALUE (current, self->transition.target, DBL_EPSILON))
+     return;
+ 
+-  self->transition.interval = target > current ? AUTO_UP_INTERVAL : AUTO_DOWN_INTERVAL;
++  interval = target > current ? AUTO_UP_INTERVAL : AUTO_DOWN_INTERVAL;
+ 
++  self->transition.interval = AUTO_STEP_INTERVAL;
+   self->transition.elapsed = 0;
+   self->transition.start = current;
+-  steps = ceil (ABS (self->transition.target - self->transition.start) / 0.025);
+-  if (steps * self->transition.interval > AUTO_MAX_DURATION) {
+-    g_debug ("Limiting max transition duration from %.0fms to %dms",
+-             steps * self->transition.interval, AUTO_MAX_DURATION);
+-    steps = ceil (AUTO_MAX_DURATION / self->transition.interval);
+-  }
+-  self->transition.duration = steps * self->transition.interval;
++  self->transition.duration = MIN (ABS (target - current) / AUTO_STEP_CHANGE * interval,
++                                   AUTO_MAX_DURATION);
+ 
+   g_debug ("Starting auto brightness transition from %.2f to %.2f, duration: %.2fms",
+            self->transition.start, self->transition.target, self->transition.duration);
+@@ -251,6 +332,7 @@ on_auto_brightness_changed (PhoshBrightnessManager *self)
+   new_brightness = calc_auto_brightness (self);
+ 
+   transition_to_brightness (self, new_brightness);
++  update_hbm (self);
+ }
+ 
+ 
+@@ -321,6 +403,7 @@ on_ambient_auto_brightness_changed (PhoshBrightnessManager *self,
+   } else {
+     if (self->backlight)
+       value = phosh_backlight_get_relative (self->backlight);
++    update_hbm (self);
+   }
+ 
+   gtk_adjustment_set_value (self->adjustment, value);
+@@ -397,6 +480,7 @@ phosh_brightness_manager_handle_set_dimming (PhoshDBusBrightness   *object,
+   double target;
+ 
+   g_debug ("Dimming: %s", arg_enable ? "enabled" : "disabled");
++  self->dimmed = arg_enable;
+ 
+   if (!self->backlight) {
+     g_dbus_method_invocation_return_error (invocation,
+@@ -427,6 +511,7 @@ phosh_brightness_manager_handle_set_dimming (PhoshDBusBrightness   *object,
+     phosh_backlight_set_relative (self->backlight, target);
+ 
+  done:
++  update_hbm (self);
+   phosh_dbus_brightness_complete_set_dimming (object, invocation);
+   return TRUE;
+ }
+@@ -511,6 +596,7 @@ on_value_changed (PhoshBrightnessManager *self, GtkAdjustment *adjustment)
+   self->setting_brightness = TRUE;
+   phosh_backlight_set_relative (self->backlight, new_brightness);
+   self->setting_brightness = FALSE;
++  update_hbm (self);
+ }
+ 
+ 
+@@ -742,6 +828,7 @@ phosh_brightness_manager_dispose (GObject *object)
+   PhoshBrightnessManager *self = PHOSH_BRIGHTNESS_MANAGER (object);
+ 
+   g_clear_handle_id (&self->transition.id, g_source_remove);
++  g_clear_handle_id (&self->hbm.id, g_source_remove);
+   g_clear_handle_id (&self->dbus_name_id, g_bus_unown_name);
+ 
+   if (g_dbus_interface_skeleton_get_object_path (G_DBUS_INTERFACE_SKELETON (self)))
+diff --git a/src/monitor/monitor.c b/src/monitor/monitor.c
+index 413e700..6deca56 100644
+--- a/src/monitor/monitor.c
++++ b/src/monitor/monitor.c
+@@ -75,6 +75,13 @@ output_handle_geometry (void             *data,
+ }
+ 
+ 
++static void
++on_backlight_dim_changed (PhoshMonitor *self)
++{
++  phosh_monitor_set_color_temp (self, self->color_temp ?: 6500);
++}
++
++
+ static void
+ output_handle_done (void             *data,
+                     struct wl_output *wl_output)
+@@ -89,7 +96,10 @@ output_handle_done (void             *data,
+ 
+   if (!self->backlight && self->name) {
+     self->backlight = PHOSH_BACKLIGHT (phosh_backlight_sysfs_new (self->name, &err));
+-    if (!self->backlight)
++    if (self->backlight)
++      g_signal_connect_object (self->backlight, "notify::dim",
++                               G_CALLBACK (on_backlight_dim_changed), self, G_CONNECT_SWAPPED);
++    else
+       g_debug ("Failed to get backlight for %s: %s", self->name, err->message);
+   }
+ 
+@@ -806,7 +816,9 @@ phosh_monitor_set_color_temp (PhoshMonitor *self, guint32 temp)
+   g_autofd int fd = -1;
+   guint16 *table;
+   off_t size;
++  double dim = 1.0;
+ 
++  self->color_temp = temp;
+   if (!phosh_monitor_has_gamma (self))
+     return FALSE;
+ 
+@@ -824,6 +836,10 @@ phosh_monitor_set_color_temp (PhoshMonitor *self, guint32 temp)
+   }
+ 
+   phosh_gamma_table_fill (table, self->n_gamma_entries, temp);
++  if (self->backlight)
++    g_object_get (self->backlight, "dim", &dim, NULL);
++  for (guint i = 0; dim < 1.0 && i < 3 * self->n_gamma_entries; i++)
++    table[i] *= dim;
+   munmap (table, size);
+   zwlr_gamma_control_v1_set_gamma (self->gamma_control, fd);
+ 
+diff --git a/src/monitor/monitor.h b/src/monitor/monitor.h
+index 30763dd..8df174f 100644
+--- a/src/monitor/monitor.h
++++ b/src/monitor/monitor.h
+@@ -140,6 +140,7 @@ struct _PhoshMonitor {
+ 
+   struct zwlr_gamma_control_v1 *gamma_control;
+   guint32 n_gamma_entries;
++  guint32 color_temp;
+ 
+   PhoshBacklight *backlight;
+ };
