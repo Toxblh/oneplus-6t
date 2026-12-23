@@ -41,13 +41,24 @@ def ica_float(x):
     return (m & 0xffff) | (e & 0x3f) << 16
 
 
-def ica_table(mats, w, h):
-    """72 words for up to 9 homographies in pixels (output -> input), one per horizontal band of the frame"""
+def ica_table(mats, w, h, ow, oh):
+    """72 words for up to 9 homographies in pixels (output ow x oh -> input w x h), one per horizontal band.
+    The warp makes a frame of the input size, a scaler follows. The same as ipe_ica_band() of icp-ipe.h"""
     sx, sy, t = 8192 / w, 6144 / h, []
+    a, b = ow / w, oh / h; cx, cy = w / 2, h / 2                 # the block counts from the middle of the frame
     for m in mats:
+        m = [v for i in (0, 3, 6) for v in (m[i] * a, m[i + 1] * b, m[i] * (a / 2 - .5) + m[i + 1] * (b / 2 - .5) + m[i + 2])]
+        for i in (0, 3, 6): m[i + 2] += m[i] * cx + m[i + 1] * cy
+        m = [m[i] - cx * m[i + 6] for i in range(3)] + [m[i + 3] - cy * m[i + 6] for i in range(3)] + m[6:]
         m = [v / m[8] for v in m]
         t += [ica_float(v) for v in (m[0], m[1] * sx / sy, m[2] * sx, m[3] * sy / sx, m[4], m[5] * sy, m[6] / sx, m[7] / sy)]
     return words(*t, *[0] * (72 - len(t)))
+
+
+def crop(w, h, ow, oh):
+    """the middle of the input with the proportions of the output"""
+    s = min(w / ow, h / oh)
+    return [s, 0, (w - 1 - s * (ow - 1)) / 2, 0, s, (h - 1 - s * (oh - 1)) / 2, 0, 0, 1]
 
 
 def set_ica(rec, mats):
@@ -58,7 +69,7 @@ def set_ica(rec, mats):
     cfg = u32(rec, 12)
     for i in range(n):
         s, _, off, _ = struct.unpack_from('<4I', rec, progs + 16 * i)
-        if s == ICA1: o = u32(rec, off + 4); rec[o:o + 288] = ica_table(mats, *struct.unpack_from('<2I', rec, cfg + 4))
+        if s == ICA1: o = u32(rec, off + 4); rec[o:o + 288] = ica_table(mats, *struct.unpack_from('<2I', rec, cfg + 4), *struct.unpack_from('<2I', rec, cfg + 8 * 0x54 + 4))
     return bytes(rec)
 
 
@@ -200,8 +211,13 @@ class Lib:
         s.wr(s.iq + 0x180, 1); s.call(0x17776c, t, s.inp); s.call(0x176394, t, s.inp)
         return s.rec[:1], s.rd(s.iq + 0x260, 86)
 
-    def asf(s, tuning):
-        t = s.this; i = t + 0x12c; o = s.alloc(0x1200); s.uc.mem_write(o + 4, tuning[1][:0xfd8]); s.wr(o + 0xfdc, 1, 1, 1, 1)
+    def asf(s, tuning, strength):
+        f = list(struct.unpack('<1014f', tuning[1][:0xfd8]))
+        for k in (218, 630):                                # gain of overshoot and undershoot, then their limits, two layers
+            for j in range(k, k + 128): f[j] *= strength
+        for j in (412, 413, 822, 823): f[j] *= strength     # the limits are what keeps halos down
+        t = s.this; i = t + 0x12c; o = s.alloc(0x1200); s.uc.mem_write(o + 4, struct.pack('<1014f', *f)); s.wr(o + 0xfdc, 1, 1, 1, 1)
+        s.wr(i + 0x70, 1)                                   # factor of the gain, whole numbers only
         s.wr(i + 0x28, fbits(1.0), fbits(1.0)); assert s.call(0x1862ac, i, o, s.put(words(t + 0x28, s.lut, t + 0x1a0))) in (0, 1)
         s.wr(t + 0x1d8, s.cmd); s.call(0x168e0c, t, s.inp); s.call(0x168c84, t, s.inp)
         return s.rec, s.rd(t + 0x1a0, 14)
@@ -243,23 +259,29 @@ class Recipe:
 def image(fmt, w, h): st = w * (2 if fmt == P010 else 1); st = (st + 63) & ~63; return words(fmt, w, h, *[0] * 10, st, h, st, h // 2, *[0] * 4)
 
 
-def make(blob, w, h, anr=None, tf=None, asf=None, bands=0):
-    """anr, tf, asf: Tuning.module(); bands: number of ICA matrices, 0 = no warp"""
+def make(blob, w, h, anr=None, tf=None, asf=None, bands=0, out=None, sharp=.5):
+    """anr, tf, asf: Tuning.module(); bands: number of ICA matrices, 0 = no warp;
+    out: output size; the warp has to be on if its proportions are not those of the input"""
     assert not (tf and not anr), 'TF works only together with ANR in the same pass'
-    ports = [bytes(0x54)] * 14; ports[0] = ports[8] = image(NV12, w, h)
+    ow, oh = out or (w, h); assert bands or w * oh == h * ow, 'other proportions need --ica'
+    ports = [bytes(0x54)] * 14; ports[0] = image(NV12, w, h); ports[8] = image(NV12, ow, oh)
     if tf: ports[4] = ports[10] = image(P010, w, h)
     cfgio = b''.join(ports) + words(0, 0, 0, 0x20000, 0, 0, 0, 0); assert len(cfgio) == CFGIO
     iq = bytearray(IQ); put = lambda o, *v: struct.pack_into('<%dI' % len(v), iq, o, *v); r = Recipe()
     for i in (0, 1):                                        # interpolation tables, then windows = the whole frame
         iq[0xc0 * i:0xc0 * (i + 1)] = Lib(blob).ica(i); put(0xc0 * i, *(w, h, 0, 0, w, h) * 2); put(0xc0 * i + 0xb0, 0, 0)
+        # The library's built-in cubic table is wrong: weights are halved in the register, but it has the middle one whole
+        # (the picture doubles there), and one number has a wrong digit. The tuning files have it like this.
+        struct.pack_into('<H', iq, 0xc0 * i + 0x4a, 0x3fc4)
+        struct.pack_into('<16H', iq, 0xc0 * i + 0x68, *[v // 2 for v in struct.unpack_from('<16H', iq, 0xc0 * i + 0x68)])
     for o in (0x974, 0x984): put(o, 0, 1023, 0, 1023)       # output clamp
     if bands:
         put(0xb4, 1, 1, bands)                              # perspective on, columns, rows
-        r.cdm(ICA1, T_ICA1, [('dmi', 0x1208, 1, ica_table([[1, 0, 0, 0, 1, 0, 0, 0, 1]] * bands, w, h))])
+        r.cdm(ICA1, T_ICA1, [('dmi', 0x1208, 1, ica_table([crop(w, h, ow, oh)] * bands, w, h, ow, oh))])
     if anr: rec, q = Lib(blob).anr(w, h, anr); r.cdm(ANR, T_ANR, rec); put(0x180, 1, *q[1:])
     if tf: rec, q = Lib(blob).tf(w, h, tf); r.cdm(TF, T_TF, rec); put(0x260, 1, *q[1:])
     if asf:
-        rec, q = Lib(blob).asf(asf); put(0x890, *q)
+        rec, q = Lib(blob).asf(asf, sharp); put(0x890, *q)
         r.cdm(POSTLTM, T_GENERIC, [x for x in rec if x[0] == 'reg']); r.cdm(POSTLTM, T_ASF_LUT, [x for x in rec if x[0] == 'dmi'])
     strip, cdm = Lib(blob).striping(cfgio, iq)
     return r.build(cfgio, bytes(iq), strip, cdm)
@@ -269,10 +291,14 @@ def test():
     val = lambda v: ((v & 0xffff) - ((v & 0x8000) << 1)) * 2.0 ** (((v >> 16 & 63) ^ 32) - 32 - 15)
     for x in (1, -1, .5, 1e-5, -3e-4, 8192, 65535.9, 2 ** 30, .99999): assert abs(val(ica_float(x)) - x) <= abs(x) * 2 ** -14, x
     assert ica_float(0) == 0 and val(ica_float(1e12)) > 2e9
-    t = struct.unpack('<72I', ica_table([[2, 0, 0, 0, 2, 0, 0, 0, 2], [1, 0, 8, 0, 1, 6, 0, 0, 1]], 1920, 1080))
+    t = struct.unpack('<72I', ica_table([[2, 0, 0, 0, 2, 0, 0, 0, 2], [1, 0, 8, 0, 1, 6, 0, 0, 1]], 1920, 1080, 1920, 1080))
     assert [val(v) for v in t[:8]] == [1, 0, 0, 0, 1, 0, 0, 0] and abs(val(t[10]) - 8 * 8192 / 1920) < 1e-2 and not any(t[16:])
-    r = Recipe(); r.cdm(TF, T_TF, [('reg', 0x2e68, (1, 2))]); r.cdm(ICA1, T_ICA1, [('dmi', 0x1208, 1, ica_table([[1, 0, 0, 0, 1, 0, 0, 0, 1]], 64, 64))])
-    iq = bytearray(IQ); struct.pack_into('<3I', iq, 0xb4, 1, 1, 1); b = r.build(image(NV12, 64, 64) + bytes(CFGIO - 0x54), bytes(iq), b'1234', 5)
+    c = [val(v) for v in struct.unpack('<8I', ica_table([crop(2304, 1728, 1920, 1080)], 2304, 1728, 1920, 1080)[:32])]
+    # the middle stays in the middle and 3/4 of the height is taken
+    assert abs(c[0] - 1) < 1e-4 and abs(c[4] - .75) < 1e-4 and abs(c[2]) < 2e-3 and abs(c[5] * 1728 / 6144 + .125) < 1e-3, c
+    r = Recipe(); r.cdm(TF, T_TF, [('reg', 0x2e68, (1, 2))]); r.cdm(ICA1, T_ICA1, [('dmi', 0x1208, 1, ica_table([[1, 0, 0, 0, 1, 0, 0, 0, 1]], 64, 64, 64, 64))])
+    iq = bytearray(IQ); struct.pack_into('<3I', iq, 0xb4, 1, 1, 1); im = image(NV12, 64, 64)
+    b = r.build(im + bytes(7 * 0x54) + im + bytes(CFGIO - 9 * 0x54), bytes(iq), b'1234', 5)
     c = set_ica(b, [[1, 0, 2, 0, 1, 0, 0, 0, 1]]); d = [i for i in range(len(b)) if b[i] != c[i]]
     assert len(b) == len(c) == u32(b, 8) and d and len(b) - 288 <= d[0] and d[-1] < len(b) - 256
     print('ok')
@@ -281,8 +307,9 @@ def test():
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--lib'); p.add_argument('--tuning'); p.add_argument('--gain', type=float, default=1.0, help='sensor gain the tuning is taken for')
-    p.add_argument('--size', default='1920x1080')
-    for m in ('anr', 'tf', 'asf'): p.add_argument('--' + m, action='store_true')
+    p.add_argument('--size', default='1920x1080'); p.add_argument('--out-size', help='the same as --size if not given')
+    for m in ('anr', 'tf'): p.add_argument('--' + m, action='store_true')
+    p.add_argument('--asf', type=float, nargs='?', const=.5, default=0, metavar='STRENGTH', help='sharpening, 1 = as the factory')
     p.add_argument('--ica', type=int, nargs='?', const=1, default=0, metavar='BANDS', help='enable the warp with 1..9 matrices')
     p.add_argument('--set-ica', nargs='+', metavar=('RECIPE', 'M'), help='put 9 numbers per band into a recipe, output -> input, pixels')
     p.add_argument('-o'); p.add_argument('--test', action='store_true'); a = p.parse_args()
@@ -297,7 +324,7 @@ def main():
         if not 0 <= a.ica <= 9: p.error('1..9 matrices')
         if (a.anr or a.tf or a.asf) and not a.tuning: p.error('--tuning is needed')
         t = Tuning(a.tuning) if a.tuning else None; mod = lambda on, n: t.module(n, a.gain) if on else None
-        out = make(blob, w, h, mod(a.anr or a.tf, 'anr10_ipe'), mod(a.tf, 'tf10_ipe'), mod(a.asf, 'asf30_ipe'), a.ica)
+        out = make(blob, w, h, mod(a.anr or a.tf, 'anr10_ipe'), mod(a.tf, 'tf10_ipe'), mod(a.asf, 'asf30_ipe'), a.ica, tuple(map(int, a.out_size.split('x'))) if a.out_size else None, a.asf)
     open(a.o, 'wb').write(out); print('%s: %d bytes, %d programs' % (a.o, len(out), u32(out, 36)))
 
 

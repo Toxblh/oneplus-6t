@@ -1,0 +1,18 @@
+# /etc/systemd/user/op6t-truetone.service
+[Unit]
+Description=Screen white follows the colour of the ambient light
+PartOf=graphical-session.target
+After=graphical-session.target org.gnome.SettingsDaemon.Color.service
+# not in the greeter; the switch in Tuner creates the file
+ConditionUser=!@system
+ConditionPathExists=!%h/.config/op6t-truetone-off
+
+[Service]
+ExecStart=/usr/local/bin/op6t-truetone
+# knobs: see the head of the script
+EnvironmentFile=-%h/.config/op6t-truetone
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=graphical-session.target

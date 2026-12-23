@@ -1,0 +1,219 @@
+#!/usr/bin/python3
+"""Screen white follows the colour of the ambient light (OnePlus 6T, phosh).
+
+rgb sensor of the SLPI (see.py of motiond) -> property Temperature of gsd-color -> phosh -> gamma table.
+Night light uses the same way and wins: while it is active nothing is sent. The sensor is on only while
+the screen is, and reports changes by itself.
+
+op6t-truetone | op6t-truetone --selftest
+Knobs (environment, ~/.config/op6t-truetone for the unit):
+  TRUETONE_STRENGTH=0.4    share of the way to the colour of the light, 0..1
+  TRUETONE_WARMEST=5000    never warmer, K. Below 5000 phosh also makes automatic brightness 20 % higher
+  TRUETONE_NEUTRAL=6500    what the sensor says in the light that must leave the screen as it is, K
+  TRUETONE_GLARE=0.29      least light to believe, per step of backlight: 4 x what a white screen gives itself
+"""
+import glob, os, signal, struct, sys, time
+
+sys.path.append("/usr/local/lib/motiond")
+import see
+
+knob = lambda name, default: float(os.environ.get("TRUETONE_" + name, default))
+STRENGTH, WARMEST = knob("STRENGTH", 0.4), knob("WARMEST", 5000)
+NEUTRAL, GLARE = knob("NEUTRAL", 6500), knob("GLARE", 0.29)
+WHITE = 6500            # the screen as it is, "off" of the night light
+DARK = 10               # clear channel; below it the colour is noise
+HYST, DWELL = 150, 1.5  # a new goal must differ by so many K for so many seconds
+STEP, TICK = 25, 0.1    # K per tick: 1500 K in 6 s
+QUIET = 6               # after somebody else's change; the night light fades for 5 s
+ON_CHANGE, DISABLE = 514, 10
+NAME, PATH = "org.gnome.SettingsDaemon.Color", "/org/gnome/SettingsDaemon/Color"
+
+
+def target(v, backlight):
+    """rgb event (kelvin, r, g, b, clear, ...) -> screen white in K, None if the light is too weak to tell"""
+    if len(v) < 5 or v[4] < max(DARK, GLARE * backlight) or min(v[1:4]) <= 0:
+        return None
+    return round(min(WHITE, max(WARMEST, WHITE - STRENGTH * (NEUTRAL - v[0]))))
+
+
+class Logic:
+    """step() -> (temperature to send or None, seconds until the next step or None)"""
+
+    def __init__(self):
+        self.on = self.night = False
+        self.cur = self.goal = self.want = WHITE
+        self.since = None       # want differs from goal since then
+        self.quiet = 0
+        self.sent = []          # our last values, to tell our echo from the night light
+
+    def changed(self, temp, now):
+        """The temperature changed on the bus."""
+        if temp not in self.sent:
+            self.cur, self.sent, self.quiet = temp, [], now + QUIET
+
+    def set_night(self, night, now):
+        if night != self.night:
+            self.night, self.quiet = night, now + QUIET
+
+    def step(self, now):
+        if not self.on or self.night:
+            self.since = None
+            return None, None
+        if now < self.quiet:
+            return None, self.quiet - now
+        wait = None
+        if abs(self.want - self.goal) < HYST:
+            self.since = None
+        else:
+            if self.since is None:
+                self.since = now
+            wait = self.since + DWELL - now
+            if wait <= 0:
+                self.goal, self.since, wait = self.want, None, None
+        if self.cur == self.goal:
+            return None, wait
+        self.cur += max(-STEP, min(STEP, self.goal - self.cur))
+        self.sent = self.sent[-7:] + [self.cur]
+        return self.cur, TICK
+
+
+def backlight():
+    try:
+        with open(glob.glob("/sys/class/backlight/*/brightness")[0]) as f:
+            return int(f.read())
+    except (OSError, IndexError, ValueError):
+        return 1023
+
+
+def main():
+    import gi
+    gi.require_version("GLibUnix", "2.0")
+    from gi.repository import Gio, GLib, GLibUnix
+    loop, logic, timer = GLib.MainLoop(), Logic(), [0]
+    failed = []
+    now = time.monotonic
+    s = see.See()
+    uid = (s.lookup(["rgb"]).get("rgb") or [None])[0]
+    if not uid:
+        sys.exit("op6t-truetone: no rgb sensor")
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    proxy = lambda name, path: Gio.DBusProxy.new_sync(bus, Gio.DBusProxyFlags.DO_NOT_AUTO_START, None, name, path, name, None)
+    color, saver = proxy(NAME, PATH), proxy("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver")
+
+    def send(temp):
+        try:
+            color.call_sync("org.freedesktop.DBus.Properties.Set",
+                            GLib.Variant("(ssv)", (NAME, "Temperature", GLib.Variant("u", temp))), 0, 1000, None)
+        except GLib.Error as e:
+            print("op6t-truetone: gsd-color:", e.message, file=sys.stderr, flush=True)
+            logic.quiet = now() + 60
+
+    def kick():
+        if timer[0]:
+            GLib.source_remove(timer[0])
+            timer[0] = 0
+        temp, delay = logic.step(now())
+        if temp is not None:
+            send(temp)
+        if delay is not None:
+            timer[0] = GLib.timeout_add(max(1, int(delay * 1000) + 1), tick)
+
+    def tick():
+        timer[0] = 0
+        kick()
+        return False
+
+    def on_color(_proxy, changed, _gone):
+        p = changed.unpack()
+        if "Temperature" in p:
+            logic.changed(p["Temperature"], now())
+        if "NightLightActive" in p:
+            logic.set_night(p["NightLightActive"], now())
+        kick()
+
+    def on_owner(*_):       # gsd-color started or restarted
+        cached = {n: color.get_cached_property(n) for n in ("Temperature", "NightLightActive")}
+        logic.sent = []
+        if cached["Temperature"]:
+            logic.changed(cached["Temperature"].unpack(), now())
+        logic.set_night(bool(cached["NightLightActive"] and cached["NightLightActive"].unpack()), now())
+        kick()
+
+    def screen(on):
+        if on != logic.on:
+            logic.on = on
+            s.request(uid, ON_CHANGE if on else DISABLE)
+            kick()
+
+    def on_sensor(*_):
+        try:
+            events = s.recv(0.01) or []
+        except OSError as e:    # the SLPI went away: systemd starts us again
+            failed.append(e)
+            loop.quit()
+            return False
+        for u, mid, _, payload in events:
+            if u == uid and mid == 1025:
+                want = target(see.floats(see.parse(payload)), backlight())
+                if want and logic.on:
+                    logic.want = want
+                    kick()
+        return True
+
+    color.connect("g-properties-changed", on_color)
+    color.connect("notify::g-name-owner", on_owner)
+    saver.connect("g-signal", lambda _p, _s, name, args: name == "ActiveChanged" and screen(not args.unpack()[0]))
+    GLib.io_add_watch(s.fileno(), GLib.PRIORITY_DEFAULT, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, on_sensor)
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, sig, loop.quit)
+    on_owner()
+    logic.quiet = 0
+    screen(not saver.call_sync("GetActive", None, 0, 5000, None).unpack()[0])
+    loop.run()
+    if not logic.night and logic.cur != WHITE:
+        send(WHITE)
+    if failed:
+        sys.exit(f"op6t-truetone: {failed[0]}")
+
+
+def selftest():
+    lamp = (2600.0, 120.0, 58.0, 35.0, 213.0)
+    assert target(lamp, 200) == 5000, "strength and the warmest limit"
+    assert target((4500.0, 90, 90, 90, 300), 200) == 5700 and target((9000.0, 9, 9, 9, 300), 200) == WHITE
+    assert target((2100.0, 0, 0, 0, 0), 40) is None, "dark"
+    assert target((3411.0, 37, 26, 16, 74), 1023) is None, "own white at full backlight, measured"
+    lg, t = Logic(), 0.0
+
+    def run(secs, echo=True):
+        nonlocal t
+        out, end = [], t + secs
+        while t < end:
+            temp, delay = lg.step(t)
+            if temp is not None:
+                out.append(temp)
+                if echo:
+                    lg.changed(temp, t)
+            t += min(delay or secs, secs)
+        return out
+    lg.want = 5000
+    assert run(9) == [], "screen is off"
+    lg.on = True
+    ramp = run(9)
+    assert ramp[0] == 6475 and ramp[-1] == 5000 and max(a - b for a, b in zip(ramp, ramp[1:])) == STEP
+    lg.want = 5100; assert run(5) == [], "hysteresis"
+    lg.want = 6000; lg.step(t); t += 1; lg.want = 5000; assert run(5) == [], "a flash of other light"
+    lg.set_night(True, t); lg.changed(6450, t); lg.changed(2700, t); lg.want = 5600
+    assert run(60) == [], "night light wins"
+    lg.set_night(False, t)
+    for k in (4000, 6500):
+        lg.changed(k, t)
+    began = t
+    temp, delay = lg.step(t)
+    assert temp is None and abs(delay - QUIET) < 0.01, "let it fade"
+    back = run(20); assert back[0] == 6475 and back[-1] == 5600, "and take over again"
+    lg.on = False; lg.want = 5000; assert run(5) == []
+    print("selftest ok")
+
+
+if __name__ == "__main__":
+    selftest() if sys.argv[1:] == ["--selftest"] else sys.exit(__doc__) if sys.argv[1:] else main()

@@ -1,0 +1,4 @@
+[Plugin]
+Name=True Tone OnePlus 6T
+Module=op6t_truetone
+Loader=python

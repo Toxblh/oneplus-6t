@@ -52,6 +52,78 @@ struct ipe_recipe_load {
 };
 #define VIDIOC_IPE_RECIPE	_IOW('V', BASE_VIDIOC_PRIVATE, struct ipe_recipe_load)
 
+/*
+ * The warp of one frame. Call it before queueing the OUTPUT (camera) buffer @index: the table is used
+ * once, for the job of this buffer (STREAMOFF does not drop it); frames without one use the table of
+ * the recipe.
+ * The recipe must have been made with a warp; the number of bands is fixed there.
+ */
+#define IPE_ICA_BANDS		9
+struct ipe_ica {
+	__u32 index;
+	__u32 table[8 * IPE_ICA_BANDS];	/* ipe_ica_band() */
+};
+#define VIDIOC_IPE_ICA		_IOW('V', BASE_VIDIOC_PRIVATE + 1, struct ipe_ica)
+
+#ifndef __KERNEL__
+#include <math.h>
+
+/* float of the ICA: 16 bit mantissa, 6 bit exponent, value = mantissa * 2^(exponent - 15) */
+static inline __u32 ipe_ica_float(double x)
+{
+	int e;
+	long m = lrint(ldexp(frexp(x, &e), 15));
+
+	if (m == 32768 || m == -32768) {
+		m /= 2;
+		e++;
+	}
+	if (!m || e < -32)
+		return 0;
+	if (e > 31) {
+		m = x > 0 ? 32767 : -32767;
+		e = 31;
+	}
+	return (m & 0xffff) | (__u32)(e & 0x3f) << 16;
+}
+
+/*
+ * One band of the table. @m: homography, row by row, from pixels of the result (@ow x @oh) to
+ * pixels of the camera frame (@w x @h), pixel centres at whole numbers. Crop, shift, turn and zoom
+ * are all in it: a 16:9 crop of a 4:3 frame is {s,0,0, 0,s,(h-s*oh)/2, 0,0,1} with s = w/ow.
+ * The hardware blends the matrices of neighbouring bands, so there are no seams: band i of n is exact
+ * in the middle of its strip, line (i + .5) * oh / n.
+ * The warp itself makes a frame of the camera's size, then a scaler brings it to @ow x @oh.
+ */
+static inline void ipe_ica_band(__u32 t[8], const double m[9], int w, int h, int ow, int oh)
+{
+	double sx = (double)ow / w, sy = (double)oh / h, ox = sx / 2 - .5, oy = sy / 2 - .5;
+	double cx = w / 2., cy = h / 2.;	/* the block counts from the middle of the frame */
+	double ux = 8192. / w, uy = 6144. / h, k[9];
+	int i;
+
+	for (i = 0; i < 9; i += 3) {
+		k[i] = m[i] * sx;
+		k[i + 1] = m[i + 1] * sy;
+		k[i + 2] = m[i] * ox + m[i + 1] * oy + m[i + 2] + k[i] * cx + k[i + 1] * cy;
+	}
+	for (i = 0; i < 3; i++) {
+		k[i] -= cx * k[i + 6];
+		k[i + 3] -= cy * k[i + 6];
+	}
+	for (i = 0; i < 8; i++)
+		k[i] /= k[8];
+	t[0] = ipe_ica_float(k[0]);
+	t[1] = ipe_ica_float(k[1] * ux / uy);
+	t[2] = ipe_ica_float(k[2] * ux);
+	t[3] = ipe_ica_float(k[3] * uy / ux);
+	t[4] = ipe_ica_float(k[4]);
+	t[5] = ipe_ica_float(k[5] * uy);
+	t[6] = ipe_ica_float(k[6] / ux);
+	t[7] = ipe_ica_float(k[7] / uy);
+}
+#endif
+
 /* ------------------------------ firmware structures ------------------------------ */
 
 #define IPE_CFGIO_SIZE		0x4b8
@@ -151,6 +223,21 @@ static inline int ipe_walk_cdm(void *recipe, __u32 size, __u32 off, __u32 len, _
 		default:
 			return -1;
 		}
+	}
+	return 0;
+}
+
+/* Offset of the matrix table of the warp in a checked recipe, 0 if it has none */
+static inline __u32 ipe_ica_table(void *recipe)
+{
+	struct ipe_recipe *r = recipe;
+	struct ipe_prog *p = (struct ipe_prog *)ipe_at(recipe, r->progs);
+	__u32 i, *w;
+
+	for (i = 0; i < r->nprogs; i++) {
+		w = ipe_at(recipe, p[i].off);
+		if (p[i].set == IPE_SET_ICA1 && w[0] == (1 << 24 | (32 * IPE_ICA_BANDS - 1)))
+			return w[1];
 	}
 	return 0;
 }
