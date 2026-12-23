@@ -1,0 +1,1525 @@
+From e078506ed2a8c3f9584cf3cf0cd9ea7d0852e32f Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Wed, 23 Dec 2026 22:11:23 +0000
+Subject: [PATCH] OnePlus 6T: films through the hardware ISP, and RAW looked at
+ without unpacking it all
+
+---
+ meson.build          |   2 +-
+ src/camera-private.h |  12 +-
+ src/camera.c         |  83 +++++++----
+ src/isp-bayer.h      | 316 +++++++++++++++++++++++++++++++++++++++++
+ src/isp-color.h      | 331 +++++++++++++++++++++++++++++++++++++++++++
+ src/isp-geometry.h   | 195 +++++++++++++++++++++++++
+ src/isp.c            | 120 ++++++++++++++++
+ src/steady.c         |   8 ++
+ src/video.c          |  40 ++++--
+ tools/synth-shake.py |  12 ++
+ tools/synth.py       |   6 +-
+ 11 files changed, 1076 insertions(+), 49 deletions(-)
+ create mode 100644 src/isp-bayer.h
+ create mode 100644 src/isp-color.h
+ create mode 100644 src/isp-geometry.h
+ create mode 100644 src/isp.c
+ create mode 100644 tools/synth-shake.py
+
+diff --git a/meson.build b/meson.build
+index d346b4e..5c2dd81 100644
+--- a/meson.build
++++ b/meson.build
+@@ -7,7 +7,7 @@ fast = ['-O3', '-ffast-math', '-Wno-misleading-indentation']
+ if host_machine.cpu_family() == 'aarch64'
+   fast += cc.get_supported_arguments('-mcpu=cortex-a72', '-mlow-precision-div', '-mlow-precision-sqrt')
+ endif
+-engine = static_library('engine', 'src/process.c', 'src/process-front.c', 'src/process-imx519.c', 'src/process-imx519-film.c', 'src/process-imx519-4k.c', 'src/process-imx519-240.c', 'src/process-imx519-480.c', 'src/process-imx376.c', 'src/process-imx371.c', 'src/camera.c', 'src/video.c', 'src/steady.c', 'src/astro.c', 'src/darkcal.c', 'src/ultrahdr.c', c_args: fast,
++engine = static_library('engine', 'src/process.c', 'src/process-front.c', 'src/process-imx519.c', 'src/process-imx519-film.c', 'src/process-imx519-4k.c', 'src/process-imx519-240.c', 'src/process-imx519-480.c', 'src/process-imx376.c', 'src/process-imx371.c', 'src/camera.c', 'src/video.c', 'src/isp.c', 'src/steady.c', 'src/astro.c', 'src/darkcal.c', 'src/ultrahdr.c', c_args: fast,
+   dependencies: [dependency('gio-2.0'), dependency('epoxy'), dependency('libjpeg'), dependency('threads'), dependency('gstreamer-app-1.0'), dependency('gstreamer-video-1.0'), cc.find_library('m')])
+ # the interface holds focus and exposure for good as soon as the engine can (see Viewfinder.hold_at)
+ hold = import('fs').read('src/camera.h').contains('ppp_camera_set_lock') ? ['--define=PPP_LOCK'] : []
+diff --git a/src/camera-private.h b/src/camera-private.h
+index 512f57d..b22bab0 100644
+--- a/src/camera-private.h
++++ b/src/camera-private.h
+@@ -20,7 +20,7 @@
+ #include <epoxy/gl.h>
+ #include <gio/gio.h>
+ 
+-typedef struct Video Video;
++typedef struct Video Video; typedef struct Isp Isp;
+ typedef struct {
+ 	const char *sensor; const PppEngine *eng; gboolean front;
+ 	int w, h, ox, oy;       /* RAW size, and the first red pixel of the developed area */
+@@ -48,7 +48,7 @@ typedef struct { const char *name; Model m; int w, h, fps, slow, bitrate; } Film
+ /* read noise of a sample in 8-bit units, measured (tools/noise.c); with a fixed 1.5 noise passed for texture in the dark and the focus chased it */
+ #define NOISE_FLOOR(c, g) ((c)->m->camss ? .03f + .0024f * (g) * (g) : (c)->m->front ? .3f + .015f * (g) * (g) : .04f + .105f * (g) * (g))
+ 
+-typedef struct { guint8 *map; size_t len; int fd; guint8 *raw; /* CAMSS: the driver's packed buffer, map is its unpacked copy */ float us, gain; int focus; guint seq; gboolean steady; float mean; } Buf;
++typedef struct { guint8 *map; size_t len; int fd; guint8 *raw; /* CAMSS: the driver's packed buffer, map is its unpacked copy, all of it if whole */ gboolean whole; float us, gain; int focus; guint seq; gboolean steady; float mean; } Buf;
+ #define PPP_PIXEL_FILTER (V4L2_CID_USER_BASE + 0x1f00)   /* front, only with the driver from driver/ */
+ #define NBLACK 6            /* frames without light that a long shot takes along */
+ #define PATCHES (32 * 24)
+@@ -56,12 +56,14 @@ typedef struct Shot { guint8 *f[32]; int n, target; gboolean dark, plain; gboole
+ 
+ /* what the viewfinder needs of the newest frame, under a lock of its own */
+ enum { TILES = 16 * 12 };
+-typedef struct { gboolean ok; int id; float gain, mean, level, white, rg, bg, step, px, py, sx, sy; float path[3], sway[3]; /* films: where the camera has gone, and what of it is taken back */ } View;
++typedef struct { gboolean ok; int id; float gain, mean, level, white, rg, bg, step, px, py, sx, sy; float path[3], sway[3]; /* films: where the camera has gone, and what of it is taken back */ gint64 ts; } View;
+ 
+ gint64 ppp_stamp(const struct v4l2_buffer *b);
+ struct _PppCamera {
+ 	float astro_m[9];        /* the colour matrix an astro shot was started with */
+ 	View view; GMutex vlock; gint shown; double progress; char *said;
++	Isp *isp; guint iprog, ivao, itex[24][2]; EGLImage iimg[24][2]; int ifd, ihits; /* films by the hardware ISP, see isp.c */
++	guint16 *quarter; /* films: sums of four greens, a quarter of the picture, made while unpacking */
+ 	const Film *film; gboolean native; int turn; /* EXIF turn put into the picture itself, native only */  /* CAMSS: the RAW pipeline showing and filming 16:9; the picture as the sensor lies, for the encoder */
+ 	const Model *m; int w, h; gboolean video, plain; /* the sensor's pixel filter is off */ Video *v; int pfd;
+ 	int vfd, sfd, lfd, stride; double line_us;
+@@ -96,8 +98,10 @@ guint ppp_program_gl(const char *vs, const char *fs, GError **error);
+ extern const char *PPP_VS;
+ extern const char *PPP_CELLS, *PPP_DEVELOP;
+ extern const char *PPP_RAW;   /* GLSL: P(x,y), a sample of the driver's packed buffer */
+-void ppp_film_new(PppCamera *c); void ppp_film_push(PppCamera *c, int id, gint64 t, float mean, gboolean between); void ppp_film_path(PppCamera *c, const guint8 *map); void ppp_film_view(PppCamera *c, View *w); void ppp_film_crop(PppCamera *c);
++void ppp_film_new(PppCamera *c); void ppp_film_push(PppCamera *c, int id, gint64 t, float mean, gboolean between); void ppp_film_path(PppCamera *c); gboolean ppp_film_step(const PppCamera *c, float d[2]); void ppp_film_view(PppCamera *c, View *w); void ppp_film_crop(PppCamera *c);
+ gboolean ppp_import(PppCamera *c, int i, GError **error); void ppp_look(PppCamera *c, const float m[9]); char *ppp_raw_defines(const PppCamera *c); void ppp_lens_texture(PppCamera *c); void ppp_mapping(const PppCamera *c, float z, float ox, float oy, float m[6]);
++/* isp.c */ void ppp_isp_start(PppCamera *c, int fd); void ppp_isp_free(PppCamera *c); void ppp_isp_follow(PppCamera *c, const View *v); gboolean ppp_isp_draw(PppCamera *c, const View *v, float z, double ev, int w, int h, int part); void ppp_isp_release_gl(PppCamera *c);
++void ppp_sway(float m[6], const float b[3], float sign, const PppEngine *e); gboolean ppp_plane(EGLDisplay d, int fd, int fourcc, int w, int h, int stride, int off, guint *t, EGLImage *im);
+ /* video.c */
+ gboolean ppp_video_start(PppCamera *c, GError **error);
+ gpointer ppp_video_run(gpointer c);
+diff --git a/src/camera.c b/src/camera.c
+index d1a373c..c67c05c 100644
+--- a/src/camera.c
++++ b/src/camera.c
+@@ -80,23 +80,28 @@ static gboolean camss_setup(PppCamera *c, int m, struct media_entity_desc *e, in
+ 	for (int i = 0; i < n; i++) if (g_str_has_prefix(e[i].name, "msm_csiphy") && &e[i] != phy) link_set(m, e[i].id, 1, csid->id, 0, FALSE);
+ 	for (int i = 0; i < n; i++) if (g_str_has_prefix(e[i].name, "msm_csid") && &e[i] != csid) link_set(m, e[i].id, 1, rdi->id, 0, FALSE);
+ 	for (int i = 0; i < n; i++) if (g_str_has_suffix(e[i].name, "_rdi0") && &e[i] != rdi) link_set(m, csid->id, 1, e[i].id, 0, FALSE);
++	for (int i = 0; i < n; i++) if (g_str_has_prefix(e[i].name, "msm_vfe") && g_str_has_suffix(e[i].name, "_pix")) link_set(m, csid->id, 4, e[i].id, 0, FALSE); /* whoever used the ISP last: its line has another size */
+ 	ok = link_set(m, phy->id, 1, csid->id, 0, TRUE) && link_set(m, csid->id, 1, rdi->id, 0, TRUE); err = errno;
+ 	/* the lens: same I2C bus as the sensor ("imx519 16-001a", "lc898217xc 16-0072"); the front one has none */
+ 	const char *bus = strchr(s->name, ' '); struct media_entity_desc *vcm = NULL;
+ 	if (bus && !k->front) for (int i = 0; i < n; i++) { const char *b = strchr(e[i].name, ' '); if (e[i].type == MEDIA_ENT_T_V4L2_SUBDEV_LENS && b && !strncmp(b, bus, strcspn(bus, "-"))) vcm = &e[i]; }
+-	close(m); if (!ok) { errno = err; FAIL(err == EBUSY ? "Камера занята другим приложением" : "Не удалось соединить блоки камеры"); }
++	if (!ok) { close(m); errno = err; FAIL(err == EBUSY ? "Камера занята другим приложением" : "Не удалось соединить блоки камеры"); }
+ 	int fp = node(phy), fc = node(csid), fr = node(rdi); c->sfd = node(s); c->vfd = node(v); c->lfd = vcm ? node(vcm) : -1;
+-	if (fp < 0 || fc < 0 || fr < 0 || c->sfd < 0 || c->vfd < 0) FAIL("Нет доступа к камере");
++	if (fp < 0 || fc < 0 || fr < 0 || c->sfd < 0 || c->vfd < 0) { close(m); FAIL("Нет доступа к камере"); }
+ 	/* the binned mode when the driver has it, else the full one */
+ 	c->rw = k->w; c->rh = k->h; c->bin = 1; c->bx = c->by = 0; guint32 in = k->mbus;
+ 	if (!fmt_set(c->sfd, 0, in, c->rw, c->rh)) {
+ 		struct v4l2_subdev_format f = { .which = V4L2_SUBDEV_FORMAT_ACTIVE, .pad = 0, .format = { .width = 2 * k->w + 64, .height = 2 * k->h + 64, .code = in } }; ioctl(c->sfd, VIDIOC_SUBDEV_S_FMT, &f);
+-		if ((int) f.format.width < 2 * k->w || (int) f.format.height < 2 * k->h || f.format.code != in) { close(fp); close(fc); close(fr); errno = EINVAL; FAIL("Камера не приняла режим %dx%d", k->w, k->h); }
++		if ((int) f.format.width < 2 * k->w || (int) f.format.height < 2 * k->h || f.format.code != in) { close(m); close(fp); close(fc); close(fr); errno = EINVAL; FAIL("Камера не приняла режим %dx%d", k->w, k->h); }
+ 		c->rw = f.format.width; c->rh = f.format.height; c->bin = 2; c->bx = (c->rw / 2 - k->w) / 2 & ~1; c->by = (c->rh / 2 - k->h) / 2 & ~1;
+ 		g_message("%s: no %dx%d mode, %dx%d binned 2x2 here", k->sensor, k->w, k->h, c->rw, c->rh);
+ 	}
+ 	ok = fmt_set(fp, 0, in, c->rw, c->rh) && fmt_set(fc, 0, in, c->rw, c->rh) && fmt_set(fc, 1, in, c->rw, c->rh) && fmt_set(fr, 0, in, c->rw, c->rh); err = errno;
+-	close(fp); close(fc); close(fr); if (!ok) { errno = err ? err : EINVAL; FAIL("Камера не приняла режим %dx%d", c->rw, c->rh); }
++	if (ok && c->film && !k->lens[2] && c->bin == 1 && k->eng == &ppp_imx519_film && !g_getenv("PPP_NO_ISP")) { /* finished pictures beside RAW, uncut */
++		g_snprintf(name, sizeof name, "msm_vfe%d_pix", K); struct media_entity_desc *pix = find(e, n, name); g_snprintf(name, sizeof name, "msm_vfe%d_video3", K); struct media_entity_desc *vi = find(e, n, name); const int fx = pix && vi ? node(pix) : -1; const struct v4l2_rect all = { 0, 0, k->eng->w, k->eng->h };
++		struct v4l2_subdev_selection a = { .which = V4L2_SUBDEV_FORMAT_ACTIVE, .pad = 0, .target = V4L2_SEL_TGT_COMPOSE, .r = all }, b = { .which = V4L2_SUBDEV_FORMAT_ACTIVE, .pad = 1, .target = V4L2_SEL_TGT_CROP, .r = all };
++		if (fx >= 0) { if (link_set(m, csid->id, 4, pix->id, 0, TRUE)) { if (fmt_set(fc, 4, in, c->rw, c->rh) && fmt_set(fx, 0, in, c->rw, c->rh) && !ioctl(fx, VIDIOC_SUBDEV_S_SELECTION, &a) && !ioctl(fx, VIDIOC_SUBDEV_S_SELECTION, &b)) c->ifd = node(vi); else link_set(m, csid->id, 4, pix->id, 0, FALSE); } close(fx); } }
++	close(m); close(fp); close(fc); close(fr); if (!ok) { errno = err ? err : EINVAL; FAIL("Камера не приняла режим %dx%d", c->rw, c->rh); }
+ 	struct v4l2_queryctrl q = { .id = V4L2_CID_ANALOGUE_GAIN }; c->amax = ioctl(c->sfd, VIDIOC_QUERYCTRL, &q) ? 480 : q.maximum; c->dig0 = ppp_get_ctrl(c->sfd, V4L2_CID_DIGITAL_GAIN);
+ 	return TRUE;
+ }
+@@ -153,8 +158,12 @@ static void unpack_rows(PppCamera *c, Buf *q, int y0, int y1)
+ 	for (int y = y0; y < y1; y++) {
+ 		guint16 *d = (guint16 *) (q->map + (size_t) y * c->stride);
+ 		if (c->bin == 1) {
+-			const guint8 *s = row[0]; memcpy(row[0], q->raw + (size_t) (y + c->by) * c->rstride, n);
+-			for (int x = 0; x < c->w; x += 4, s += 5) { const unsigned lo = s[4]; d[x] = s[0] | (lo & 3) << 14; d[x + 1] = s[1] | (lo >> 2 & 3) << 14; d[x + 2] = s[2] | (lo >> 4 & 3) << 14; d[x + 3] = s[3] | (lo >> 6) << 14; }
++			const guint8 *s = row[0]; memcpy(row[0], q->raw + (size_t) (y + c->by) * c->rstride, n); int x = 0;
++#ifdef __ARM_NEON
++			static const guint8 HI[8] = { 0, 1, 2, 3, 5, 6, 7, 8 }, LO[8] = { 4, 4, 4, 4, 9, 9, 9, 9 }; static const gint8 UP[8] = { 6, 4, 2, 0, 6, 4, 2, 0 }; const uint8x8_t hi = vld1_u8(HI), lo = vld1_u8(LO), top = vdup_n_u8(0xc0); const int8x8_t up = vld1_s8(UP);
++			for (; x + 8 <= c->w; x += 8, s += 10) { const uint8x16_t v = vld1q_u8(s); vst2_u8((guint8 *) (d + x), ((uint8x8x2_t) { { vqtbl1_u8(v, hi), vand_u8(vshl_u8(vqtbl1_u8(v, lo), up), top) } })); }
++#endif
++			for (; x < c->w; x += 4, s += 5) { const unsigned lo = s[4]; d[x] = s[0] | (lo & 3) << 14; d[x + 1] = s[1] | (lo >> 2 & 3) << 14; d[x + 2] = s[2] | (lo >> 4 & 3) << 14; d[x + 3] = s[3] | (lo >> 6) << 14; }
+ 			/* IMX376: one blue sample in four is a phase pixel under a green filter, up to a third too bright: a mesh all over
+ 			 * the picture. The blues beside it stand in. */
+ 			const int py = y - c->m->oy; if (c->m->eng == &ppp_imx376 && (py & 3) == 3) for (int x = py & 8 ? 9 : 5; x < c->w - 2; x += 8) {
+@@ -175,7 +184,22 @@ static void unpack(PppCamera *c, Buf *q)
+ {
+ 	enum { N = 3 }; Part t[N]; GThread *th[N];   /* ponytail: a thread per part and frame; a pool if the cost shows */
+ 	for (int i = 0; i < N; i++) { t[i] = (Part) { c, q, c->h * i / N, c->h * (i + 1) / N }; th[i] = i ? g_thread_new("unpack", unpack_part, &t[i]) : NULL; }
+-	unpack_part(&t[0]); for (int i = 1; i < N; i++) g_thread_join(th[i]);
++	unpack_part(&t[0]); for (int i = 1; i < N; i++) g_thread_join(th[i]); q->whole = TRUE;
++}
++/* Films: all that is looked at in every picture is a quarter of it, four greens a sample. To unpack it all as for photos took
++ * a third of a watt, most of it in the memory. */
++static void quarter(PppCamera *c, Buf *q)
++{
++	const PppEngine *e = c->m->eng; const int w = e->w / 4 & ~1, h = e->h / 4 & ~1; q->whole = FALSE; if (c->bin > 1) unpack(c, q);
++	for (int j = 0; j < h; j++) for (int k = 0; k < 4; k += 2) {
++		guint16 *o = c->quarter + j * w; int i = 0; if (c->bin > 1) { const guint8 *a = q->map + (size_t) (c->m->oy + 4 * j + k) * c->stride + 2 * (c->m->ox + 1); for (; i < w; i++, a += 8) o[i] = (k ? o[i] : 0) + a[0] + a[4]; continue; }
++		guint8 row[6000]; memcpy(row, q->raw + (size_t) (c->m->oy + 4 * j + k) * c->rstride + c->m->ox / 4 * 5, w * 5); const guint8 *s = row; /* four samples are five bytes, green the second and the fourth */
++#ifdef __ARM_NEON
++		static const guint8 A[8] = { 1, 6, 11, 16, 21, 26, 255, 255 }, B[8] = { 3, 8, 13, 18, 23, 28, 255, 255 }; const uint8x8_t a = vld1_u8(A), b = vld1_u8(B);
++		for (; i + 8 <= w; i += 6, s += 30) { const uint8x16x2_t v = vld1q_u8_x2(s); const uint16x8_t g = vaddl_u8(vqtbl2_u8(v, a), vqtbl2_u8(v, b)); vst1q_u16(o + i, k ? vaddq_u16(vld1q_u16(o + i), g) : g); }
++#endif
++		for (; i < w; i++, s += 5) o[i] = (k ? o[i] : 0) + s[1] + s[3];
++	}
+ }
+ 
+ /* When the frame was taken, by the clock of g_get_monotonic_time. The ISP driver stamps frames with the clock that also counts
+@@ -231,13 +255,16 @@ static float slide_fine(const float *a, const float *b, int n, float near)
+ /* touch /tmp/ppp-cells: every third frame leaves 64x48 mean colours in sensor units (tools/chart) */
+ static void cells_probe(PppCamera *c, const Buf *b)
+ {
+-	static int fd = -2; if (fd == -2) fd = open("/tmp/ppp-cells", O_WRONLY | O_APPEND); if (fd < 0 || c->seq % 3) return;
++	static int fd = -2; if (fd == -2) fd = open("/tmp/ppp-cells", O_WRONLY | O_APPEND); if (fd < 0 || c->seq % 3 || (b->raw && !b->whole)) return;
+ 	const PppEngine *e = c->m->eng; static float o[48][64][3]; const int w = e->w / 64 & ~1, h = e->h / 48 & ~1; guint8 r[2][160];
+ 	for (int j = 0; j < 48; j++) for (int i = 0; i < 64; i++) { guint32 s[3] = { 0 }; int n = 0; for (int y = 2; y < h - 2; y += 6) { for (int k = 0; k < 2; k++) memcpy(r[k], b->map + (size_t) (c->m->oy + j * h + (y & ~1) + k) * c->stride + (size_t) (c->m->ox + i * w) * 2, w * 2); for (int x = 0; x < w; x += 2) { s[0] += r[0][2 * x]; s[1] += r[0][2 * x + 2] + r[1][2 * x]; s[2] += r[1][2 * x + 2]; n++; } } o[j][i][0] = s[0] / (float) n - e->black; o[j][i][1] = s[1] / (2.f * n) - e->black; o[j][i][2] = s[2] / (float) n - e->black; }
+ 	struct { gint64 t; float us, gain, settle, front; } hd = { g_get_real_time(), c->us, c->gain, c->settle, c->m->front }; if (write(fd, &hd, sizeof hd) < 0 || write(fd, o, sizeof o) < 0) fd = -1;
+ }
+ static void movement(PppCamera *c, const Buf *b, double ms)
+ {
++	float d[2]; if (c->film && ppp_film_step(c, d)) { /* measured already, for the film */
++		c->step = hypotf(d[0], d[1]); if (c->tapped) { c->roix = CLAMP(c->roix + d[0] / c->w, .05f, .95f); c->roiy = CLAMP(c->roiy + d[1] / c->h, .05f, .95f); }
++		if (!c->settle && ms > 5 && ms < 200) { const float v = c->step / ms; c->speed += (v > c->speed ? .5f : .12f) * (v - c->speed); } goto smear; }
+ 	if (c->w < 2048 || c->h < 1536) return; guint16 r[192] = { 0 }, k[256]; guint32 col[256] = { 0 }; guint8 row[4096]; const int x0 = (c->w - 2048) / 2 & ~1, y0 = (c->h - 1536) / 2 & ~1;
+ 	for (int i = 0; i < 192; i++) { memcpy(row, b->map + (size_t) (y0 + i * 8 + 1) * c->stride + x0 * 2, sizeof row); guint32 s = 0; for (int x = 0; x < 256; x++) { guint32 v = row[16 * x] + row[16 * x + 4] + row[16 * x + 8] + row[16 * x + 12]; col[x] += v; s += v; } r[i] = s >> 4; }
+ 	for (int i = 0; i < 256; i++) k[i] = col[i] >> 2;
+@@ -249,7 +276,7 @@ static void movement(PppCamera *c, const Buf *b, double ms)
+ 	/* smoothed path for the zoomed viewfinder */
+ 	c->sx += .06f * (c->px - c->sx); c->sy += .06f * (c->py - c->sy);
+ 	memcpy(c->prow, r, sizeof r); memcpy(c->pcol, k, sizeof k); memcpy(c->fcol, fc, sizeof fc); memcpy(c->frow, fr, sizeof fr); c->pvalid = !c->settle;
+-	/* keep the smear near two pixels; lengthen only after half a second of calm */
++smear:	/* keep the smear near two pixels; lengthen only after half a second of calm */
+ 	float t = c->speed > .11f ? 10000 : c->speed > .06f ? 20000 : 30000; if (t < c->tmax) { c->tmax = t; c->calm = 0; } else if (t > c->tmax) { if (++c->calm > 15) { c->tmax += 10000; c->calm = 0; } } else c->calm = 0;
+ }
+ /* Exposure, gain and lamps change every part of the picture by the same factor, a thing that comes in changes only its own part. The
+@@ -272,7 +299,7 @@ static void meter(PppCamera *c, Buf *b)
+ {
+ 	float tile[TILES][2] = { { 0 } };
+ 	int hist[256] = { 0 }, other[2][256] = { { 0 } }, n = 0; double roi = 0; int rn = 0; guint8 row[4672 * 2]; int rx = c->roix * c->w, ry = c->roiy * c->h;
+-	for (int y = 48; y < c->h - 48; y += 48) { memcpy(row, b->map + (size_t) y * c->stride, c->w * 2); for (int x = 49; x < c->w - 48; x += 16) { int v = row[2 * x]; hist[v]++; n++; { float *s = tile[y * 12 / c->h * 16 + x * 16 / c->w]; s[0] += v - c->m->eng->black; s[1]++; } other[0][row[2 * (x - 1)]]++; if (y + 1 < c->h) other[1][b->map[(size_t) (y + 1) * c->stride + 2 * x]]++; if (ABS(x - rx) < c->w / 10 && ABS(y - ry) < c->h / 10) { roi += v; rn++; } } }
++	for (int y = 48; y < c->h - 48; y += 48) { if (b->raw && !b->whole) unpack_rows(c, b, y, y + 2); memcpy(row, b->map + (size_t) y * c->stride, c->w * 2); for (int x = 49; x < c->w - 48; x += 16) { int v = row[2 * x]; hist[v]++; n++; { float *s = tile[y * 12 / c->h * 16 + x * 16 / c->w]; s[0] += v - c->m->eng->black; s[1]++; } other[0][row[2 * (x - 1)]]++; if (y + 1 < c->h) other[1][b->map[(size_t) (y + 1) * c->stride + 2 * x]]++; if (ABS(x - rx) < c->w / 10 && ABS(y - ry) < c->h / 10) { roi += v; rn++; } } }
+ 	int a = 0, q = 255, w = 255; while (q > c->m->eng->black + 2 && (a += hist[q]) < n / 100) q--; a = 0; while (w > c->m->eng->black + 2 && (a += hist[w]) < n * 3 / 100) w--;
+ 	/* Exposure and gain reach the sensor in different frames, lamps pulse: show every
+ 	 * frame at a slowly moving common brightness instead of its own. */
+@@ -331,7 +358,8 @@ static float contrast(PppCamera *c, const Buf *b)
+ {
+ 	enum { N = 144, M = 112 }; const int w = MIN(N, (c->w - 16) / 8) & ~1, h = MIN(M, (c->h - 16) / 8) & ~1; static float g[M][N]; guint8 row[N * 16]; double s4 = 0, s8 = 0, sum = 0;
+ 	const int x0 = CLAMP((int) (c->roix * c->w) - w * 4, 8, c->w - w * 8 - 8) & ~1, y0 = CLAMP((int) (c->roiy * c->h) - h * 4, 8, c->h - h * 8 - 8) & ~1; memset(g, 0, sizeof g);
+-	for (int y = 0; y < h * 8; y++) { memcpy(row, b->map + (size_t) (y0 + y) * c->stride + (size_t) x0 * 2, w * 16); float *o = g[y >> 3]; const guint8 *r = row + (y & 1 ? 0 : 2); for (int x = 0; x < w; x++, r += 16) o[x] += r[0] + r[4] + r[8] + r[12]; }
++	if (c->quarter) { const int W = c->m->eng->w / 4 & ~1, H = c->m->eng->h / 4 & ~1, u = CLAMP((x0 - c->m->ox) / 4, 0, W - 2 * w), t = CLAMP((y0 - c->m->oy) / 4, 0, H - 2 * h); for (int y = 0; y < h; y++) { const guint16 *q = c->quarter + (size_t) (t + 2 * y) * W + u; for (int x = 0; x < w; x++, q += 2) g[y][x] = 2 * (q[0] + q[1] + q[W] + q[W + 1]); } }
++	else for (int y = 0; y < h * 8; y++) { memcpy(row, b->map + (size_t) (y0 + y) * c->stride + (size_t) x0 * 2, w * 16); float *o = g[y >> 3]; const guint8 *r = row + (y & 1 ? 0 : 2); for (int x = 0; x < w; x++, r += 16) o[x] += r[0] + r[4] + r[8] + r[12]; }
+ 	for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) { sum += g[y][x]; if (x) { float d = g[y][x] - g[y][x-1]; s4 += d * d; } if (y) { float d = g[y][x] - g[y-1][x]; s4 += d * d; } }
+ #define Q(y, x) (.25f * (g[y][x] + g[y][(x) + 1] + g[(y) + 1][x] + g[(y) + 1][(x) + 1]))
+ 	for (int y = 0; y < h; y += 2) for (int x = 0; x < w; x += 2) { if (x) { float d = Q(y, x) - Q(y, x - 2); s8 += d * d; } if (y) { float d = Q(y, x) - Q(y - 2, x); s8 += d * d; } }
+@@ -585,7 +613,7 @@ static gpointer run(gpointer p)
+ 			while (c->nheld > c->nb - 6) { queue(c, c->held[0]); memmove(c->held, c->held + 1, --c->nheld * sizeof *c->held); }
+ 			g_mutex_unlock(&c->lock); continue;
+ 		}
+-		if (q->raw) unpack(c, q);
++		if (c->quarter) quarter(c, q); else if (q->raw) unpack(c, q);
+ 		g_mutex_lock(&c->lock);
+ 		gint64 t = ppp_stamp(&b); double ms = c->last ? (t - c->last) / 1e3 : 0; if (c->last && t > c->last) c->fps += .1 * (1e6 / (t - c->last) - c->fps); c->last = t;
+ 		if (c->settle && t > c->asked && --c->settle == 0) { c->us = c->tus; c->gain = c->tgain; } /* frames that waited in the queue while a burst was copied are older than the change: a lit one passed for black, and night photos turned green */
+@@ -593,6 +621,7 @@ static gpointer run(gpointer p)
+ 		Shot *w = c->want;
+ 		if (w) { if (c->settle || c->fwait || (!w->n && (c->fstate == PPP_FOCUS_SEEKING || c->climb) && g_get_monotonic_time() - w->t0 < 1500000) /* a burst stops the lens where it is: not halfway up */) w = NULL; else if (c->wskip) { c->wskip--; w = NULL; } }
+ 		g_mutex_unlock(&c->lock);
++		if (w && q->raw && !q->whole) unpack(c, q);
+ 		if (w && w->astro) { /* astro: hand the frame over when the worker is free, else let it go */
+ 			if (w->nbk < NBLACK) { /* first the black level, once it has come to rest */
+ 				if (g_get_monotonic_time() - w->t0 > 3200000) black_frame(w, q->map, c->stride, q->gain);
+@@ -612,11 +641,11 @@ static gpointer run(gpointer p)
+ 		}
+ 		/* To the screen before focusing, which takes up to 20 ms: the picture used to wait for it, now less, now more. Metering
+ 		 * comes first, it is quick, and every picture must be shown by its own brightness or lamp flicker shows. */
+-		if (c->film) ppp_film_path(c, q->map);
++		if (c->film) ppp_film_path(c);
+ 		g_mutex_lock(&c->lock); meter(c, q); movement(c, q, ms);
+-		g_mutex_lock(&c->vlock); c->view = (View) { TRUE, b.index, q->gain, q->mean, c->level, c->white, c->rg, c->bg, c->step, c->px, c->py, c->sx, c->sy, { c->px, c->py }, { 0 } }; if (c->film) ppp_film_view(c, &c->view); g_mutex_unlock(&c->vlock); g_atomic_int_set(&c->shown, c->seq); if (c->film) ppp_film_push(c, b.index, t, c->view.mean, FALSE);
+-		g_mutex_unlock(&c->lock); g_mutex_lock(&c->lock); cells_probe(c, q); focus(c, q);
+-		if (c->seq % (c->seq < 40 ? 8 : 24) == 1 && c->us > 200) { /* not from frames without light */ float rg, bg; c->m->eng->scene(q->gain, c->tev); g_mutex_unlock(&c->lock); c->m->eng->estimate_light(q->map + (size_t) c->m->oy * c->stride + c->m->ox * 2, c->stride, PPP_LIVE, &rg, &bg); g_mutex_lock(&c->lock); float a = c->seq < 20 ? 1 : fabsf(rg - c->rgoal) + fabsf(bg - c->bgoal) > .08f ? .6f : .25f; /* another lamp */ c->rgoal += a * (rg - c->rgoal); c->bgoal += a * (bg - c->bgoal); }
++		g_mutex_lock(&c->vlock); c->view = (View) { TRUE, b.index, q->gain, q->mean, c->level, c->white, c->rg, c->bg, c->step, c->px, c->py, c->sx, c->sy, { c->px, c->py }, { 0 }, t }; if (c->film) ppp_film_view(c, &c->view); g_mutex_unlock(&c->vlock); g_atomic_int_set(&c->shown, c->seq); if (c->film) ppp_film_push(c, b.index, t, c->view.mean, FALSE);
++		g_mutex_unlock(&c->lock); if (c->isp) ppp_isp_follow(c, &c->view); g_mutex_lock(&c->lock); cells_probe(c, q); focus(c, q);
++		if (c->seq % (c->seq < 40 ? 8 : 24) == 1 && c->us > 200) { /* not from frames without light */ float rg, bg; c->m->eng->scene(q->gain, c->tev); g_mutex_unlock(&c->lock); if (q->raw && !q->whole) unpack(c, q); c->m->eng->estimate_light(q->map + (size_t) c->m->oy * c->stride + c->m->ox * 2, c->stride, PPP_LIVE, &rg, &bg); g_mutex_lock(&c->lock); float a = c->seq < 20 ? 1 : fabsf(rg - c->rgoal) + fabsf(bg - c->bgoal) > .08f ? .6f : .25f; /* another lamp */ c->rgoal += a * (rg - c->rgoal); c->bgoal += a * (bg - c->bgoal); }
+ 		if (c->rgoal > 0) { const float a = c->seq < 40 ? 1 : .08f; /* no steps of colour */ c->rg += a * (c->rgoal - c->rg); c->bg += a * (c->bgoal - c->bg); }
+ 		c->held[c->nheld++] = b.index;
+ 		while (c->nheld > 2 && (c->nheld > (c->film ? c->nb - 6 : HOLD) || c->nheld + c->nfrozen > c->nb - 5)) { queue(c, c->held[0]); memmove(c->held, c->held + 1, --c->nheld * sizeof *c->held); }
+@@ -628,7 +657,7 @@ static gpointer run(gpointer p)
+ static gpointer copy_run(gpointer p)
+ {
+ 	Copy *k = p; PppCamera *c = k->c; Shot *s = k->s;
+-	for (int i = 0; i < s->n; i++) { s->f[i] = pack10(c->m, c->b[k->id[i]].map, c->stride, s->gain, NULL); if (!i) quick(c, s, s->f[0], c->white); g_mutex_lock(&c->lock); queue(c, k->id[i]); c->nfrozen--; g_mutex_unlock(&c->lock); }
++	for (int i = 0; i < s->n; i++) { if (c->b[k->id[i]].raw && !c->b[k->id[i]].whole) unpack(c, &c->b[k->id[i]]); s->f[i] = pack10(c->m, c->b[k->id[i]].map, c->stride, s->gain, NULL); if (!i) quick(c, s, s->f[0], c->white); g_mutex_lock(&c->lock); queue(c, k->id[i]); c->nfrozen--; g_mutex_unlock(&c->lock); }
+ 	submit(s); g_free(k); return NULL;
+ }
+ /* Astro: frames of up to 0.7 s for a minute, added up on a thread of their own as they come (astro.c). The lens stays where
+@@ -815,7 +844,7 @@ void ppp_look(PppCamera *c, const float m[9])
+ 	memcpy(c->lookm, m, sizeof c->lookm); c->looked = TRUE;
+ }
+ /* turn and shift what a mapping points at: x, y in px of the picture, roll in radians */
+-static void sway(float m[6], const float b[3], float sign, const PppEngine *e)
++void ppp_sway(float m[6], const float b[3], float sign, const PppEngine *e)
+ {
+ 	const float W = e->w, H = e->h, s = sinf(sign * b[2]), k = cosf(sign * b[2]); m[4] -= .5f; m[5] -= .5f;
+ 	for (int i = 0; i < 6; i += 2) { const float x = m[i], y = m[i + 1]; m[i] = k * x - s * y * H / W; m[i + 1] = s * x * W / H + k * y; }
+@@ -833,14 +862,14 @@ gboolean ppp_camera_render(PppCamera *c, int w, int h, GError **error)
+ 	g_mutex_lock(&c->vlock); const View v = c->view; g_mutex_unlock(&c->vlock); int i = v.ok ? v.id : -1; float rg = v.rg, bg = v.bg, z = c->zoom, k = exp2f(c->ev) / MAX(v.white, .015f), map[6];
+ 	if (i >= 0 && v.mean > 0) k *= CLAMP(v.level / v.mean, .4f, 2.5f);
+ 	/* zoomed in, hand shake is magnified too: hold the picture still within the cut-off border */
+-	float room = CLAMP((z - 1.3f) * .5f, 0, 1) * .5f * (1 - 1 / z) * .5f, ox = CLAMP((v.px - v.sx) / c->w, -room, room), oy = CLAMP((v.py - v.sy) / c->h, -room, room); if (c->film) ox = oy = 0; ppp_mapping(c, z, ox, oy, map); if (c->film) sway(map, v.sway, 1, c->m->eng);
++	float room = CLAMP((z - 1.3f) * .5f, 0, 1) * .5f * (1 - 1 / z) * .5f, ox = CLAMP((v.px - v.sx) / c->w, -room, room), oy = CLAMP((v.py - v.sy) / c->h, -room, room); if (c->film) ox = oy = 0; ppp_mapping(c, z, ox, oy, map); if (c->film) ppp_sway(map, v.sway, 1, c->m->eng);
+ 	glViewport(0, 0, w, h); if (i < 0) { glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT); return TRUE; }
+-	glActiveTexture(GL_TEXTURE0); if (!c->tex[i] && !ppp_import(c, i, error)) return FALSE;
++	glActiveTexture(GL_TEXTURE0); if (!c->isp && !c->tex[i] && !ppp_import(c, i, error)) return FALSE;
+ 	float gain = v.gain; GLint screen; glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &screen); float fresh = CLAMP(.1f + v.step * .07f, .16f, .9f); /* past pictures help a still hand; in motion they would leave trails */
+ 	if (c->hw != w || c->hh != h) { if (c->hist[0]) { glDeleteTextures(2, c->hist); glDeleteFramebuffers(2, c->hfb); glDeleteTextures(1, &c->ntex); glDeleteFramebuffers(1, &c->nfb); } glGenTextures(2, c->hist); glGenFramebuffers(2, c->hfb); glGenTextures(1, &c->ntex); glGenFramebuffers(1, &c->nfb); for (int k = 0; k < 3; k++) { glBindTexture(GL_TEXTURE_2D, k < 2 ? c->hist[k] : c->ntex); glTexStorage2D(GL_TEXTURE_2D, 1, k < 2 ? GL_RGB10_A2 : GL_RGBA8, w, h); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR); glBindFramebuffer(GL_FRAMEBUFFER, k < 2 ? c->hfb[k] : c->nfb); glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, k < 2 ? c->hist[k] : c->ntex, 0); } c->hw = w; c->hh = h; fresh = 1; }
+ 	/* where in the past picture a point of this one was: here -> scene -> where the camera had it then -> there; GL counts from the bottom */
+ 	float past[6] = { 1, 0, 0, 1, 0, 0 }; if (c->m->camss) {
+-		const float d[3] = { v.path[0] - c->hpath[0], v.path[1] - c->hpath[1], v.path[2] - c->hpath[2] }, *q = c->hmap, det = q[0] * q[3] - q[1] * q[2]; float n[6], a[6], far = 0; memcpy(n, map, sizeof n); sway(n, d, -1, c->m->eng);
++		const float d[3] = { v.path[0] - c->hpath[0], v.path[1] - c->hpath[1], v.path[2] - c->hpath[2] }, *q = c->hmap, det = q[0] * q[3] - q[1] * q[2]; float n[6], a[6], far = 0; memcpy(n, map, sizeof n); ppp_sway(n, d, -1, c->m->eng);
+ 		if (det) {
+ 			for (int k = 0; k < 6; k += 2) { const float x = n[k] - (k == 4 ? q[4] : 0), y = n[k + 1] - (k == 4 ? q[5] : 0); a[k] = (q[3] * x - q[2] * y) / det; a[k + 1] = (q[0] * y - q[1] * x) / det; }
+ 			for (int k = 0; k < 4; k++) { const float x = k & 1, y = k >> 1; far = MAX(far, hypotf((a[0] * x + a[2] * y + a[4] - x) * w, (a[1] * x + a[3] * y + a[5] - y) * h)); } }
+@@ -848,6 +877,8 @@ gboolean ppp_camera_render(PppCamera *c, int w, int h, GError **error)
+ 			memcpy(c->hmap, map, sizeof map); memcpy(c->hpath, v.path, sizeof v.path); if (det) { past[0] = a[0]; past[1] = -a[1]; past[2] = -a[2]; past[3] = a[3]; past[4] = a[4] + a[2]; past[5] = 1 - a[3] - a[5]; } }
+ 		fresh = CLAMP(.1f + v.step * .02f, .16f, .6f); }
+ 	if (c->hzoom != z || c->hrot != c->rot) fresh = 1; c->hzoom = z; c->hrot = c->rot; c->hnow ^= 1; glBindFramebuffer(GL_FRAMEBUFFER, c->nfb);
++	if (c->isp && ppp_isp_draw(c, &v, z, c->ev, w, h, 2)) { glBindVertexArray(c->vao); goto drawn; }
++	if (!c->tex[i] && !ppp_import(c, i, error)) return FALSE;
+ 	float m[9], wb[3]; c->m->eng->color(rg, bg, m, wb); const PppEngine *eng = c->m->eng;
+ 	if (c->m->camss) {
+ #define V(n) glGetUniformLocation(c->prog, n)
+@@ -875,7 +906,7 @@ drawn:;
+ }
+ void ppp_camera_release_gl(PppCamera *c)
+ {
+-	if (c->video) { ppp_video_release_gl(c); return; }
++	if (c->video) { ppp_video_release_gl(c); return; } ppp_isp_release_gl(c);
+ 	EGLDisplay d = eglGetCurrentDisplay(); for (int i = 0; i < NBUF; i++) { if (c->tex[i]) glDeleteTextures(1, &c->tex[i]); if (c->img[i]) eglDestroyImageKHR(d, c->img[i]); c->tex[i] = 0; c->img[i] = NULL; }
+ 	if (c->hist[0]) { glDeleteTextures(2, c->hist); glDeleteFramebuffers(2, c->hfb); glDeleteTextures(1, &c->ntex); glDeleteFramebuffers(1, &c->nfb); c->hist[0] = 0; c->hw = c->hh = 0; }
+ 	if (c->gl) { if (c->develop) { glDeleteProgram(c->develop); glDeleteTextures(1, &c->cells); glDeleteFramebuffers(1, &c->cfb); c->develop = 0; } glDeleteProgram(c->prog); glDeleteProgram(c->clean); glDeleteProgram(c->dark); glDeleteVertexArrays(1, &c->vao); glDeleteTextures(1, &c->lens); glDeleteTextures(1, &c->tone); c->gl = FALSE; }
+@@ -907,7 +938,7 @@ PppCamera *ppp_camera_new(int which, gboolean video, GError **error)
+ 	const gboolean film = is_op6t() && video; if (film) video = FALSE; /* no ISP there: films are made from RAW on the GPU */
+ 	PppCamera *c = g_new0(PppCamera, 1); if (film) { static Film f; f = FILMS[which ? 0 : film_kind]; if (which) f.m = OP6T[CLAMP(which, 0, 2)]; c->film = &f; } c->m = film ? &c->film->m : is_op6t() ? &OP6T[CLAMP(which, 0, 2)] : &MODELS[which ? 1 : 0]; c->video = video;
+ 	if (video && g_getenv("PPP_ISP_FULL")) { static Model full; full = *c->m; full.vw = full.w; full.vh = full.h; full.sw = full.w & ~63; full.sh = full.h; c->m = &full; } /* experiment */
+-	 if (!film || which) defects_load(c->m); c->steadiness = 1; c->vfd = c->sfd = c->lfd = c->pfd = -1; for (int i = 0; i < NBUF; i++) c->b[i].fd = -1;
++	 if (!film || which) defects_load(c->m); c->steadiness = 1; c->vfd = c->sfd = c->lfd = c->pfd = c->ifd = -1; for (int i = 0; i < NBUF; i++) c->b[i].fd = -1;
+ 	g_mutex_init(&c->lock); g_mutex_init(&c->vlock); c->progress = -1; c->rg = .78f; c->bg = .4f; c->white = .5f; c->roix = c->roiy = .5f; c->rot = 1; c->zoom = 1;
+ 	if (!ppp_setup(c, error)) { ppp_camera_free(c); return NULL; }
+ 	struct v4l2_ext_control x = { .id = V4L2_CID_PIXEL_RATE }; struct v4l2_ext_controls xs = { .which = V4L2_CTRL_WHICH_CUR_VAL, .count = 1, .controls = &x };
+@@ -916,7 +947,7 @@ PppCamera *ppp_camera_new(int which, gboolean video, GError **error)
+ 	c->plain = c->m->front && !video && !g_getenv("PPP_FILTER") && !ppp_set_ctrl(c->sfd, PPP_PIXEL_FILTER, 0); if (c->m->front && !c->plain) ppp_set_ctrl(c->sfd, PPP_PIXEL_FILTER, 1); c->m->eng->plain(c->plain); if (c->plain) g_message("front: the sensor's pixel filter is off");
+ 	c->tmax = 20000; c->tev = 120000; ppp_expose(c, 20000, 6); c->us = c->tus; c->gain = c->tgain; if (c->lfd >= 0) ppp_lens(c, last_focus);
+ 	if (video ? !ppp_video_start(c, error) : !stream(c, error)) { ppp_camera_free(c); return NULL; }
+-	if (film) ppp_film_new(c); c->slope = PD_STEP; c->fstate = c->lfd >= 0 && (!video || film) ? PPP_FOCUS_SEEKING : PPP_FOCUS_IDLE; c->fwait = c->lfd >= 0 ? 8 : 0; c->thread = g_thread_new("camera", video ? ppp_video_run : run, c); return c;
++	if (film) { ppp_film_new(c); if (c->ifd >= 0) { ppp_isp_start(c, c->ifd); c->ifd = -1; } } c->slope = PD_STEP; c->fstate = c->lfd >= 0 && (!video || film) ? PPP_FOCUS_SEEKING : PPP_FOCUS_IDLE; c->fwait = c->lfd >= 0 ? 8 : 0; c->thread = g_thread_new("camera", video ? ppp_video_run : run, c); return c;
+ }
+ void ppp_camera_free(PppCamera *c)
+ {
+@@ -924,11 +955,11 @@ void ppp_camera_free(PppCamera *c)
+ 	for (;;) { g_mutex_lock(&c->lock); int k = c->nfrozen; g_mutex_unlock(&c->lock); if (!k) break; g_usleep(5000); }
+ 	if (c->want && c->want->astro) { c->want->quick = NULL; g_async_queue_push(c->want->q, c->want); c->want = NULL; } /* its frames live in the sums, not in f[]: finish with what there is */
+ 	for (Shot *w = c->want, *next; w; w = next) { next = w->next; for (int i = 0; i < w->n; i++) g_free(w->f[i]); w->n = 0; g_free(w->seen); w->seen = NULL; w->error = g_strdup("Съёмка прервана"); g_idle_add(finished, w); }
+-	if (c->lfd >= 0) last_focus = c->fpos; ppp_video_free(c);
++	if (c->lfd >= 0) last_focus = c->fpos; ppp_video_free(c); ppp_isp_free(c); if (c->ifd >= 0) close(c->ifd);
+ 	int t = CAPTURE; if (c->vfd >= 0) ioctl(c->vfd, VIDIOC_STREAMOFF, &t);
+ 	for (int i = 0; i < NBUF; i++) { if (c->b[i].raw) { munmap(c->b[i].raw, c->b[i].len); g_free(c->b[i].map); } else if (c->b[i].map) munmap(c->b[i].map, c->b[i].len); if (c->b[i].fd >= 0) close(c->b[i].fd); }
+ 	if (c->plain) ppp_set_ctrl(c->sfd, PPP_PIXEL_FILTER, 1);
+ 	if (c->sfd >= 0) ppp_set_ctrl(c->sfd, V4L2_CID_DIGITAL_GAIN, c->m->camss ? c->dig0 : PPP_DIGITAL(c)); /* what other programs expect */
+ 	if (c->vfd >= 0) close(c->vfd); if (c->sfd >= 0) close(c->sfd); if (c->lfd >= 0) close(c->lfd); if (c->pfd >= 0) close(c->pfd);
+-	g_free(c->failure); g_mutex_clear(&c->lock); g_mutex_clear(&c->vlock); g_free(c->said); g_free(c);
++	g_free(c->quarter); g_free(c->failure); g_mutex_clear(&c->lock); g_mutex_clear(&c->vlock); g_free(c->said); g_free(c);
+ }
+diff --git a/src/isp-bayer.h b/src/isp-bayer.h
+new file mode 100644
+index 0000000..70c8e40
+--- /dev/null
++++ b/src/isp-bayer.h
+@@ -0,0 +1,316 @@
++/* VFE170 (SDM845 IFE), Bayer part: linearization/black level, demux, BPC, PDPC,
++ * ABF noise filter, BLS, white balance, demosaic.
++ * Pure computation: physical parameters in, {offset,value} pairs and DMI tables out.
++ * Evidence and open assumptions: bayer.md. NOT tried on hardware.
++ * Floating point: meant for user space, a kernel driver should take the results.
++ * Data path is 14 bit, samples are MSB aligned (10-bit DN = 16 internal DN). */
++#ifndef CAMISP_BAYER_H
++#define CAMISP_BAYER_H
++#include <string.h>
++#include "isp-color.h"     /* camisp_reg, camisp_dmi, camisp_q, camisp_clamp, CAMISP_LENS_EN */
++
++/* Module enable bits in CAMISP_LENS_EN (0x040). Bit clear = module bypassed. */
++#define CAMISP_LENS_PEDESTAL  (1u << 0)
++#define CAMISP_LENS_LINEAR    (1u << 1)
++#define CAMISP_LENS_DEMUX     (1u << 2)
++#define CAMISP_LENS_HDR_4     (1u << 4)   /* the two HDR20 enables: keep clear */
++#define CAMISP_LENS_HDR_5     (1u << 5)
++#define CAMISP_LENS_BPC       (1u << 6)
++#define CAMISP_LENS_ABF       (1u << 7)
++#define CAMISP_LENS_DEMOSAIC  (1u << 10)
++#define CAMISP_LENS_BLS       (1u << 11)
++#define CAMISP_LENS_PDPC      (1u << 13)
++/* Smallest set for a live picture; WB has no enable bit in CamX. */
++#define CAMISP_LENS_MINIMAL (CAMISP_LENS_LINEAR | CAMISP_LENS_DEMUX | CAMISP_LENS_DEMOSAIC)
++
++/* RAM selects, buffer 0 / buffer 1 */
++#define CAMISP_RAM_LIN(b)          (9 + !!(b))      /* 36 x 64 bit */
++#define CAMISP_RAM_ABF(b)          (0x0c + !!(b))   /* 64 x 32 bit */
++#define CAMISP_RAM_PDPC            0x0b             /* 64 x 32 bit, single buffer */
++#define CAMISP_RAM_PEDESTAL_RGR(b) ((b) ? 5 : 1)    /* 130 x 32 bit */
++#define CAMISP_RAM_PEDESTAL_BGB(b) ((b) ? 6 : 2)
++
++/* Same numbering as CORE_CFG and CAM_ISP_PATTERN_BAYER_* */
++enum camisp_pattern { CAMISP_RGGB, CAMISP_GRBG, CAMISP_BGGR, CAMISP_GBRG };
++
++#define CAMISP_LIN_REGS 33
++#define CAMISP_DEMUX_REGS 7
++#define CAMISP_BPC_REGS 8
++#define CAMISP_ABF_REGS 23
++#define CAMISP_BLS_REGS 3
++#define CAMISP_WB_REGS 4
++#define CAMISP_DEMOSAIC_REGS 3
++#define CAMISP_PDPC_REGS 11
++
++struct camisp_bayer {
++	double black[4];   /* sensor black, DN of the sensor, order R, Gr, Gb, B; fractions allowed */
++	int bits;          /* sensor bit depth, 10 */
++	int offset;        /* black kept up to BLS, 14-bit DN; 0 = subtract everything at once */
++	double dgain;      /* common digital gain, 1.0 and up */
++	double wb[3];      /* R, G, B gains */
++	enum camisp_pattern pattern;
++	/* Noise in sensor DN above black: var = noise_a * gain * x + noise_b.
++	 * noise_b is the read noise variance at this very gain. */
++	double gain, noise_a, noise_b;
++	double softness;   /* ABF: multiplies sigma, 1.0 to start with */
++	double preserve;   /* ABF: 0 = full filtering, 1 = keep the noise (ASSUMPTION on the direction) */
++};
++
++static inline void camisp_range(struct camisp_reg *r, uint32_t off, int n)
++{
++	int i;
++
++	for (i = 0; i < n; i++)
++		r[i] = (struct camisp_reg){ off + 4 * (uint32_t)i, 0 };
++}
++
++static inline uint32_t camisp_hilo(int32_t hi, int32_t lo)
++{
++	return (uint32_t)hi << 16 | (uint32_t)lo;
++}
++
++/* Stretch that puts black at p->offset and sensor white at 16383. */
++static inline double camisp_stretch(const struct camisp_bayer *p, int ch)
++{
++	double u = (double)(1 << (14 - p->bits));
++
++	return (16383.0 - p->offset) / (((1 << p->bits) - 1) * u - p->black[ch] * u);
++}
++
++/* Black level through Linearization33: 8 knees and 9 segments per channel,
++ *   y = base[i] + (x - knee[i-1]) * slope[i] / 2048,   knee[-1] = 0.
++ * Knee 0 sits at black, the rest are evenly spaced, so slope rounding never accumulates. */
++static inline int camisp_linearization(const struct camisp_bayer *p, int buf,
++				       struct camisp_reg r[CAMISP_LIN_REGS], struct camisp_dmi *d)
++{
++	static const uint8_t col[4] = { 1, 13, 5, 9 };  /* first knee register of R, Gr, Gb, B */
++	int ch, i;
++
++	if (p->bits < 8 || p->bits > 14 || p->offset < 0 || p->offset > 4095)
++		return -1;
++	camisp_range(r, 0x4dc, CAMISP_LIN_REGS);
++	r[0].val = !!buf;
++	d->bank = CAMISP_RAM_LIN(buf);
++	d->wide = 1;
++	d->n = 72;
++	for (ch = 0; ch < 4; ch++) {
++		double u = (double)(1 << (14 - p->bits)), s = camisp_stretch(p, ch);
++		double white = ((1 << p->bits) - 1) * u, x0 = p->black[ch] * u - p->offset / s;
++		int32_t knee[8], base[9], slope[9];
++
++		/* black must lie above the offset, and must leave the slope below 8.0 */
++		if (!(p->black[ch] >= 0 && x0 >= 0 && x0 < white / 2))
++			return -1;
++		base[0] = base[1] = 0;
++		slope[0] = 0;
++		for (i = 0; i < 8; i++) {
++			knee[i] = camisp_q(x0 + (white - x0) * i / 8, 1, 0, 16383);
++			if (i)
++				base[i + 1] = camisp_q((knee[i] - x0) * s, 1, 0, 16383);
++		}
++		for (i = 1; i < 8; i++)
++			slope[i] = camisp_q((double)(base[i + 1] - base[i]) / (knee[i] - knee[i - 1]),
++					    2048, 0, 16383);
++		/* rounded down: the result must not leave 14 bits */
++		slope[8] = (int32_t)((16383 - base[8]) * 2048.0 / (white - knee[7]));
++		for (i = 0; i < 4; i++) {
++			uint32_t v = camisp_hilo(knee[2 * i], knee[2 * i + 1]); /* even knee is high */
++
++			r[col[ch] + i].val = v;          /* buffer 0 */
++			/* buffer 1 keeps the same R, Gb, B, Gr column order */
++			r[col[ch] + i + 16].val = v;
++		}
++		for (i = 0; i < 9; i++) {
++			uint64_t e = (uint64_t)slope[i] << 14 | (uint32_t)base[i];
++
++			d->words[8 * i + 2 * ch] = (uint32_t)e;
++			d->words[8 * i + 2 * ch + 1] = (uint32_t)(e >> 32);
++		}
++	}
++	return 0;
++}
++
++static inline int camisp_demux(const struct camisp_bayer *p, struct camisp_reg r[CAMISP_DEMUX_REGS])
++{
++	static const uint8_t c574[4] = { 0xc9, 0x9c, 0xca, 0xac };
++	static const uint8_t c578[4] = { 0xac, 0xca, 0x9c, 0xc9 };
++	uint32_t g;
++
++	if ((unsigned)p->pattern > 3 || !(p->dgain > 0 && p->dgain < 32))
++		return -1;
++	/* All four gains equal on purpose: see bayer.md about the R/B ambiguity here. */
++	g = (uint32_t)camisp_q(p->dgain, 1024, 0, 0x7fff);
++	camisp_range(r, 0x560, CAMISP_DEMUX_REGS);
++	r[0].val = 1 | (uint32_t)p->offset << 4 | (uint32_t)p->offset << 20;
++	r[1].val = r[2].val = r[3].val = r[4].val = g << 16 | g;
++	r[5].val = c574[p->pattern];
++	r[6].val = c578[p->pattern];
++	return 0;
++}
++
++/* Remove the rest of the black: y = (x - offset) * 16384 / (16384 - offset).
++ * With offset 0 leave the module disabled. */
++static inline void camisp_bls(const struct camisp_bayer *p, struct camisp_reg r[CAMISP_BLS_REGS])
++{
++	camisp_range(r, 0x6b0, CAMISP_BLS_REGS);
++	r[0].val = (uint32_t)(2048 * 16384 / (16384 - p->offset)) << 15 | (uint32_t)p->offset;
++	/* thresholds, ASSUMPTION: the level below which a sample counts as black */
++	r[1].val = r[2].val = camisp_hilo(p->offset, p->offset);
++}
++
++static inline int camisp_wb(const struct camisp_bayer *p, struct camisp_reg r[CAMISP_WB_REGS])
++{
++	int i;
++
++	for (i = 0; i < 3; i++)
++		if (!(p->wb[i] > 0 && p->wb[i] < 32))
++			return -1;
++	camisp_range(r, 0x6fc, CAMISP_WB_REGS);
++	r[0].val = camisp_hilo(camisp_q(p->wb[2], 128, 0, 4095), camisp_q(p->wb[1], 128, 0, 4095));
++	r[1].val = (uint32_t)camisp_q(p->wb[0], 128, 0, 4095);
++	return 0;
++}
++
++/* Defective pixels. sigmas: how far a pixel must stand out of its neighbours, in units of
++ * the noise at a tenth of the range. Field names are ASSUMPTIONS, positions are not. */
++static inline double camisp_sigma14(const struct camisp_bayer *p, double x14);
++static inline void camisp_ratio(const struct camisp_bayer *p, uint32_t v[4])
++{
++	double rg = p->wb[1] / p->wb[0], bg = p->wb[1] / p->wb[2]; /* neutral raw R/G, B/G */
++
++	/* CamX feeds the ratio of the WB gains, not of the raw colours: R/G, B/G, G/R, G/B */
++	v[0] = (uint32_t)camisp_q(1 / rg, 4096, 0x80, 0x1ffff);
++	v[1] = (uint32_t)camisp_q(1 / bg, 4096, 0x80, 0x1ffff);
++	v[2] = (uint32_t)camisp_q(rg, 4096, 0x80, 0x1ffff);
++	v[3] = (uint32_t)camisp_q(bg, 4096, 0x80, 0x1ffff);
++}
++
++static inline void camisp_bpc(const struct camisp_bayer *p, double sigmas,
++			      struct camisp_reg r[CAMISP_BPC_REGS])
++{
++	int32_t t = camisp_q(sigmas * camisp_sigma14(p, 1638), 1, 0, 16383);
++	uint32_t v[4];
++
++	camisp_ratio(p, v);
++	camisp_range(r, 0x5c4, CAMISP_BPC_REGS);
++	r[0].val = (uint32_t)camisp_clamp(p->offset * 4, 0, 4095) << 3;  /* flags 2:0 = 0 */
++	r[1].val = v[0];
++	r[2].val = v[1];
++	r[3].val = v[2];
++	r[4].val = v[3];
++	r[5].val = camisp_hilo(t, t);                           /* BCC, BPC offsets */
++	r[6].val = (uint32_t)camisp_clamp(t, 0, 0x1fff) << 16   /* correction threshold */
++		 | 48u << 8 | 80;                               /* fmin 0.75, fmax 1.25 in Q6 */
++	/* r[7] (0x5e0) is written by CamX but never filled: 0 */
++}
++
++/* Phase-detection pixels: xy[n][2] inside one bw x bh tile that repeats from (x0,y0).
++ * Tile sides must divide 64. The hardware map is 64 rows of 32 bits, one bit per 2 columns. */
++static inline int camisp_pdpc(const struct camisp_bayer *p, const uint16_t (*xy)[2], int n,
++			      int bw, int bh, int x0, int y0, int w, int h, double sigmas,
++			      struct camisp_reg r[CAMISP_PDPC_REGS], struct camisp_dmi *d)
++{
++	int32_t t = camisp_q(sigmas * camisp_sigma14(p, 1638), 1, 0, 0x7fff);
++	uint32_t v[4];
++	int i, x, y;
++
++	if (bw <= 0 || bh <= 0 || 64 % bw || 64 % bh || x0 < 0 || y0 < 0 || x0 > 16383 || y0 > 16383 ||
++	    w <= 0 || h <= 0 || w > 16383 || h > 16383)
++		return -1;
++	memset(d, 0, sizeof(*d));
++	d->bank = CAMISP_RAM_PDPC;
++	d->n = 64;
++	for (i = 0; i < n; i++) {
++		int px = xy[i][0] - x0, py = xy[i][1] - y0;
++
++		if (px < 0 || py < 0 || px >= bw || py >= bh)
++			return -1;
++		for (y = py; y < 64; y += bh)
++			for (x = px; x < 64; x += bw)
++				d->words[y] |= 1u << (31 - x / 2);
++	}
++	camisp_ratio(p, v);
++	camisp_range(r, 0xcb4, CAMISP_PDPC_REGS);
++	r[0].val = (uint32_t)p->offset << 8 | (n > 0);  /* bit 1 (single-pixel BPC) off */
++	r[1].val = camisp_hilo(0x400, 0x100);           /* exposure ratio 1.0 and 1/1.0 */
++	r[2].val = 48u << 8 | 80;                       /* fmin, fmax Q6 */
++	r[3].val = r[4].val = camisp_hilo(t, t);
++	r[5].val = v[0];
++	r[6].val = v[1];
++	r[7].val = v[2];
++	r[8].val = v[3];
++	r[9].val = camisp_hilo(y0, x0);
++	r[10].val = camisp_hilo(h, w);
++	return 0;
++}
++
++/* Noise sigma at the ABF input for a 14-bit level (offset included). */
++static inline double camisp_sigma14(const struct camisp_bayer *p, double x14)
++{
++	double k = (1 << (14 - p->bits)) * camisp_stretch(p, 1) * p->dgain;
++	double x = fmax(x14 - p->offset, 0) / k;
++
++	return k * sqrt(fmax(p->noise_a * p->gain * x + p->noise_b, 0));
++}
++
++/* ABF34. Table entry i covers levels i*256..(i+1)*256:
++ *   bits 8:0 = 8192 / (sigma * softness), bits 17:9 = drop towards the next entry. */
++static inline int camisp_abf(const struct camisp_bayer *p, int w, int h, int buf,
++			     struct camisp_reg r[CAMISP_ABF_REGS], struct camisp_dmi *d)
++{
++	int32_t q[65], r2, x = -(w / 2), y = -(h / 2);
++	uint32_t keep;
++	int i, sh;
++
++	if (w <= 0 || h <= 0 || w > 6240 || h > 16384 || !(p->softness > 0))
++		return -1;
++	for (i = 0; i <= 64; i++)
++		q[i] = camisp_q(8192 / fmax(camisp_sigma14(p, i * 256.0) * p->softness, 1), 1, 1, 511);
++	d->bank = CAMISP_RAM_ABF(buf);
++	d->wide = 0;
++	d->n = 64;
++	for (i = 0; i < 64; i++)
++		d->words[i] = (uint32_t)q[i] | (uint32_t)(q[i] - q[i + 1]) << 9;
++
++	camisp_range(r, 0x5f4 - 4, CAMISP_ABF_REGS);
++	r[0].off = 0x5e8;
++	/* bilateral on, min/max off, spatial kernel 4,2,1 for both planes (ASSUMPTION) */
++	r[0].val = 1 | (uint32_t)!!buf << 1 | (4u << 12 | 2u << 16 | 1u << 18)
++		 | (4u << 20 | 2u << 24 | 1u << 26);
++	/* 0x5f4..0x600: curve offsets 0 */
++	r2 = camisp_clamp(x * x + y * y, 0, 0x4948900);
++	for (sh = 0; sh < 15 && r2 >> sh > 8191; sh++)
++		;
++	r[5].val = camisp_hilo(y & 0x3fff, x & 0x3fff);
++	r[6].val = (uint32_t)r2;
++	/* Lens-shading correction of the noise model switched off: gain 255/256 at any radius
++	 * (ASSUMPTION that the factor multiplies 1/sigma). */
++	r[7].val = camisp_hilo(1365, 0);
++	r[8].val = camisp_hilo(4095, 2730);
++	for (i = 9; i < 17; i++)
++		r[i].val = 255;
++	r[17].val = (uint32_t)sh;
++	r[19].val = (uint32_t)p->offset << 8;
++	/* noise preservation: the same at both luma anchors, slope 0 */
++	r[20].val = camisp_hilo(1022, 0);
++	keep = 10u << 24 | (uint32_t)camisp_q(p->preserve, 256, 0, 256);
++	r[21].val = r[22].val = keep;
++	return 0;
++}
++
++/* Demosaic36. Coefficient positions are proven, their best values are not: tune on the phone.
++ * ak -0.5..0.499, tk 0..400, wk and bk 0..255. dir_g/dir_rb: directional interpolation. */
++struct camisp_demosaic { double ak; int tk, wk, bk; int dir_g, dir_rb, clamp_g, clamp_rb; };
++#define CAMISP_DEMOSAIC_START ((struct camisp_demosaic){ 0, 0, 128, 128, 1, 1, 1, 1 })
++
++static inline void camisp_demosaic(struct camisp_demosaic m, struct camisp_reg r[CAMISP_DEMOSAIC_REGS])
++{
++	r[0] = (struct camisp_reg){ 0x6f8, (uint32_t)((!!m.dir_g) | (!!m.dir_rb) << 1 |
++						      (!!m.clamp_g) << 8 | (!!m.clamp_rb) << 9) };
++	r[1] = (struct camisp_reg){ 0x71c, (uint32_t)camisp_clamp(m.bk, 0, 255) << 24 |
++					   (uint32_t)camisp_clamp(m.wk, 0, 255) << 8 };
++	r[2] = (struct camisp_reg){ 0x720, (uint32_t)camisp_clamp(m.tk, 0, 400) << 20 |
++					   ((uint32_t)camisp_q(m.ak, 1024, -512, 511) & 0x3ff) };
++}
++
++#endif
+diff --git a/src/isp-color.h b/src/isp-color.h
+new file mode 100644
+index 0000000..2b7701d
+--- /dev/null
++++ b/src/isp-color.h
+@@ -0,0 +1,331 @@
++/* VFE170 (SDM845 IFE): LSC, CC, GTM, gamma, CST and DMI tables.
++ * Pure computation: float parameters in, {offset,value} pairs and DMI tables out.
++ * Offsets are from the IFE base. Evidence and open assumptions: color.md.
++ * Everything returns 0, or -1 if the input cannot be represented. */
++#ifndef CAMISP_COLOR_H
++#define CAMISP_COLOR_H
++#include <stdint.h>
++#include <math.h>
++
++struct camisp_reg { uint32_t off, val; };
++
++#define CAMISP_DMI_MAX_WORDS 221
++struct camisp_dmi {
++	uint8_t bank;                      /* RAM select */
++	uint8_t wide;                      /* 1: 64-bit entries, words = lo,hi,lo,hi... */
++	uint16_t n;                        /* number of 32-bit words */
++	uint32_t words[CAMISP_DMI_MAX_WORDS];
++};
++
++/* Module enables. Shared registers: read-modify-write a shadow copy. */
++#define CAMISP_LENS_EN   0x040
++#define CAMISP_LENS_LSC  (1u << 8)
++#define CAMISP_COLOR_EN  0x048
++#define CAMISP_COLOR_CC  (1u << 1)
++#define CAMISP_COLOR_GTM (1u << 2)
++#define CAMISP_COLOR_GAMMA (1u << 3)
++#define CAMISP_ZOOM_EN   0x04c
++#define CAMISP_ZOOM_CST  (1u << 0)
++
++#define CAMISP_CGC_OVD_FIRST 0x02c     /* 0x2c..0x3c: lens, stats, color, zoom, bus */
++#define CAMISP_DMI_CFG     0xc24
++#define CAMISP_DMI_ADDR    0xc28
++#define CAMISP_DMI_DATA_HI 0xc2c
++#define CAMISP_DMI_DATA_LO 0xc30
++/* ASSUMPTION (older VFE drivers, not visible in CamX, CDM hides it). */
++#define CAMISP_DMI_AUTO_INC (1u << 8)
++
++/* Banks: buffer 0 / buffer 1 */
++#define CAMISP_RAM_LSC_R_GR(b) ((b) ? 0x12 : 0x0e)
++#define CAMISP_RAM_LSC_B_GB(b) ((b) ? 0x13 : 0x0f)
++#define CAMISP_RAM_GTM(b)      (0x18 + !!(b))
++#define CAMISP_RAM_GAMMA_G(b)  (0x1a + !!(b))
++#define CAMISP_RAM_GAMMA_B(b)  (0x1c + !!(b))
++#define CAMISP_RAM_GAMMA_R(b)  (0x1e + !!(b))
++
++#define CAMISP_LSC_W 17
++#define CAMISP_LSC_H 13
++#define CAMISP_LSC_REGS 11
++#define CAMISP_CC_REGS 13
++#define CAMISP_CST_REGS 12
++
++static inline int32_t camisp_clamp(int32_t v, int32_t lo, int32_t hi)
++{
++	return v < lo ? lo : v > hi ? hi : v;
++}
++
++/* Float to clamped integer, half away from zero; NaN gives lo. */
++static inline int32_t camisp_q(double v, double scale, int32_t lo, int32_t hi)
++{
++	v = round(v * scale);
++	return v >= hi ? hi : v > lo ? (int32_t)v : lo;
++}
++
++/* Uniformly sampled curve c[n] on [0,1], linear interpolation. */
++static inline double camisp_curve(const float *c, int n, double x)
++{
++	double p = x * (n - 1);
++	int i = camisp_clamp((int)p, 0, n - 2);
++
++	return c[i] + (c[i + 1] - c[i]) * (p - i);
++}
++
++/* Quantise a row and put the rounding residue into the biggest coefficient, so
++ * that the row sum (neutral axis) is exact. -1 if a value does not fit. */
++static inline int camisp_row(const float r[3], int scale, int32_t lim, int32_t o[3])
++{
++	int k, big = 0;
++
++	for (k = 0; k < 3; k++) {
++		if (!(fabs((double)r[k]) * scale <= lim))
++			return -1;
++		o[k] = (int32_t)round((double)r[k] * scale);
++		if (fabsf(r[k]) > fabsf(r[big]))
++			big = k;
++	}
++	o[big] += (int32_t)round(((double)r[0] + r[1] + r[2]) * scale) - o[0] - o[1] - o[2];
++	return o[big] > lim || o[big] < -lim ? -1 : 0;
++}
++
++/* ---- CC, 0x760..0x790 ----
++ * out[i] = sum(m[i][j] * in[j]) + ofs[i], order R,G,B; ofs in 10-bit codes or NULL. */
++static inline int camisp_cc(const float m[3][3], const float ofs[3],
++			    struct camisp_reg r[CAMISP_CC_REGS])
++{
++	static const int gbr[3] = { 1, 2, 0 };
++	int32_t c[3][3];
++	int i, j, q;
++
++	/* Finest Q format (7+q fraction bits) in which everything fits s12. */
++	for (q = 3; q >= 0; q--) {
++		for (i = 0; i < 3 && !camisp_row(m[i], 128 << q, 2047, c[i]); i++)
++			;
++		if (i == 3)
++			break;
++	}
++	if (q < 0)
++		return -1;
++	for (i = 0; i < 3; i++) {
++		for (j = 0; j < 3; j++) {
++			uint32_t v = (uint32_t)c[gbr[i]][gbr[j]] & 0xfff;
++
++			r[i * 3 + j] = (struct camisp_reg){ 0x760 + 4 * (i * 3 + j), v | v << 16 };
++		}
++		{
++			uint32_t v = (uint32_t)(ofs ? camisp_q(ofs[gbr[i]], 1, -1024, 1023) : 0) & 0x7ff;
++
++			r[9 + i] = (struct camisp_reg){ 0x784 + 4 * i, v | v << 16 };
++		}
++	}
++	r[12] = (struct camisp_reg){ 0x790, (uint32_t)q | (uint32_t)q << 16 };
++	return 0;
++}
++
++/* ---- CST, 0xf30..0xf5c ----
++ * yuv[i] = clamp(sum(m[i][j] * rgb[j]) + ofs[i], lo[i], hi[i]); order Y,Cb,Cr and
++ * R,G,B; offsets and limits in 10-bit codes. */
++static inline int camisp_cst(const float m[3][3], const uint16_t ofs[3],
++			     const uint16_t lo[3], const uint16_t hi[3],
++			     struct camisp_reg r[CAMISP_CST_REGS])
++{
++	int32_t c[3];
++	int i;
++
++	for (i = 0; i < 3; i++) {
++		uint32_t o = 0xf30 + 16 * i;
++
++		if (camisp_row(m[i], 1024, 4095, c) || ofs[i] > 1023 || lo[i] > hi[i] || hi[i] > 1023)
++			return -1;
++		r[i * 4 + 0] = (struct camisp_reg){ o, ((uint32_t)c[1] & 0x1fff) | ((uint32_t)c[2] & 0x1fff) << 16 };
++		r[i * 4 + 1] = (struct camisp_reg){ o + 4, (uint32_t)c[0] & 0x1fff };
++		r[i * 4 + 2] = (struct camisp_reg){ o + 8, (uint32_t)ofs[i] << 16 }; /* input offset [10:0] = 0 */
++		r[i * 4 + 3] = (struct camisp_reg){ o + 12, lo[i] | (uint32_t)hi[i] << 16 };
++	}
++	return 0;
++}
++
++static inline int camisp_cst_bt709_limited(struct camisp_reg r[CAMISP_CST_REGS])
++{
++	/* Full-scale input 1023; Y spans 876 codes, chroma 896. */
++	const double kr = 0.2126, kb = 0.0722, kg = 1 - kr - kb;
++	const double y = 876. / 1023, cb = 448. / 1023 / (1 - kb), cr = 448. / 1023 / (1 - kr);
++	const float m[3][3] = {
++		{ (float)(kr * y), (float)(kg * y), (float)(kb * y) },
++		{ (float)(-kr * cb), (float)(-kg * cb), (float)((1 - kb) * cb) },
++		{ (float)((1 - kr) * cr), (float)(-kg * cr), (float)(-kb * cr) },
++	};
++	static const uint16_t ofs[3] = { 64, 512, 512 }, lo[3] = { 64, 64, 64 }, hi[3] = { 940, 960, 960 };
++
++	return camisp_cst(m, ofs, lo, hi, r);
++}
++
++/* ---- Gamma, 0x798 ----
++ * curve[c]: n >= 2 uniform samples of output [0,1] over input [0,1], c = R,G,B.
++ * buf: buffer (0/1) to fill and select; must not be the one in use. */
++static inline int camisp_gamma(const float *const curve[3], int n, int buf,
++			       struct camisp_reg *r, struct camisp_dmi t[3])
++{
++	int c, i;
++
++	if (n < 2)
++		return -1;
++	for (c = 0; c < 3; c++) {
++		t[c].bank = c == 0 ? CAMISP_RAM_GAMMA_R(buf) : c == 1 ? CAMISP_RAM_GAMMA_G(buf) :
++			CAMISP_RAM_GAMMA_B(buf);
++		t[c].wide = 0;
++		t[c].n = 64;
++		for (i = 0; i < 64; i++) {
++			int32_t a = camisp_q(camisp_curve(curve[c], n, i / 64.), 1024, 0, 1023);
++			int32_t b = camisp_q(camisp_curve(curve[c], n, (i + 1) / 64.), 1024, 0, i == 63 ? 1024 : 1023);
++			int32_t d = camisp_clamp(b - a, -512, 511);
++
++			t[c].words[i] = (uint32_t)a | ((uint32_t)d & 0x3ff) << 10;
++		}
++	}
++	*r = (struct camisp_reg){ 0x798, buf ? 7 : 0 };
++	return 0;
++}
++
++/* ---- GTM, 0x794 ----
++ * RGB is multiplied by ratio(Y). Knots are fixed in hardware, 14-bit input scale. */
++static const uint16_t camisp_gtm_knot[65] = {
++	0, 2, 4, 7, 13, 21, 31, 45, 62, 83, 107, 137, 169, 201, 233, 265, 297, 329, 361, 428, 463,
++	499, 538, 578, 621, 665, 712, 760, 811, 863, 919, 976, 1037, 1098, 1164, 1230, 1300, 1371,
++	1447, 1524, 1605, 1687, 1774, 1861, 1954, 2047, 2146, 2245, 2456, 2679, 2915, 3429, 3999,
++	4630, 5323, 6083, 6911, 7812, 8787, 9840, 10975, 12193, 13499, 14894, 16383
++};
++
++/* tone: n >= 2 uniform samples of output luma [0,1] over input luma [0,1]. */
++static inline int camisp_gtm(const float *tone, int n, int buf,
++			     struct camisp_reg *r, struct camisp_dmi *t)
++{
++	int32_t b[65];
++	int i;
++
++	if (n < 2)
++		return -1;
++	for (i = 0; i < 65; i++) {
++		double y = (i ? camisp_gtm_knot[i] : 1) / 16383.; /* 0/0 at black: use code 1 */
++
++		b[i] = camisp_q(camisp_curve(tone, n, y) / y, 4096, 0, (1 << 18) - 1);
++	}
++	t->bank = CAMISP_RAM_GTM(buf);
++	t->wide = 1;
++	t->n = 128;
++	for (i = 0; i < 64; i++) {
++		int32_t dx = camisp_gtm_knot[i + 1] - camisp_gtm_knot[i];
++
++		t->words[2 * i] = (uint32_t)b[i];
++		t->words[2 * i + 1] = (uint32_t)camisp_q((double)(b[i + 1] - b[i]) / dx, 256,
++							 -(1 << 25) + 1, (1 << 25) - 1) & 0x3ffffff;
++	}
++	*r = (struct camisp_reg){ 0x794, !!buf };
++	return 0;
++}
++
++/* ---- LSC, 0x6bc..0x6e4 ----
++ * gain[c]: gw*gh floats, row major, c = R,Gr,Gb,B; first/last nodes lie on the frame edges.
++ * w,h: Bayer frame size at the LSC input. One IFE only (no left/right split). */
++static inline double camisp_grid(const float *g, int gw, int gh, double x, double y)
++{
++	int i, j;
++	double a, b;
++
++	x *= gw - 1;
++	y *= gh - 1;
++	i = camisp_clamp((int)floor(x), 0, gw - 2);
++	j = camisp_clamp((int)floor(y), 0, gh - 2);
++	x -= i;                            /* outside [0,1] beyond the frame: extrapolates */
++	y -= j;
++	g += j * gw + i;
++	a = g[0] + (g[1] - g[0]) * x;
++	b = g[gw] + (g[gw + 1] - g[gw]) * x;
++	return a + (b - a) * y;
++}
++
++static inline int camisp_lsc(const float *const gain[4], int gw, int gh, int w, int h, int buf,
++			     struct camisp_reg r[CAMISP_LSC_REGS], struct camisp_dmi t[2])
++{
++	/* All geometry is in 2x2 Bayer cells: 16x12 blocks, each split into 2^k subcells. */
++	int hw = w / 2, hh = h / 2, k, sw, sh, bw, bh, ox, oy, i, x, y, c;
++	uint32_t ix, iy, v[11];
++
++	if (gw < 2 || gh < 2 || w < 2 || h < 2 || w > 32768 || h > 24576)
++		return -1;
++	for (k = 3; k >= 0; k--) {
++		int one = (1 << k) - 1, ex, ey;
++
++		sw = ((hw + 15) / 16 + one) >> k;
++		sh = ((hh + 11) / 12 + one) >> k;
++		bw = sw << k;
++		bh = sh << k;
++		ex = bw * 16 - hw;
++		ey = bh * 12 - hh;
++		ox = (ex + 1) / 2;         /* the mesh is centred, so it starts left of the frame */
++		oy = (ey + 1) / 2;
++		if (bw >= 18 && bh >= 9 && sw >= 9 && sh >= 9 && ex < bw && ey < bh &&
++		    bw - ox >= 18 && sw - ox % sw >= 9)
++			break;
++	}
++	/* ponytail: CamX then tries coarser meshes (12x9, 8x6); only frames under ~300 px need that. */
++	if (k < 0 || bw > 2048 || bh > 1024)
++		return -1;
++
++	ix = (uint32_t)camisp_clamp((1 << 20) / sw, 0x200, 0x1c71c);
++	iy = (uint32_t)camisp_clamp((1 << 20) / sh, 0x400, 0x1c71c);
++	v[0] = (uint32_t)(CAMISP_LSC_W - 2) << 18 | (uint32_t)(CAMISP_LSC_H - 2) << 24 | (uint32_t)!!buf << 16;
++	v[1] = (uint32_t)(bw - 1) | (uint32_t)(bh - 1) << 16;
++	v[2] = (uint32_t)(sh - 1) | iy << 12 | (uint32_t)k << 30;
++	v[3] = (uint32_t)(sw - 1) | ix << 12;
++	/* Start position: block, subcell, cell. CamX rounds the block index, we floor it. */
++	v[7] = (uint32_t)(ox / bw) | (uint32_t)(oy / bh) << 6 | (iy * (uint32_t)(oy % sh)) << 12;
++	v[8] = (uint32_t)(ox % sw) | (uint32_t)(oy % sh) << 12 |
++		(uint32_t)(ox % bw / sw) << 24 | (uint32_t)(oy % bh / sh) << 28;
++	/* Right-half copies: identical with a single IFE. */
++	v[4] = v[1];
++	v[5] = v[2];
++	v[6] = v[3];
++	v[9] = v[7];
++	v[10] = v[8];
++	for (i = 0; i < 11; i++)
++		r[i] = (struct camisp_reg){ 0x6bc + 4 * i, v[i] };
++
++	t[0].bank = CAMISP_RAM_LSC_R_GR(buf);
++	t[1].bank = CAMISP_RAM_LSC_B_GB(buf);
++	for (c = 0; c < 2; c++) {
++		t[c].wide = 0;
++		t[c].n = CAMISP_LSC_W * CAMISP_LSC_H;
++	}
++	for (y = 0, i = 0; y < CAMISP_LSC_H; y++) {
++		for (x = 0; x < CAMISP_LSC_W; x++, i++) {
++			double fx = (double)(x * bw - ox) / hw, fy = (double)(y * bh - oy) / hh;
++			uint32_t g[4];
++
++			for (c = 0; c < 4; c++)
++				g[c] = (uint32_t)camisp_q(camisp_grid(gain[c], gw, gh, fx, fy), 1024, 1024, 8191);
++			t[0].words[i] = g[0] | g[1] << 13;
++			t[1].words[i] = g[3] | g[2] << 13;
++		}
++	}
++	return 0;
++}
++
++/* ---- DMI from the CPU ----
++ * Before this: the five CGC overrides (0x2c..0x3c) = 0xffffffff, IFE clocks on.
++ * wr() must be an ordered write (writel). HI goes first: LO is expected to commit the
++ * entry and advance the address (ASSUMPTION, matters only for GTM). */
++static inline void camisp_dmi_write(void (*wr)(void *ctx, uint32_t off, uint32_t val), void *ctx,
++				    const struct camisp_dmi *t)
++{
++	int i;
++
++	wr(ctx, CAMISP_DMI_CFG, CAMISP_DMI_AUTO_INC | t->bank);
++	wr(ctx, CAMISP_DMI_ADDR, 0);
++	for (i = 0; i < t->n; i += 1 + t->wide) {
++		if (t->wide)
++			wr(ctx, CAMISP_DMI_DATA_HI, t->words[i + 1]);
++		wr(ctx, CAMISP_DMI_DATA_LO, t->words[i]);
++	}
++	wr(ctx, CAMISP_DMI_CFG, 0);
++}
++#endif
+diff --git a/src/isp-geometry.h b/src/isp-geometry.h
+new file mode 100644
+index 0000000..c97ceac
+--- /dev/null
++++ b/src/isp-geometry.h
+@@ -0,0 +1,195 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Geometry of the VFE170 (SDM845) PIX path: CAMIF -> MNDS -> crop -> round/clamp,
++ * Full output (Y + interleaved CbCr 4:2:0), optionally DS4 behind it.
++ * Offsets are relative to the IFE base. See geometry.md for bit tables.
++ */
++#ifndef IFE_GEOMETRY_H
++#define IFE_GEOMETRY_H
++
++#include <stdint.h>
++
++struct ife_reg { uint32_t offset, value; };
++
++struct ife_geometry {
++	uint32_t in_w, in_h;			/* Bayer frame at CAMIF */
++	uint32_t rect_x, rect_y, rect_w, rect_h;/* wanted part of that frame */
++	uint32_t out_w, out_h;			/* Full output, even */
++	uint32_t bits;				/* 8 (NV12) or 10 (P010/TP10) */
++	int ds4;				/* also program DS4 */
++	uint32_t ds4_coef[3];			/* 9 bit each, from tuning data */
++
++	/* filled by ife_geometry_fill() */
++	uint32_t mnds_w, mnds_h, crop_x, crop_y;
++};
++
++#define IFE_GEOMETRY_MAX_REGS	64
++
++/* two fields, "hi" in [29:16], "lo" in [13:0] */
++static inline uint32_t ife_pair(uint32_t hi, uint32_t lo)
++{
++	return (hi & 0x3fff) << 16 | (lo & 0x3fff);
++}
++
++/* extra phase bits on top of 14: 3 below x4, 2 below x8, 1 below x16, else 0 */
++static inline uint32_t ife_mnds_interp(uint32_t in, uint32_t out)
++{
++	uint32_t ratio = in / out;
++
++	return ratio < 4 ? 3 : ratio < 8 ? 2 : ratio < 16 ? 1 : 0;
++}
++
++static inline void ife_put(struct ife_reg *r, int *n, uint32_t off, uint32_t val)
++{
++	r[*n].offset = off;
++	r[(*n)++].value = val;
++}
++
++/* one plane of the scaler: 11 registers, 5 per axis after the enable */
++static inline void ife_put_mnds(struct ife_reg *r, int *n, uint32_t base,
++				uint32_t in_w, uint32_t in_h,
++				uint32_t out_w, uint32_t out_h)
++{
++	const uint32_t in[2] = { in_w, in_h }, out[2] = { out_w, out_h };
++	int i;
++
++	ife_put(r, n, base, 3);				/* H and V enable */
++	for (i = 0; i < 2; i++) {
++		uint32_t b = base + 4 + i * 0x14;
++		uint32_t interp = ife_mnds_interp(in[i], out[i]);
++		uint32_t step = (in[i] << (14 + interp)) / out[i];
++
++		ife_put(r, n, b + 0x00, ife_pair(out[i] - 1, in[i] - 1));
++		ife_put(r, n, b + 0x04, interp << 28 | (step & 0x3fffff));
++		ife_put(r, n, b + 0x08, 0);		/* counter init */
++		ife_put(r, n, b + 0x0c, 0);		/* phase init */
++		ife_put(r, n, b + 0x10, ife_pair(0, in[i] - 1));
++	}
++}
++
++/*
++ * one plane of the crop + clamp + round block. Lines come first, then pixels.
++ * Chroma pixels are counted in interleaved samples, so width is not halved.
++ */
++static inline void ife_put_crop(struct ife_reg *r, int *n, uint32_t base,
++				uint32_t x, uint32_t y, uint32_t w, uint32_t h,
++				uint32_t bits, int chroma)
++{
++	ife_put(r, n, base + 0x4, ife_pair(y, y + h - 1));
++	ife_put(r, n, base + 0x8, ife_pair(x, x + w - 1));
++	ife_put(r, n, base + 0xc, ((1u << bits) - 1) << 20);
++	ife_put(r, n, base + 0x10, (10 - bits) << 3 | 6 | (chroma ? 1 : 0));
++}
++
++static inline uint32_t ife_crop_start(uint32_t rpos, uint32_t rlen, uint32_t in,
++				      uint32_t scaled, uint32_t out)
++{
++	/* centre of the rectangle, in scaled pixels */
++	uint32_t c = (uint32_t)((uint64_t)(2 * rpos + rlen) * scaled / (2 * in));
++	uint32_t s = c > out / 2 ? c - out / 2 : 0;
++
++	if (s > scaled - out)
++		s = scaled - out;
++	return s & ~1u;
++}
++
++/*
++ * Fill r[] (IFE_GEOMETRY_MAX_REGS entries) and return the number used, or -1.
++ * The whole frame is scaled uniformly and cropped after the scaler, as the
++ * vendor does with a single IFE; statistics and LSC keep the full field.
++ * If the aspect ratios differ the output is centred inside the rectangle.
++ */
++static inline int ife_geometry_fill(struct ife_geometry *g, struct ife_reg *r)
++{
++	uint32_t W = g->in_w, H = g->in_h, w = g->out_w, h = g->out_h;
++	uint32_t zoom = 1 << 3 | 1 << 4;		/* Full Y/C scaler */
++	int n = 0;
++
++	/* 13 bit pixel crop fields; the Full port itself is limited to 4096 */
++	if (!W || !H || W > 8192 || H > 8192 || (W | H | w | h) & 1 ||
++	    !w || !h || w > 4096 || h > 4096 ||
++	    !g->rect_w || !g->rect_h ||
++	    g->rect_x > W || g->rect_w > W - g->rect_x ||
++	    g->rect_y > H || g->rect_h > H - g->rect_y ||
++	    (g->bits != 8 && g->bits != 10))
++		return -1;
++
++	/* the tighter axis of the rectangle sets the common scale */
++	if ((uint64_t)g->rect_w * h <= (uint64_t)g->rect_h * w) {
++		g->mnds_w = W * w / g->rect_w & ~1u;
++		g->mnds_h = (uint32_t)((uint64_t)H * w / g->rect_w) & ~1u;
++	} else {
++		g->mnds_w = (uint32_t)((uint64_t)W * h / g->rect_h) & ~1u;
++		g->mnds_h = H * h / g->rect_h & ~1u;
++	}
++
++	/*
++	 * No upscaling. The vendor never runs ratios 1.01..1.04 (it falls back
++	 * to 1:1 and crops), nor 64 and above.
++	 */
++	if (g->mnds_w > W || g->mnds_h > H || g->mnds_w < w || g->mnds_h < h ||
++	    W * 2 / g->mnds_w > 63 || H * 2 / g->mnds_h > 63)
++		return -1;
++	if ((W * 100 / g->mnds_w >= 101 && W * 100 / g->mnds_w <= 104) ||
++	    (H * 100 / g->mnds_h >= 101 && H * 100 / g->mnds_h <= 104))
++		return -1;
++
++	g->crop_x = ife_crop_start(g->rect_x, g->rect_w, W, g->mnds_w, w);
++	g->crop_y = ife_crop_start(g->rect_y, g->rect_h, H, g->mnds_h, h);
++
++	/* CAMIF: whole frame, no skipping, epoch lines as in the vendor kernel */
++	ife_put(r, &n, 0x478, 1 << 2);			/* clear status */
++	ife_put(r, &n, 0x47c, 1 << 6 | 1 << 7 | 1 << 22);
++	ife_put(r, &n, 0x488, 0);
++	ife_put(r, &n, 0x48c, 0);
++	ife_put(r, &n, 0x490, 0x0f0f);
++	ife_put(r, &n, 0x49c, 1);
++	ife_put(r, &n, 0x4a0, 0x00140014);
++	ife_put(r, &n, 0xce4, ife_pair(0, W - 1));
++	ife_put(r, &n, 0xce8, ife_pair(0, H - 1));
++
++	/* 4:4:4 -> 4:2:0 happens here: chroma is scaled twice as hard */
++	ife_put_mnds(r, &n, 0xa3c, W, H, g->mnds_w, g->mnds_h);
++	ife_put_mnds(r, &n, 0xa68, W, H, g->mnds_w / 2, g->mnds_h / 2);
++
++	ife_put_crop(r, &n, 0xe0c, g->crop_x, g->crop_y, w, h, g->bits, 0);
++	ife_put_crop(r, &n, 0xe2c, g->crop_x, g->crop_y / 2, w, h / 2,
++		     g->bits, 1);
++
++	if (g->ds4) {
++		uint32_t dw = w / 4, dh = h / 4;
++
++		/*
++		 * ponytail: only sizes that divide evenly; the vendor pads
++		 * others up to 8 and then crops.
++		 */
++		if (w & 7 || h & 7)
++			return -1;
++
++		/* DS4 taps the scaler before the Full crop, so crop again */
++		ife_put(r, &n, 0xd84, ife_pair(g->crop_y, g->crop_y + h - 1));
++		ife_put(r, &n, 0xd88, ife_pair(g->crop_x, g->crop_x + w - 1));
++		ife_put(r, &n, 0xda4, ife_pair(g->crop_y / 2,
++					       g->crop_y / 2 + h / 2 - 1));
++		ife_put(r, &n, 0xda8, ife_pair(g->crop_x, g->crop_x + w - 1));
++		ife_put(r, &n, 0xd60, h << 16 | 3 << 8);
++		ife_put(r, &n, 0xd64, (g->ds4_coef[0] & 0x1ff) |
++				      (g->ds4_coef[1] & 0x1ff) << 10 |
++				      (g->ds4_coef[2] & 0x1ff) << 20);
++		ife_put(r, &n, 0xd68, h / 2 << 16 | 3 << 8);
++		ife_put_crop(r, &n, 0xd8c, 0, 0, dw, dh, 10, 0);
++		ife_put_crop(r, &n, 0xdac, 0, 0, dw, dh / 2, 10, 1);
++		ife_put(r, &n, 0xd6c, 3 << 8);		/* PD10 packing */
++		ife_put(r, &n, 0xd8c, 7 << 9);
++		ife_put(r, &n, 0xdac, 7 << 9);
++		zoom |= 1 << 8 | 1 << 10 | 1 << 12 | 1 << 14;
++	}
++
++	/* enables last; everything is latched by reg_update (0x4ac bit 0) */
++	ife_put(r, &n, 0xe0c, 7 << 9);
++	ife_put(r, &n, 0xe2c, 7 << 9);
++	ife_put(r, &n, 0x4c, zoom);
++	return n;
++}
++
++#endif
+diff --git a/src/isp.c b/src/isp.c
+new file mode 100644
+index 0000000..c7a9e9d
+--- /dev/null
++++ b/src/isp.c
+@@ -0,0 +1,120 @@
++/* The hardware ISP of the SDM845 (IFE), OnePlus 6T with patches/isp only: beside RAW the camera gives finished NV12, black, shading,
++ * white balance, demosaic, colours and tone done by the silicon. The GPU then only cuts, steadies and scales, 3 ms instead of 12.
++ * Its settings are worked out from the picture before, so what is left of the brightness is put right while drawing. */
++#include "camera-private.h"
++#include "calib.h"
++#include "isp-bayer.h"
++#include "isp-color.h"
++#include "isp-geometry.h"
++#define NI 24
++#define KEEP (NI - 6)
++#define MARKS 8
++#define HEAD 2.f   /* lights kept over display white, times */
++struct camss_isp_load { __u64 regs, dmi; __u32 regs_len, dmi_len; };   /* camss-video.h */
++#define VIDIOC_CAMSS_ISP_LOAD _IOW('V', BASE_VIDIOC_PRIVATE, struct camss_isp_load)
++struct Isp {
++	int fd, w, h, stride, dma[NI]; GThread *thread; GMutex lock; gint quit;
++	struct { int i; gint64 ts; } held[NI]; int nheld;
++	struct { gint64 at; float k; } mark[MARKS]; guint nmark;   /* which brightness was set when */
++	float k, rg, bg, gain, top; int bank; double rows_us; int spent, loads;
++	guint32 regs[512][2]; int nr; GByteArray *dmi; float o[16385];
++};
++static void put(Isp *p, guint32 o, guint32 v) { g_assert(p->nr < 512); p->regs[p->nr][0] = o; p->regs[p->nr++][1] = v; }
++static void puts_(Isp *p, const struct camisp_reg *r, int n) { for (int i = 0; i < n; i++) put(p, r[i].off, r[i].val); }
++static void table(Isp *p, const struct camisp_dmi *t) { guint32 h[2] = { t->bank | (t->wide ? 1u << 31 : 0), t->n }; g_byte_array_append(p->dmi, (guint8 *) h, 8); g_byte_array_append(p->dmi, (guint8 *) t->words, 4 * t->n); }
++/* light to 0..1 of the screen, as ppp_look has it */
++static float shown(float l)
++{
++	float L = log2f(l + 1e-4f), p = CLAMP((L + 12) * 10, 0, 159.99f); int n = p; p -= n; float x = exp2f(CAL_TONE[n] + p * (CAL_TONE[n + 1] - CAL_TONE[n]) + .3f * (L + 1)); if (x > .8f) x = .8f + .2f * (1 - expf((.8f - x) * 5)); return powf(CLAMP(x, 0, 1), 1 / 2.2f);
++}
++/* everything but the brightness left over; into the bank that is not in use, so that a change on the way harms no picture */
++static gboolean settings(Isp *p, const Model *mo, int in_w, int in_h, float k, float rg, float bg, float gain)
++{
++	const PppEngine *e = mo->eng; float m[9], wb[3], o[4]; const int b = p->bank ^= 1; struct camisp_reg r[64]; struct camisp_dmi t[3]; e->color(rg, bg, m, wb); e->black_sites(gain, o); k = CLAMP(k, .3f, 30);
++	const float dg = MAX(k / HEAD, 1), top = dg > 1 ? HEAD : k; /* the tables see light 0..top as 0..1 */ p->nr = 0; g_byte_array_set_size(p->dmi, 0);
++	struct camisp_bayer y = { .bits = 10, .dgain = dg, .wb = { wb[0], wb[1], wb[2] }, .pattern = CAMISP_RGGB, .gain = gain, .noise_a = 4 * e->noise, .noise_b = 16 * (.03 + .0024 * gain * gain), .softness = 1 }; for (int i = 0; i < 4; i++) y.black[i] = e->black10 + o[i];
++	if (camisp_linearization(&y, b, r, t)) return FALSE; puts_(p, r, CAMISP_LIN_REGS); table(p, t); if (camisp_demux(&y, r)) return FALSE; puts_(p, r, CAMISP_DEMUX_REGS); if (camisp_wb(&y, r)) return FALSE; puts_(p, r, CAMISP_WB_REGS); camisp_demosaic(CAMISP_DEMOSAIC_START, r); puts_(p, r, CAMISP_DEMOSAIC_REGS);
++	const float *g[4] = { e->lens_table(0), e->lens_table(1), e->lens_table(1), e->lens_table(2) }; if (camisp_lsc(g, 17, 17, in_w, in_h, b, r, t)) return FALSE; puts_(p, r, CAMISP_LSC_REGS); table(p, t); table(p, t + 1);
++	if (camisp_cc((const float (*)[3]) m, NULL, r)) return FALSE; puts_(p, r, CAMISP_CC_REGS);
++	guint32 lens = CAMISP_LENS_MINIMAL | CAMISP_LENS_LSC; /* ABF is left out: the past pictures clean better, and beside them it adds nothing */
++	/* tone by luminance, which leaves the colours alone, then a plain curve; the first bends for what the second's straight pieces do near black */
++	float c[65]; for (int i = 0; i <= 64; i++) c[i] = powf(i / 64.f, 1 / 1.8f); const float *cc[3] = { c, c, c }; if (camisp_gamma(cc, 65, b, r, t)) return FALSE; puts_(p, r, 1); for (int i = 0; i < 3; i++) table(p, t + i);
++	if (top != p->top) { for (int i = 0, j = 0; i <= 16384; i++) { const float d = shown(i / 16384.f * top); while (j < 63 && c[j + 1] < d) j++; p->o[i] = (j + CLAMP((d - c[j]) / (c[j + 1] - c[j]), 0, 1)) / 64; } p->top = top; }
++	if (camisp_gtm(p->o, 16385, b, r, t)) return FALSE; puts_(p, r, 1); table(p, t); if (camisp_cst_bt709_limited(r)) return FALSE; puts_(p, r, CAMISP_CST_REGS);
++	/* no scaling: the very area the engine develops, so both share one set of coordinates */
++	struct ife_geometry a = { .in_w = in_w, .in_h = in_h, .rect_x = mo->ox, .rect_y = mo->oy, .rect_w = p->w, .rect_h = p->h, .out_w = p->w, .out_h = p->h, .bits = 8 }; struct ife_reg q[IFE_GEOMETRY_MAX_REGS]; const int n = ife_geometry_fill(&a, q); if (n < 0) return FALSE;
++	for (int i = 0; i < n; i++) if (q[i].offset < 0x478 || q[i].offset > 0x4ac) /* CAMIF is the driver's */ put(p, q[i].offset, q[i].value | (q[i].offset == 0x4c ? CAMISP_ZOOM_CST : 0));
++	put(p, 0x44, 0); put(p, 0x48, CAMISP_COLOR_CC | CAMISP_COLOR_GAMMA | CAMISP_COLOR_GTM); put(p, 0x40, lens);
++	struct camss_isp_load l = { (guintptr) p->regs, (guintptr) p->dmi->data, p->nr * 8, p->dmi->len }; const gint64 at = g_get_monotonic_time(); if (ioctl(p->fd, VIDIOC_CAMSS_ISP_LOAD, &l)) return FALSE;
++	p->k = k; p->rg = rg; p->bg = bg; p->gain = gain; g_mutex_lock(&p->lock); p->mark[p->nmark % MARKS].at = at; p->mark[p->nmark++ % MARKS].k = k; g_mutex_unlock(&p->lock); return TRUE;
++}
++static float wanted(const View *v, double ev) { float k = exp2f(ev) / MAX(v->white, .015f); if (v->mean > 0) k *= CLAMP(v->level / v->mean, .4f, 2.5f); return k; }
++static gboolean give(Isp *p, int i) { struct v4l2_plane l = { 0 }; struct v4l2_buffer b = { .index = i, .type = CAPTURE, .memory = V4L2_MEMORY_MMAP, .length = 1, .m.planes = &l }; return ioctl(p->fd, VIDIOC_QBUF, &b) == 0; }
++static gpointer collect(gpointer d)
++{
++	Isp *p = d; while (!g_atomic_int_get(&p->quit)) {
++		struct pollfd f = { p->fd, POLLIN, 0 }; if (poll(&f, 1, 200) <= 0) continue; struct v4l2_plane l = { 0 }; struct v4l2_buffer b = { .type = CAPTURE, .memory = V4L2_MEMORY_MMAP, .length = 1, .m.planes = &l };
++		if (ioctl(p->fd, VIDIOC_DQBUF, &b)) { if (errno == EAGAIN || errno == EINTR) continue; g_warning("ISP: %s, back to the GPU", g_strerror(errno)); break; }
++		if (b.flags & V4L2_BUF_FLAG_ERROR) { give(p, b.index); continue; }
++		g_mutex_lock(&p->lock); p->held[p->nheld].i = b.index; p->held[p->nheld++].ts = ppp_stamp(&b); if (p->nheld > KEEP) { give(p, p->held[0].i); memmove(p->held, p->held + 1, --p->nheld * sizeof *p->held); } g_mutex_unlock(&p->lock);
++	}
++	return NULL;
++}
++void ppp_isp_free(PppCamera *c)
++{
++	Isp *p = c->isp; if (!p) return; g_atomic_int_set(&p->quit, 1); if (p->thread) g_thread_join(p->thread); int t = CAPTURE; ioctl(p->fd, VIDIOC_STREAMOFF, &t); if (p->loads) g_debug("ISP: %d changes of the settings, %.1f ms each", p->loads, p->spent / 1e3 / p->loads);
++	for (int i = 0; i < NI; i++) if (p->dma[i] >= 0) close(p->dma[i]); close(p->fd); g_byte_array_unref(p->dmi); g_mutex_clear(&p->lock); g_free(p); c->isp = NULL;
++}
++/* RAW already runs; without the ISP everything works as before */
++void ppp_isp_start(PppCamera *c, int fd)
++{
++	Isp *p = c->isp = g_new0(Isp, 1); const char *step = "format"; p->fd = fd; p->w = c->m->eng->w; p->h = c->m->eng->h; p->dmi = g_byte_array_new(); g_mutex_init(&p->lock); for (int i = 0; i < NI; i++) p->dma[i] = -1; p->rows_us = c->rh * c->line_us;
++	struct v4l2_format f = { .type = CAPTURE }; f.fmt.pix_mp.width = p->w; f.fmt.pix_mp.height = p->h; f.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12; f.fmt.pix_mp.num_planes = 1; if (ioctl(fd, VIDIOC_S_FMT, &f) || (int) f.fmt.pix_mp.width != p->w || (int) f.fmt.pix_mp.height != p->h || f.fmt.pix_mp.pixelformat != V4L2_PIX_FMT_NV12) goto bad; p->stride = f.fmt.pix_mp.plane_fmt[0].bytesperline;
++	step = "buffers"; struct v4l2_requestbuffers r = { .count = NI, .type = CAPTURE, .memory = V4L2_MEMORY_MMAP }; if (ioctl(fd, VIDIOC_REQBUFS, &r) || r.count < NI) goto bad;
++	for (int i = 0; i < NI; i++) { struct v4l2_exportbuffer x = { .type = CAPTURE, .index = i, .flags = O_RDWR | O_CLOEXEC }; if (ioctl(fd, VIDIOC_EXPBUF, &x)) goto bad; p->dma[i] = x.fd; if (!give(p, i)) goto bad; }
++	step = "settings"; if (!settings(p, c->m, c->rw, c->rh, 1 / MAX(c->white, .015f), c->rg, c->bg, c->gain)) goto bad;
++	step = "start"; int t = CAPTURE; if (ioctl(fd, VIDIOC_STREAMON, &t)) goto bad; p->thread = g_thread_new("isp", collect, p); g_message("the hardware ISP gives %dx%d", p->w, p->h); return;
++bad:	g_message("no hardware ISP: %s: %s", step, g_strerror(errno)); ppp_isp_free(c);
++}
++/* by the camera thread, after every metered picture */
++void ppp_isp_follow(PppCamera *c, const View *v)
++{
++	Isp *p = c->isp; if (!p) return; const float k = wanted(v, c->ev); if (fabsf(k / p->k - 1) < .03f && fabsf(v->rg - p->rg) + fabsf(v->bg - p->bg) < .004f && fabsf(v->gain / p->gain - 1) < .05f) return;
++	const gint64 t0 = g_get_monotonic_time(); if (!settings(p, c->m, c->rw, c->rh, k, v->rg, v->bg, v->gain)) g_debug("ISP: settings refused: %s", g_strerror(errno)); p->spent += g_get_monotonic_time() - t0; p->loads++;
++}
++/* the picture of the same exposure as a RAW one, and the brightness it was made with */
++static int same(Isp *p, gint64 ts, double period, float *k)
++{
++	int i = -1; gint64 best = period / 2; g_mutex_lock(&p->lock); for (int j = 0; j < p->nheld; j++) if (ABS(p->held[j].ts - ts) < best) { best = ABS(p->held[j].ts - ts); i = p->held[j].i; }
++	/* settings wait for row 20 of a picture and hold from the next one on */
++	const gint64 from = ts - p->rows_us - period + 20 * p->rows_us / p->h; *k = 0; for (guint n = p->nmark; n-- > 0 && n + MARKS >= p->nmark;) { *k = p->mark[n % MARKS].k; if (p->mark[n % MARKS].at < from) break; }
++	g_mutex_unlock(&p->lock); return i;
++}
++static const char *IFS = "#version 310 es\nprecision highp float;out vec4 o;uniform sampler2D ty,tuv;uniform mat3x2 map;uniform vec2 full,size;uniform float bend[33],grain[17];uniform int part;"
++	/* a cubic of five fetches: cut, turned and scaled by nearly one a linear one would blur now more, now less */
++	"float Y(vec2 u){vec2 s=u*size,t=floor(s-.5)+.5,f=s-t,a=f*(-.5+f*(1.-.5*f)),b=1.+f*f*(-2.5+1.5*f),c=f*(.5+f*(2.-1.5*f)),d=f*f*(-.5+.5*f),m=b+c;vec2 p0=(t-1.)/size,p3=(t+2.)/size,p1=(t+c/m)/size;"
++	"vec4 w=vec4(m.x*a.y,a.x*m.y,d.x*m.y,m.x*d.y);float k=m.x*m.y;return(texture(ty,vec2(p1.x,p0.y)).r*w.x+texture(ty,vec2(p0.x,p1.y)).r*w.y+texture(ty,p1).r*k+texture(ty,vec2(p3.x,p1.y)).r*w.z+texture(ty,vec2(p1.x,p3.y)).r*w.w)/(w.x+w.y+w.z+w.w+k);}"
++	"void main(){vec2 q=gl_FragCoord.xy/full;if(part==2)q.y=1.-q.y;vec2 u=clamp(map*vec3(q,1.),0.,1.);"
++	"float y=((part==1?texture(ty,u).r:Y(u))*255.-16.)/219.,x=clamp(y,0.,1.)*32.;int j=min(int(x),31);x=mix(bend[j],bend[j+1],x-float(j));float up=x/max(y,.004);y=x;if(part==0){o=vec4((16.+219.*clamp(y,0.,1.))/255.,0.,0.,1.);return;}"
++	"vec2 c=(texture(tuv,u).rg*255.-128.)/224.*up;c*=1.16;" /* as vivid as ppp_look, fitted over all colours */
++	"o=part==1?vec4((128.+224.*c)/255.,0.,1.):vec4(y+1.5748*c.y,y-.1873*c.x-.4681*c.y,y+1.8556*c.x,0.);if(part==2){float g=clamp(y,0.,1.)*16.;int n=min(int(g),15);o.a=clamp(mix(grain[n],grain[n+1],g-float(n))*4.,0.,1.);}}";
++/* part 0 luma, 1 chroma for the encoder, 2 the screen, upside down and with the noise to expect in alpha, into the framebuffer that is bound. FALSE: no such picture, the RAW one must do */
++gboolean ppp_isp_draw(PppCamera *c, const View *v, float z, double ev, int w, int h, int part)
++{
++	Isp *p = c->isp; float k, map[6]; const int i = p && v->ok ? same(p, v->ts, 1e6 / c->film->fps, &k) : -1; if (i < 0 || k <= 0) return FALSE;
++	if (!c->iprog) { GError *e = NULL; if (!(c->iprog = ppp_program_gl("#version 310 es\nvoid main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.-1.,0,1);}", IFS, &e))) { g_warning("%s", e->message); g_clear_error(&e); return FALSE; } glGenVertexArrays(1, &c->ivao); }
++	glActiveTexture(GL_TEXTURE0); EGLDisplay d = eglGetCurrentDisplay(); if (!c->itex[i][1] && (!ppp_plane(d, p->dma[i], 0x20203852, p->w, p->h, p->stride, 0, &c->itex[i][0], &c->iimg[i][0]) || !ppp_plane(d, p->dma[i], 0x38385247, p->w / 2, p->h / 2, p->stride, p->stride * p->h, &c->itex[i][1], &c->iimg[i][1]))) return FALSE;
++	ppp_mapping(c, z, 0, 0, map); ppp_sway(map, v->sway, 1, c->m->eng); const guint g = c->iprog;
++	glUseProgram(g); glBindVertexArray(c->ivao); glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); glDisable(GL_SCISSOR_TEST); glViewport(0, 0, w, h); glBindTexture(GL_TEXTURE_2D, c->itex[i][0]); glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, c->itex[i][1]); glActiveTexture(GL_TEXTURE0);
++	glUniform1i(glGetUniformLocation(g, "ty"), 0); glUniform1i(glGetUniformLocation(g, "tuv"), 1); glUniform1i(glGetUniformLocation(g, "part"), part); glUniformMatrix3x2fv(glGetUniformLocation(g, "map"), 1, GL_FALSE, map); glUniform2f(glGetUniformLocation(g, "full"), w, h); glUniform2f(glGetUniformLocation(g, "size"), p->w, p->h); 
++	/* what the curve would have made of the brightness wanted now, for every one it gave */
++	float bend[33] = { 0 }; const float want = CLAMP(wanted(v, ev) / k, .3f, 3); for (int j = 1; j <= 32; j++) { float lo = -12, hi = 1; for (int n = 0; n < 12; n++) { const float mid = .5f * (lo + hi); if (shown(exp2f(mid)) < j / 32.f) lo = mid; else hi = mid; } bend[j] = shown(exp2f(hi) * want); } glUniform1fv(glGetUniformLocation(g, "bend"), 33, bend);
++	if (part == 2) { /* noise after the curve, by brightness; the measure of PPP_DEVELOP */
++		float n[17] = { 0 }, was = 0, wasn = 0; const float gain = v->gain, a = c->m->eng->noise * gain, f = NOISE_FLOOR(c, gain), kk = wanted(v, ev); for (int j = 0, q = 0; j <= 64 && q <= 16; j++) { const float sg = exp2f(-3 + j * 11 / 64.f), s = shown(sg / 239 * kk), dy = s * sqrtf(a * MAX(sg, 1) + f) / MAX(sg, 1) * .6f; for (; q <= 16 && (s * 16 >= q || j == 64); q++) n[q] = s > was ? wasn + (dy - wasn) * CLAMP((q / 16.f - was) / (s - was), 0, 1) : dy; was = s; wasn = dy; }
++		glUniform1fv(glGetUniformLocation(g, "grain"), 17, n); }
++	glDrawArrays(GL_TRIANGLES, 0, 3); c->ihits += part != 1; return TRUE;
++}
++void ppp_isp_release_gl(PppCamera *c)
++{
++	EGLDisplay d = eglGetCurrentDisplay(); for (int i = 0; i < NI; i++) for (int k = 0; k < 2; k++) if (c->itex[i][k]) { glDeleteTextures(1, &c->itex[i][k]); eglDestroyImageKHR(d, c->iimg[i][k]); c->itex[i][k] = 0; } if (c->iprog) { glDeleteProgram(c->iprog); glDeleteVertexArrays(1, &c->ivao); c->iprog = 0; }
++}
+diff --git a/src/steady.c b/src/steady.c
+index 0c97404..f7c2583 100644
+--- a/src/steady.c
++++ b/src/steady.c
+@@ -12,7 +12,15 @@ typedef unsigned char guint8;
+ #define FALSE 0
+ typedef int gboolean;
+ 
++#ifdef __ARM_NEON
++#include <arm_neon.h>
++static int block(const guint8 *a, const guint8 *b, int stride, int n) /* n: 16 or 32 */
++{
++	uint32x4_t s = vdupq_n_u32(0); for (int y = 0; y < n; y++, a += stride, b += stride) { uint16x8_t r = vpaddlq_u8(vabdq_u8(vld1q_u8(a), vld1q_u8(b))); if (n > 16) r = vpadalq_u8(r, vabdq_u8(vld1q_u8(a + 16), vld1q_u8(b + 16))); s = vpadalq_u16(s, r); } return vaddvq_u32(s);
++}
++#else
+ static int block(const guint8 *a, const guint8 *b, int stride, int n) { int s = 0; for (int y = 0; y < n; y++, a += stride, b += stride) for (int x = 0; x < n; x++) s += ABS(a[x] - b[x]); return s; }
++#endif
+ static float top3(int l, int m, int r) { int d = l - 2 * m + r; return d > 0 ? CLAMP(.5f * (l - r) / d, -.5f, .5f) : 0; }
+ void steady_motion(const guint8 *p4, const guint8 *p8, const guint8 *q4, const guint8 *q8, int W4, int H4, const float vel[3], float d[3])
+ {
+diff --git a/src/video.c b/src/video.c
+index 8c5e76d..54883cc 100644
+--- a/src/video.c
++++ b/src/video.c
+@@ -5,6 +5,9 @@
+  * roll). The sensor needs nearly the whole frame time to read its rows, so every row
+  * has its own camera position; the GPU undoes it row by row ("jelly") together with
+  * the shake and writes the 1920x1080 film frame for the hardware encoder. */
++#ifdef __ARM_NEON
++#include <arm_neon.h>
++#endif
+ #include "camera-private.h"
+ #include "calib.h"
+ #include "steady.h"
+@@ -200,7 +203,6 @@ static void warp_uniforms(guint p, const PppCamera *c, const Warp *w)
+ {
+ 	glUniform3fv(glGetUniformLocation(p, "pa"), 1, w->a); glUniform3fv(glGetUniformLocation(p, "pb"), 1, w->b); glUniform3fv(glGetUniformLocation(p, "pc"), 1, w->c); glUniform2fv(glGetUniformLocation(p, "win"), 1, w->win); glUniform2f(glGetUniformLocation(p, "size"), c->m->sw, c->m->sh); glUniform1f(glGetUniformLocation(p, "rho"), c->v->rho);
+ }
+-static gboolean plane(EGLDisplay d, int fd, int fourcc, int w, int h, int stride, int off, guint *t, EGLImage *im);
+ static const char *NFS = "#version 300 es\nprecision highp float;out vec4 o;uniform sampler2D ty,tuv;uniform bool chroma;uniform vec2 full;" WARP_GLSL
+ 	"void main(){vec2 s=at(gl_FragCoord.xy/full);o=chroma?vec4(texture(tuv,s).rg,0.,1.):vec4(texture(ty,s).r,0.,0.,1.);}";
+ /* The H.264 encoder, driven directly. The GPU draws into its input buffers, nothing is copied. */
+@@ -254,13 +256,13 @@ static gpointer film(gpointer p)
+ 	GError *e = NULL; guint prog = ppp_program_gl(PPP_VS, NFS, &e), vao, fb[NF][2] = { { 0 } }, tg[NF][2] = { { 0 } }, ty[NB] = { 0 }, tuv[NB] = { 0 }; EGLImage iy[NB], iuv[NB], ig[NF][2]; Encoder *r = v->enc; v->enc = NULL; if (!prog) { g_warning("film: %s", e->message); g_clear_error(&e); }
+ 	glGenVertexArrays(1, &vao); glBindVertexArray(vao); glUseProgram(prog); glUniform1i(glGetUniformLocation(prog, "ty"), 0); glUniform1i(glGetUniformLocation(prog, "tuv"), 1); double busy = 0;
+ 	gboolean ready = prog && r; for (int i = 0; i < NF && ready; i++) for (int k = 0; k < 2; k++) {
+-		ready = ready && plane(d, r->dma[i], k ? 0x38385247 : 0x20203852, FW >> k, FH >> k, r->stride, k ? r->chroma : 0, &tg[i][k], &ig[i][k]); if (!ready) break;
++		ready = ready && ppp_plane(d, r->dma[i], k ? 0x38385247 : 0x20203852, FW >> k, FH >> k, r->stride, k ? r->chroma : 0, &tg[i][k], &ig[i][k]); if (!ready) break;
+ 		glGenFramebuffers(1, &fb[i][k]); glBindFramebuffer(GL_FRAMEBUFFER, fb[i][k]); glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tg[i][k], 0); ready = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE; }
+ 	if (!ready) g_warning("film: the GPU cannot draw into encoder memory");
+ 	for (;;) {
+ 		Job *j = g_async_queue_pop(v->jobs); if (j->last) { g_free(j); break; } int i = j->buf, o = 0; gint64 t0 = g_get_monotonic_time(); glActiveTexture(GL_TEXTURE0);
+ 		if (ready) for (int k = 0; k < 3; k++) { enc_drain(r, GST_APP_SRC(v->src), k ? 20 : 0); for (o = 0; o < NF && r->busy[o]; o++); if (o < NF) break; }
+-		gboolean ok = ready && o < NF && (ty[i] || (plane(d, v->b[i].fd, 0x20203852, c->m->sw, c->m->sh, c->stride, 0, &ty[i], &iy[i]) && plane(d, v->b[i].fd, 0x38385247, c->m->sw / 2, c->m->sh / 2, c->stride, c->stride * c->m->sh, &tuv[i], &iuv[i])));
++		gboolean ok = ready && o < NF && (ty[i] || (ppp_plane(d, v->b[i].fd, 0x20203852, c->m->sw, c->m->sh, c->stride, 0, &ty[i], &iy[i]) && ppp_plane(d, v->b[i].fd, 0x38385247, c->m->sw / 2, c->m->sh / 2, c->stride, c->stride * c->m->sh, &tuv[i], &iuv[i])));
+ 		GstClockTime base = gst_element_get_base_time(v->pipe), now = (GstClockTime) j->ts * 1000;
+ 		if (ok && base && now > base) {
+ 			glBindTexture(GL_TEXTURE_2D, ty[i]); glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, tuv[i]); warp_uniforms(prog, c, &j->w);
+@@ -306,7 +308,8 @@ const char *PPP_DEVELOP = "precision highp float;out vec4 o;uniform vec2 noise;u
+ 	"vec4 m=texture(cells,u*.5*half1);float r=texture(cells,(u+.5)*.5*half1).r,b=texture(cells,(u-.5)*.5*half1).a,g0=.5*(m.g+m.b),g=g0;"
+ 	"if(!chroma){float g1=texture(cells,(u+vec2(-.5,.5))*.5*half1).g,g2=texture(cells,(u+vec2(.5,-.5))*.5*half1).b;"
+ 	"vec2 a=abs(mod(u-vec2(1.5,.5)+1.,2.)-1.),e=abs(mod(u-vec2(.5,1.5)+1.,2.)-1.);float w1=(1.-a.x)*(1.-a.y)+.02,w2=(1.-e.x)*(1.-e.y)+.02;g=(g1*w1+g2*w2)/(w1+w2);g+=crisp*(g-g0);}"
+-	"vec3 c=max(vec3(g+(r-g0),g,g+(b-g0)),0.);c=texture(look,sqrt(sqrt(min(c*k*.125,1.)))*(32./33.)+.5/33.).rgb;float y=dot(c,vec3(.2126,.7152,.0722));"
++	"vec3 c=max(vec3(g+(r-g0),g,g+(b-g0)),0.);"
++	"c=texture(look,sqrt(sqrt(min(c*k*.125,1.)))*(32./33.)+.5/33.).rgb;float y=dot(c,vec3(.2126,.7152,.0722));"
+ 	"\n#ifdef SCREEN\nfloat sg=max(g0*239.,1.),dy=dot(c,vec3(.299,.587,.114))*sqrt(noise.x*sg+noise.y)/sg*.6;o=vec4(c,clamp(dy*4.,0.,1.));return;\n#endif\n"
+ 	"o=chroma?vec4((128.+224.*(c.b-y)/1.8556)/255.,(128.+224.*(c.r-y)/1.5748)/255.,0.,1.):vec4((16.+219.*y)/255.,0.,0.,1.);}";
+ /* the finished picture as the encoder takes it; GL draws from the bottom up */
+@@ -320,23 +323,28 @@ void ppp_film_crop(PppCamera *c) { c->crop = c->film && CALM(c) ? CROP[c->steadi
+ void ppp_film_new(PppCamera *c)
+ {
+ 	Video *v = c->v = g_new0(Video, 1); v->orient = 1; v->level = c->steadiness; ppp_film_crop(c); const PppEngine *e = c->m->eng;
+-	if (CALM(c)) for (int i = 0; i < 4; i++) v->lum[i / 2][i % 2] = g_malloc0((size_t) e->w * e->h / 16);
++	if (CALM(c)) { for (int i = 0; i < 4; i++) v->lum[i / 2][i % 2] = g_malloc0((size_t) e->w * e->h / 16); c->quarter = g_malloc0((size_t) e->w * e->h / 8); }
+ }
+ static void film_room(const PppCamera *c, float r[3])
+ {
+ 	const float k = CROP[c->v->level], W = c->m->eng->w, H = c->m->eng->h; r[2] = MIN(.035f, (1 - k) * .16f); r[0] = W * (1 - k) / 2 - 3 - r[2] * W * k * .28f; r[1] = (H - W * k * 9 / 16) / 2 - 3 - r[2] * W * k * .5f; r[0] = MAX(r[0], 1); r[1] = CLAMP(r[1], 1, r[0] * 1.6f);
+ }
+ /* shift and roll since the last picture, 30 times a second; the green samples of every fourth row, evenly lit whatever the exposure does */
+-void ppp_film_path(PppCamera *c, const guint8 *map)
++void ppp_film_path(PppCamera *c)
+ {
+ 	Video *v = c->v; if (!v || !v->lum[0][0]) return; const PppEngine *e = c->m->eng; const int W4 = e->w / 4 & ~1, H4 = e->h / 4 & ~1, W8 = W4 / 2, H8 = H4 / 2, cur = v->n & 1, up = CLAMP((int) (64 * 48 / MAX(c->track, 1)), 32, 1024), black = 4 * e->black;
+-	guint8 *q4 = v->lum[cur][0], *q8 = v->lum[cur][1]; for (int j = 0; j < H4; j++) { const guint8 *a = map + (size_t) (c->m->oy + 4 * j) * c->stride + 2 * (c->m->ox + 1), *b = a + 2 * c->stride; guint8 *o = q4 + j * W4; for (int i = 0; i < W4; i++, a += 8, b += 8) o[i] = CLAMP(((a[0] + a[4] + b[0] + b[4] - black) * up) >> 8, 0, 255); }
++	guint8 *q4 = v->lum[cur][0], *q8 = v->lum[cur][1]; const guint16 *s = c->quarter; int k = 0;
++#ifdef __ARM_NEON
++	for (; k + 8 <= W4 * H4; k += 8) { const uint16x8_t x = vqsubq_u16(vld1q_u16(s + k), vdupq_n_u16(black)); vst1_u8(q4 + k, vqmovn_u16(vcombine_u16(vqshrn_n_u32(vmull_n_u16(vget_low_u16(x), up), 8), vqshrn_n_u32(vmull_n_u16(vget_high_u16(x), up), 8)))); }
++#endif
++	for (; k < W4 * H4; k++) q4[k] = CLAMP(((s[k] - black) * up) >> 8, 0, 255);
+ 	for (int j = 0; j < H8; j++) { const guint8 *s = q4 + 2 * j * W4, *t = s + W4; guint8 *o = q8 + j * W8; for (int i = 0; i < W8; i++) o[i] = (s[2 * i] + s[2 * i + 1] + t[2 * i] + t[2 * i + 1] + 2) >> 2; }
+ 	float d[3] = { 0 }, lim[3]; if (v->pvalid) steady_motion(v->lum[!cur][0], v->lum[!cur][1], q4, q8, W4, H4, v->vel, d); v->pvalid = TRUE;
+ 	g_mutex_lock(&c->lock); film_room(c, lim); const guint n = ++v->n; const float *old = v->path[(n - 1) % HIST], g = v->level == 2 ? .035f : .07f; float *P = v->path[n % HIST];
+ 	for (int a = 0; a < 3; a++) { v->vel[a] = d[a]; P[a] = old[a] + d[a]; const float x = P[a] - v->soft[a], f = fabsf(x) / lim[a]; v->soft[a] = CLAMP(v->soft[a] + x * MIN(g + .5f * f * f * f, 1), P[a] - lim[a], P[a] + lim[a]); }
+ 	g_mutex_unlock(&c->lock);
+ }
++gboolean ppp_film_step(const PppCamera *c, float d[2]) { const Video *v = c->v; if (!v || !v->lum[0][0]) return FALSE; d[0] = v->vel[0]; d[1] = v->vel[1]; return TRUE; }
+ void ppp_film_view(PppCamera *c, View *w) { const Video *v = c->v; if (v && v->lum[0][0]) for (int a = 0; a < 3; a++) { w->path[a] = v->path[v->n % HIST][a]; w->sway[a] = v->level ? w->path[a] - v->soft[a] : 0; } }
+ /* frames whose future is known go to the film; with the lock held */
+ static void film_feed(PppCamera *c, gboolean all)
+@@ -354,7 +362,7 @@ static void film_feed(PppCamera *c, gboolean all)
+ void ppp_film_push(PppCamera *c, int id, gint64 t, float mean, gboolean between)
+ {
+ 	Video *v = c->v; if (!v || !v->filmer || !c->view.ok) return;
+-	RawJob *j = g_new0(RawJob, 1); *j = (RawJob) { c->view, t, c->zoom, c->ev, FALSE, between, v->n }; j->view.id = id; j->view.mean = mean; g_queue_push_tail(&v->line, j); film_feed(c, FALSE);
++	RawJob *j = g_new0(RawJob, 1); *j = (RawJob) { c->view, t, c->zoom, c->ev, FALSE, between, v->n }; j->view.id = id; j->view.mean = mean; j->view.ts = t; g_queue_push_tail(&v->line, j); film_feed(c, FALSE);
+ }
+ static gpointer film_raw(gpointer p)
+ {
+@@ -362,7 +370,7 @@ static gpointer film_raw(gpointer p)
+ 	EGLDisplay d = eglGetPlatformDisplayEXT(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL); eglInitialize(d, NULL, NULL); eglBindAPI(EGL_OPENGL_ES_API);
+ 	EGLint ca[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE }; EGLContext cx = eglCreateContext(d, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, ca); eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, cx);
+ 	/* a second camera with only what the drawing needs; the GL objects in it belong to this thread */
+-	g->m = c->m; g->w = c->w; g->h = c->h; g->rw = c->rw; g->rh = c->rh; g->stride = c->stride; g->rstride = c->rstride; g->bin = c->bin; g->bx = c->bx; g->by = c->by; g->film = f; g->native = TRUE; g->turn = v->orient; g->crop = c->crop; for (int i = 0; i < NBUF; i++) g->b[i].fd = c->b[i].fd;
++	g->m = c->m; g->w = c->w; g->h = c->h; g->rw = c->rw; g->rh = c->rh; g->stride = c->stride; g->rstride = c->rstride; g->bin = c->bin; g->bx = c->bx; g->by = c->by; g->film = f; g->native = TRUE; g->turn = v->orient; g->crop = c->crop; g->isp = c->isp; for (int i = 0; i < NBUF; i++) g->b[i].fd = c->b[i].fd;
+ 	const PppEngine *eng = c->m->eng; const int cw = eng->w / 2, ch = eng->h / 2; const char *vs = "#version 310 es\nvoid main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.-1.,0,1);}";
+ 	g_autofree char *defs = ppp_raw_defines(c), *cs = g_strconcat("#version 310 es\nprecision highp float;precision highp int;\n", eng == &ppp_imx376 ? "#define PHASE\n" : "", defs, PPP_RAW, PPP_CELLS, NULL), *ds = g_strconcat("#version 310 es\n", PPP_DEVELOP, NULL);
+ 	guint pc = ppp_program_gl(vs, cs, &e), pd = pc ? ppp_program_gl(vs, ds, &e) : 0, vao, cells, cfb, fb[NF][2] = { { 0 } }, tg[NF][2] = { { 0 } }; EGLImage ig[NF][2]; if (!pd) { g_warning("film: %s", e->message); g_clear_error(&e); }
+@@ -370,7 +378,7 @@ static gpointer film_raw(gpointer p)
+ 	for (int i = 0; i < 4; i++) glTexParameteri(GL_TEXTURE_2D, (GLenum[]) { GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER, GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T }[i], i < 2 ? GL_LINEAR : GL_CLAMP_TO_EDGE);
+ 	glGenFramebuffers(1, &cfb); glBindFramebuffer(GL_FRAMEBUFFER, cfb); glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, cells, 0);
+ 	gboolean ready = pd && r && glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE; for (int i = 0; i < NF && ready; i++) for (int k = 0; k < 2; k++) {
+-		ready = ready && plane(d, r->dma[i], k ? 0x38385247 : 0x20203852, w >> k, h >> k, r->stride, k ? r->chroma : 0, &tg[i][k], &ig[i][k]); if (!ready) break;
++		ready = ready && ppp_plane(d, r->dma[i], k ? 0x38385247 : 0x20203852, w >> k, h >> k, r->stride, k ? r->chroma : 0, &tg[i][k], &ig[i][k]); if (!ready) break;
+ 		glGenFramebuffers(1, &fb[i][k]); glBindFramebuffer(GL_FRAMEBUFFER, fb[i][k]); glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tg[i][k], 0); ready = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE; }
+ 	if (!ready) g_warning("film: the GPU cannot draw into encoder memory");
+ 	/* up to 30 pictures a second in Full HD there is time to clean them the way the viewfinder is cleaned */
+@@ -386,8 +394,10 @@ static gpointer film_raw(gpointer p)
+ 		if (ready) for (int k = 0; k < 3; k++) { enc_drain(r, GST_APP_SRC(v->src), k ? 20 : 0); for (o = 0; o < NF && r->busy[o]; o++); if (o < NF) break; }
+ 		gint64 t0 = g_get_monotonic_time(); GstClockTime base = gst_element_get_base_time(v->pipe), now = (GstClockTime) j->ts * 1000; if (!base || now <= base) { g_free(j); continue; }
+ 		glActiveTexture(GL_TEXTURE0);
+-		if (o < NF && (g->tex[q->id] || ppp_import(g, q->id, &e))) {
+-			if (py) { g->view = *q; g->zoom = j->zoom; g->ev = j->ev; glBindFramebuffer(GL_FRAMEBUFFER, pfb); if (!ppp_camera_render(g, w, h, &e)) { g_warning("film: %s", e->message); g_clear_error(&e); }
++		/* in good light the ISP's picture goes straight to the encoder, else through the viewfinder's cleaning */
++		gboolean done = o < NF && c->isp && q->gain < 1.5f; for (int l = 0; l < 2 && done; l++) { glBindFramebuffer(GL_FRAMEBUFFER, fb[o][l]); done = ppp_isp_draw(g, q, j->zoom, j->ev, w >> l, h >> l, l); }
++		if (o < NF && (done || c->isp || g->tex[q->id] || ppp_import(g, q->id, &e))) {
++			if (done) ; else if (py) { g->view = *q; g->zoom = j->zoom; g->ev = j->ev; glBindFramebuffer(GL_FRAMEBUFFER, pfb); if (!ppp_camera_render(g, w, h, &e)) { g_warning("film: %s", e->message); g_clear_error(&e); }
+ 				glBindVertexArray(vao); glDisable(GL_SCISSOR_TEST); glUseProgram(py); glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, pic); glUniform1i(glGetUniformLocation(py, "pic"), 0);
+ 				for (int l = 0; l < 2; l++) { glBindFramebuffer(GL_FRAMEBUFFER, fb[o][l]); glViewport(0, 0, w >> l, h >> l); glUniform1i(glGetUniformLocation(py, "chroma"), l); glUniform2f(glGetUniformLocation(py, "full"), w >> l, h >> l); glDrawArrays(GL_TRIANGLES, 0, 3); }
+ 			} else {
+@@ -404,7 +414,7 @@ static gpointer film_raw(gpointer p)
+ 		g_free(j);
+ 	}
+ 	if (r) for (int k = 0; k < 40 && r->inside > 0; k++) enc_drain(r, GST_APP_SRC(v->src), 50);
+-	g_message("film: %s, %.1f ms per frame, %d frames left in the encoder", f->name, busy / MAX(v->frames, 1), r ? r->inside : 0);
++	g_message("film: %s, %.1f ms per frame, %d of %d by the ISP, %d frames left in the encoder", f->name, busy / MAX(v->frames, 1), g->ihits, (int) v->frames, r ? r->inside : 0); ppp_isp_release_gl(g);
+ 	for (int i = 0; i < NF; i++) for (int k = 0; k < 2; k++) if (tg[i][k]) { glDeleteFramebuffers(1, &fb[i][k]); glDeleteTextures(1, &tg[i][k]); eglDestroyImageKHR(d, ig[i][k]); }
+ 	for (int i = 0; i < NBUF; i++) if (g->tex[i]) eglDestroyImageKHR(d, g->img[i]);
+ 	g_free(g); enc_free(r); eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT); eglDestroyContext(d, cx); return NULL;
+@@ -496,7 +506,7 @@ double ppp_camera_get_recorded(PppCamera *c) { return c->v && c->v->pipe ? (g_ge
+ /* ---- preview: the same window that is filmed ---- */
+ static const char *VFS = "#version 300 es\nprecision highp float;in vec2 p;out vec4 o;uniform sampler2D ty,tuv;uniform mat3x2 map;" WARP_GLSL
+ 	"void main(){vec2 s=at(map*vec3(p.x,1.-p.y,1.));float y=(texture(ty,s).r*255.-16.)/219.;vec2 c=(texture(tuv,s).rg*255.-128.)/224.;float t=max(abs(c.x),abs(c.y))*2.;c*=1.12+.45*(1.-t)*smoothstep(0.,.08,t);o=vec4(y+1.5748*c.y,y-.1873*c.x-.4681*c.y,y+1.8556*c.x,1.);}";
+-static gboolean plane(EGLDisplay d, int fd, int fourcc, int w, int h, int stride, int off, guint *t, EGLImage *im)
++gboolean ppp_plane(EGLDisplay d, int fd, int fourcc, int w, int h, int stride, int off, guint *t, EGLImage *im)
+ {
+ 	EGLint a[] = { EGL_WIDTH, w, EGL_HEIGHT, h, EGL_LINUX_DRM_FOURCC_EXT, fourcc, EGL_DMA_BUF_PLANE0_FD_EXT, fd, EGL_DMA_BUF_PLANE0_OFFSET_EXT, off, EGL_DMA_BUF_PLANE0_PITCH_EXT, stride, EGL_NONE }; if (!(*im = eglCreateImageKHR(d, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, a))) return FALSE;
+ 	glGenTextures(1, t); glBindTexture(GL_TEXTURE_2D, *t); glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, *im); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE); return TRUE;
+@@ -506,7 +516,7 @@ gboolean ppp_video_render(PppCamera *c, int w, int h, GError **error)
+ 	Video *v = c->v; if (!v->gl) { if (!(v->prog = ppp_program_gl(PPP_VS, VFS, error))) return FALSE; glGenVertexArrays(1, &v->vao); v->gl = TRUE; }
+ 	g_mutex_lock(&c->lock); int i = v->nheld ? v->held[v->nheld - 1] : -1; Warp wp; if (i >= 0) warp(c, v->b[i].n, v->soft, FALSE, &wp); int rot = c->rot; g_mutex_unlock(&c->lock);
+ 	glViewport(0, 0, w, h); glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT); if (i < 0) return TRUE; glActiveTexture(GL_TEXTURE0);
+-	if (!v->ty[i]) { EGLDisplay d = eglGetCurrentDisplay(); if (!plane(d, v->b[i].fd, 0x20203852 /* R8 */, c->m->sw, c->m->sh, c->stride, 0, &v->ty[i], &v->iy[i]) || !plane(d, v->b[i].fd, 0x38385247 /* GR88 */, c->m->sw / 2, c->m->sh / 2, c->stride, c->stride * c->m->sh, &v->tuv[i], &v->iuv[i])) { g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "Видеоядро не приняло буфер камеры"); return FALSE; } }
++	if (!v->ty[i]) { EGLDisplay d = eglGetCurrentDisplay(); if (!ppp_plane(d, v->b[i].fd, 0x20203852 /* R8 */, c->m->sw, c->m->sh, c->stride, 0, &v->ty[i], &v->iy[i]) || !ppp_plane(d, v->b[i].fd, 0x38385247 /* GR88 */, c->m->sw / 2, c->m->sh / 2, c->stride, c->stride * c->m->sh, &v->tuv[i], &v->iuv[i])) { g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "Видеоядро не приняло буфер камеры"); return FALSE; } }
+ 	static const float R[2][3][6] = { { { 1,0, 0,1, 0,0 }, { 0,-1, 1,0, 0,1 }, { -1,0, 0,-1, 1,1 } }, { { -1,0, 0,1, 1,0 }, { 0,-1, -1,0, 1,1 }, { 1,0, 0,-1, 0,1 } } };
+ 	glUseProgram(v->prog); glBindVertexArray(v->vao); glBindTexture(GL_TEXTURE_2D, v->ty[i]); glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, v->tuv[i]);
+ 	glUniform1i(glGetUniformLocation(v->prog, "ty"), 0); glUniform1i(glGetUniformLocation(v->prog, "tuv"), 1); glUniformMatrix3x2fv(glGetUniformLocation(v->prog, "map"), 1, GL_FALSE, R[c->m->front][CLAMP(rot, 0, 2)]); warp_uniforms(v->prog, c, &wp);
+diff --git a/tools/synth-shake.py b/tools/synth-shake.py
+new file mode 100644
+index 0000000..87c4012
+--- /dev/null
++++ b/tools/synth-shake.py
+@@ -0,0 +1,12 @@
++# how much the film still shakes: position of the grating's left edge and of the block border, sub pixel
++import subprocess,numpy as np,sys
++for p in sys.argv[1:]:
++    f=np.frombuffer(subprocess.run(["ffmpeg","-v","error","-i",p,"-f","rawvideo","-pix_fmt","gray","-"],capture_output=True).stdout,np.uint8).reshape(-1,1080,1920).astype(np.float32)
++    def track(prof):
++        out=[0.]; 
++        for a,b in zip(prof[:-1],prof[1:]):
++            ga,gb=np.gradient(a),np.gradient(b); best=[((ga[40:-40]-gb[40+s:len(gb)-40+s])**2).mean() for s in range(-30,31)]; i=int(np.argmin(best)); i=min(max(i,1),59); d=best[i-1]-2*best[i]+best[i+1]; out.append(out[-1]+i-30+(.5*(best[i-1]-best[i+1])/d if d>0 else 0))
++        return np.array(out)
++    x=track(f[:,1000:1070,:].mean(1)); y=track(f[:,100:980,1100:1250].mean(2)); s=slice(15,len(f)-15)
++    j=lambda v:np.diff(v[s],2).std()
++    print(p,len(f),"размах x %.1f y %.1f"%(np.ptp(x[s]),np.ptp(y[s])),"СКО x %.2f y %.2f"%(x[s].std(),y[s].std()),"дрожь(2-я разность) x %.2f y %.2f"%(j(x),j(y)))
+diff --git a/tools/synth.py b/tools/synth.py
+index 4bf1434..a208db7 100644
+--- a/tools/synth.py
++++ b/tools/synth.py
+@@ -9,14 +9,14 @@ r(d+"/camera.c","static gpointer run(gpointer p)\n",r'''
+ #include <linux/dma-buf.h>
+ static void synth(PppCamera *c, Buf *q)
+ {
+-	enum { M = 2600, HH = 1760 }; static guint8 *sc, *sh; static float *g; static int n; static const char *mode; if (!sc) { mode = getenv("SC"); sc = g_malloc(M * HH); sh = g_malloc(M * HH); g = g_new(float, 65536); srand(1);
++	enum { M = 2600, HH = 1900 }; static guint8 *sc, *sh; static float *g; static int n; static const char *mode; if (!sc) { mode = getenv("SC"); sc = g_malloc(M * HH); sh = g_malloc(M * HH); g = g_new(float, 65536); srand(1);
+ 		for (int i = 0; i < 65536; i++) g[i] = sqrt(-2 * log((rand() + 1.) / (RAND_MAX + 2.))) * cos(6.2831853 * rand() / RAND_MAX);
+ 		static guint8 bl[80][110]; for (int i = 0; i < 80 * 110; i++) bl[0][i] = 20 + rand() % 130; for (int y = 0; y < HH; y++) for (int x = 0; x < M; x++) { int v = 60; if (y < 420 || y > 1280) v = bl[y / 24][x / 24]; if (x > 900 && x < 1500 && y > 500 && y < 1200) v = 75 + 50 * sin(6.2831853 * x / 12); sc[y * M + x] = v; sh[y * M + x] = x > 1700 && x < 2500 && y > 420 && y < 1280 ? 240 : v; } }
+-	n++; const float L = 636.f / 180000 / 255 * c->us * c->gain; const gboolean pan = !strcmp(mode, "pan"); const guint8 *S = !strcmp(mode, "sheet") && n > 150 ? sh : sc; int k = n * 6 % 240, dx = 70 + (pan ? ((k < 120 ? k : 240 - k) - 60 & ~1) : 0);
++	n++; const float L = 636.f / 180000 / 255 * c->us * c->gain; const gboolean pan = !strcmp(mode, "pan"); const guint8 *S = !strcmp(mode, "sheet") && n > 150 ? sh : sc; int k = n * 6 % 240, dy = 40, dx = 70 + (pan ? ((k < 120 ? k : 240 - k) - 60 & ~1) : 0); if (!strcmp(mode, "shake")) { const double q = n / 30.; dx += (int) lrint(26 * sin(6.283 * .7 * q) + 14 * sin(6.283 * 2.3 * q + 1) + 5 * sin(6.283 * 5.1 * q)) & ~1; dy += (int) lrint(18 * sin(6.283 * .9 * q + 2) + 10 * sin(6.283 * 2.9 * q) + 4 * sin(6.283 * 6.1 * q)) & ~1; }
+ 	const gboolean day = !strcmp(mode, "light") && n > 150; const float C[4] = { day ? .55f : .80f, 1, 1, day ? .507f : .33f }; static guint16 mean[4][256]; static float sig[4][256];
+ 	for (int s = 0; s < 4; s++) for (int v = 0; v < 256; v++) { const float a = v * L * C[s]; mean[s][v] = MIN(a + 64.6f, 1023); sig[s][v] = 4 * sqrtf(.027f * c->gain * a / 4 + .03f + .0024f * c->gain * c->gain); }
+ 	struct dma_buf_sync y0 = { DMA_BUF_SYNC_START | DMA_BUF_SYNC_RW }; ioctl(q->fd, DMA_BUF_IOCTL_SYNC, &y0); guint32 z = 88172645u * n + 7;
+-	for (int y = 0; y < c->rh; y++) { guint8 *o = q->raw + (size_t) y * c->rstride; const guint8 *s = S + (size_t) MIN(y, HH - 1) * M + dx; const int b = (y & 1) * 2; z ^= z << 13; z ^= z >> 17; z ^= z << 5; guint16 w = z;
++	for (int y = 0; y < c->rh; y++) { guint8 *o = q->raw + (size_t) y * c->rstride; const guint8 *s = S + (size_t) MIN(y + dy, HH - 1) * M + dx; const int b = (y & 1) * 2; z ^= z << 13; z ^= z >> 17; z ^= z << 5; guint16 w = z;
+ 		for (int x = 0; x + 3 < c->rw; x += 4, o += 5) { int l = 0; for (int i = 0; i < 4; i++) { const int e = b + (i & 1), t = s[x + i]; w = w * 25173 + 13849; int v = mean[e][t] + g[w] * sig[e][t]; v = CLAMP(v, 0, 1023); o[i] = v >> 2; l |= (v & 3) << 2 * i; } o[4] = l; } }
+ 	y0.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW; ioctl(q->fd, DMA_BUF_IOCTL_SYNC, &y0);
+ }
+-- 
+2.50.1
+
