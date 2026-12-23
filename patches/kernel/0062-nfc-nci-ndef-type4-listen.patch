@@ -1,0 +1,310 @@
+From: OnePlus 6T bring-up <nfc@localhost>
+Subject: [PATCH] nfc: add experimental read-only NDEF Type 4 listen mode
+
+Opt in by publishing a short-lived NDEF message and requesting only
+ISO14443 target mode. Serve a fixed read-only NDEF application.
+Requires the preceding TAG-CMD patch and matching NCI modules.
+
+diff --git a/drivers/nfc/nxp-nci/core.c b/drivers/nfc/nxp-nci/core.c
+index 7748fd4..a1f0eb1 100644
+--- a/drivers/nfc/nxp-nci/core.c
++++ b/drivers/nfc/nxp-nci/core.c
+@@ -12,6 +12,7 @@
+ 
+ #include <linux/delay.h>
+ #include <linux/module.h>
++#include <linux/hex.h>
+ #include <linux/nfc.h>
+ 
+ #include <net/nfc/nci_core.h>
+@@ -148,6 +149,34 @@ static ssize_t tag_cmd_active_show(struct device *dev,
+ }
+ static DEVICE_ATTR_RO(tag_cmd_active);
+ 
++/* Write a hex NDEF message, or "-" to stop serving it immediately. */
++static ssize_t ndef_message_store(struct device *dev,
++				  struct device_attribute *attr,
++				  const char *buf, size_t count)
++{
++	struct nci_dev *ndev = nfc_get_drvdata(to_nfc_dev(dev));
++	size_t len = count / 2;
++	int rc = 0;
++
++	mutex_lock(&ndev->ndef_lock);
++	memset(ndev->ndef_file, 0, sizeof(ndev->ndef_file));
++	ndev->ndef_selected = 0;
++	if (count == 1 && buf[0] == '-')
++		goto out;
++	if (!len || count % 2 || len > sizeof(ndev->ndef_file) - 2 ||
++	    hex2bin(ndev->ndef_file + 2, buf, len)) {
++		rc = -EINVAL;
++		goto out;
++	}
++	ndev->ndef_file[0] = len >> 8;
++	ndev->ndef_file[1] = len & 0xff;
++	ndev->ndef_expires = jiffies + 65 * HZ;
++out:
++	mutex_unlock(&ndev->ndef_lock);
++	return rc ? rc : count;
++}
++static DEVICE_ATTR_WO(ndef_message);
++
+ static const struct nci_ops nxp_nci_ops = {
+ 	.nxp_tag_cmd = true,
+ 	.open = nxp_nci_open,
+@@ -204,6 +233,10 @@ int nxp_nci_probe(void *phy_id, struct device *pdev,
+ 			       &dev_attr_tag_cmd_active))
+ 		dev_warn(pdev, "cannot expose TAG-CMD state\n");
+ 
++	if (device_create_file(&info->ndev->nfc_dev->dev,
++			       &dev_attr_ndef_message))
++		dev_warn(pdev, "cannot expose NDEF sharing\n");
++
+ 	*ndev = info->ndev;
+ 	return r;
+ }
+@@ -216,6 +249,7 @@ void nxp_nci_remove(struct nci_dev *ndev)
+ 	if (info->mode == NXP_NCI_MODE_FW)
+ 		nxp_nci_fw_work_complete(info, -ESHUTDOWN);
+ 	cancel_work_sync(&info->fw_info.work);
++	device_remove_file(&ndev->nfc_dev->dev, &dev_attr_ndef_message);
+ 	device_remove_file(&ndev->nfc_dev->dev, &dev_attr_tag_cmd_active);
+ 
+ 	/*
+diff --git a/include/net/nfc/nci_core.h b/include/net/nfc/nci_core.h
+index 3aeafb9..5d52040 100644
+--- a/include/net/nfc/nci_core.h
++++ b/include/net/nfc/nci_core.h
+@@ -240,6 +240,11 @@ struct nci_dev {
+ 	__u32			poll_prots;
+ 	__u32			target_active_prot;
+ 	bool			tag_cmd_active;
++	struct mutex		ndef_lock;
++	unsigned long		ndef_expires;
++	u8			ndef_file[1024];
++	u8			ndef_selected;
++	bool			ndef_active;
+ 	bool			mfc_target[NCI_MAX_DISCOVERED_TARGETS];
+ 
+ 	struct nfc_target	targets[NCI_MAX_DISCOVERED_TARGETS];
+diff --git a/net/nfc/nci/core.c b/net/nfc/nci/core.c
+index 537f819..cb371fe 100644
+--- a/net/nfc/nci/core.c
++++ b/net/nfc/nci/core.c
+@@ -300,6 +300,13 @@ static void nci_rf_discover_req(struct nci_dev *ndev, const void *opt)
+ 		cmd.num_disc_configs++;
+ 	}
+ 
++	if (ndev->ops->nxp_tag_cmd && !param->im_protocols &&
++	    param->tm_protocols == NFC_PROTO_ISO14443_MASK) {
++		cmd.disc_configs[0].rf_tech_and_mode = NCI_NFC_A_PASSIVE_LISTEN_MODE;
++		cmd.disc_configs[0].frequency = 1;
++		cmd.num_disc_configs = 1;
++	}
++
+ 	nci_send_cmd(ndev, NCI_OP_RF_DISCOVER_CMD,
+ 		     (1 + (cmd.num_disc_configs * sizeof(struct disc_config))),
+ 		     &cmd);
+@@ -878,6 +885,15 @@ static int nci_start_poll(struct nfc_dev *nfc_dev,
+ 			pr_err("failed to set listen parameters\n");
+ 	}
+ 
++	if (ndev->ops->nxp_tag_cmd && !im_protocols &&
++	    tm_protocols == NFC_PROTO_ISO14443_MASK) {
++		u8 sel = NCI_LA_SEL_INFO_ISO_DEP_MASK;
++
++		rc = nci_set_config(ndev, NCI_LA_SEL_INFO, 1, &sel);
++		if (rc)
++			return rc;
++	}
++
+ 	param.im_protocols = im_protocols;
+ 	param.tm_protocols = tm_protocols;
+ 	rc = nci_request(ndev, nci_rf_discover_req, &param,
+@@ -894,7 +910,9 @@ static void nci_stop_poll(struct nfc_dev *nfc_dev)
+ 	struct nci_dev *ndev = nfc_get_drvdata(nfc_dev);
+ 
+ 	if ((atomic_read(&ndev->state) != NCI_DISCOVERY) &&
+-	    (atomic_read(&ndev->state) != NCI_W4_ALL_DISCOVERIES)) {
++	    (atomic_read(&ndev->state) != NCI_W4_ALL_DISCOVERIES) &&
++	    !(ndev->ops->nxp_tag_cmd &&
++	      atomic_read(&ndev->state) == NCI_LISTEN_ACTIVE)) {
+ 		pr_err("unable to stop poll, since poll is not active\n");
+ 		return;
+ 	}
+@@ -1203,6 +1221,7 @@ struct nci_dev *nci_allocate_device(const struct nci_ops *ops,
+ 	if (!ndev)
+ 		return NULL;
+ 
++	mutex_init(&ndev->ndef_lock);
+ 	ndev->ops = ops;
+ 
+ 	if (ops->n_prop_ops > NCI_MAX_PROPRIETARY_CMD) {
+diff --git a/net/nfc/nci/data.c b/net/nfc/nci/data.c
+index 5f98c73..0cde0ba 100644
+--- a/net/nfc/nci/data.c
++++ b/net/nfc/nci/data.c
+@@ -211,6 +211,36 @@ EXPORT_SYMBOL(nci_send_data);
+ 
+ /* ----------------- NCI RX Data ----------------- */
+ 
++#include "ndef_tag.h"
++
++static bool nci_ndef_respond(struct nci_dev *ndev, const struct sk_buff *skb)
++{
++	struct sk_buff *reply = NULL;
++	unsigned int len;
++	bool active;
++
++	mutex_lock(&ndev->ndef_lock);
++	active = ndev->ndef_active;
++	if (!active || !skb || !ndev->rf_conn_info ||
++	    !ndev->rf_conn_info->max_pkt_payload_len ||
++	    !(ndev->ndef_file[0] || ndev->ndef_file[1]) ||
++	    time_after_eq(jiffies, ndev->ndef_expires))
++		goto out;
++	reply = nci_skb_alloc(ndev, NCI_DATA_HDR_SIZE + 242, GFP_KERNEL);
++	if (!reply)
++		goto out;
++	skb_reserve(reply, NCI_DATA_HDR_SIZE);
++	len = ndef_apdu(&ndev->ndef_selected, ndev->ndef_file,
++			sizeof(ndev->ndef_file), skb->data, skb_headlen(skb),
++			skb_put(reply, 242));
++	skb_trim(reply, len);
++out:
++	mutex_unlock(&ndev->ndef_lock);
++	if (reply)
++		nci_send_data(ndev, NCI_STATIC_RF_CONN_ID, reply);
++	return active;
++}
++
+ static void nci_add_rx_data_frag(struct nci_dev *ndev,
+ 				 struct sk_buff *skb,
+ 				 __u8 pbf, __u8 conn_id, __u8 status)
+@@ -257,6 +287,12 @@ static void nci_add_rx_data_frag(struct nci_dev *ndev,
+ 	}
+ 
+ exit:
++	if (conn_id == NCI_STATIC_RF_CONN_ID &&
++	    atomic_read(&ndev->state) == NCI_LISTEN_ACTIVE &&
++	    nci_ndef_respond(ndev, err ? NULL : skb)) {
++		kfree_skb(skb);
++		return;
++	}
+ 	if (ndev->nfc_dev->rf_mode == NFC_RF_TARGET) {
+ 		/* Data received in Target mode, forward to nfc core */
+ 		err = nfc_tm_data_received(ndev->nfc_dev, skb);
+diff --git a/net/nfc/nci/ndef_tag.h b/net/nfc/nci/ndef_tag.h
+new file mode 100644
+index 0000000..9f5d21e
+--- /dev/null
++++ b/net/nfc/nci/ndef_tag.h
+@@ -0,0 +1,54 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Read-only NFC Forum Type 4 Tag, Mapping Version 2.0. */
++static unsigned int ndef_apdu(u8 *selected, const u8 *file, unsigned int size,
++			      const u8 *cmd, unsigned int len, u8 *out)
++{
++	static const u8 aid[] = { 0xd2, 0x76, 0, 0, 0x85, 1, 1 };
++	static const u8 cc[] = {
++		0, 15, 0x20, 0, 0xf0, 0, 0xf0,
++		4, 6, 0xe1, 4, 4, 0, 0, 0xff
++	};
++	unsigned int n = 0, off, limit;
++	const u8 *data;
++	u16 sw = 0x6d00;
++
++	if (len < 4 || cmd[0])
++		goto done;
++	if (cmd[1] == 0xa4) {
++		sw = 0x6a82;
++		if (cmd[2] == 4) {
++			*selected = 0;
++			if ((len == 12 || len == 13) && cmd[4] == sizeof(aid) &&
++			    !memcmp(cmd + 5, aid, sizeof(aid))) {
++				*selected = 1;
++				sw = 0x9000;
++			}
++		} else if (*selected && cmd[2] == 0 && (len == 7 || len == 8) &&
++			   cmd[4] == 2 && cmd[5] == 0xe1 &&
++			   (cmd[6] == 3 || cmd[6] == 4)) {
++			*selected = cmd[6];
++			sw = 0x9000;
++		}
++	} else if (cmd[1] == 0xb0 && len == 5) {
++		sw = 0x6986;
++		if (*selected != 3 && *selected != 4)
++			goto done;
++		data = *selected == 3 ? cc : file;
++		limit = *selected == 3 ? sizeof(cc) : size;
++		off = (cmd[2] << 8) | cmd[3];
++		sw = 0x6b00;
++		if (off >= limit)
++			goto done;
++		n = cmd[4] ? cmd[4] : 256;
++		if (n > 240)
++			n = 240;
++		if (n > limit - off)
++			n = limit - off;
++		memcpy(out, data + off, n);
++		sw = 0x9000;
++	}
++done:
++	out[n++] = sw >> 8;
++	out[n++] = sw & 0xff;
++	return n;
++}
+diff --git a/net/nfc/nci/ntf.c b/net/nfc/nci/ntf.c
+index d88ccc3..7f15f7a 100644
+--- a/net/nfc/nci/ntf.c
++++ b/net/nfc/nci/ntf.c
+@@ -535,6 +535,9 @@ static int nci_extract_activation_params_iso_dep(struct nci_dev *ndev,
+ 	struct activation_params_nfcb_poll_iso_dep *nfcb_poll;
+ 
+ 	switch (ntf->activation_rf_tech_and_mode) {
++	case NCI_NFC_A_PASSIVE_LISTEN_MODE:
++		return ndev->ops->nxp_tag_cmd ? NCI_STATUS_OK :
++			NCI_STATUS_RF_PROTOCOL_ERROR;
+ 	case NCI_NFC_A_PASSIVE_POLL_MODE:
+ 		nfca_poll = &ntf->activation_params.nfca_poll_iso_dep;
+ 		nfca_poll->rats_res_len = min_t(__u8, *data++, NFC_ATS_MAXSIZE);
+@@ -887,6 +890,14 @@ exit:
+ listen:
+ 		/* Listen mode */
+ 		atomic_set(&ndev->state, NCI_LISTEN_ACTIVE);
++		mutex_lock(&ndev->ndef_lock);
++		ndev->ndef_selected = 0;
++		ndev->ndef_active = ndev->ops->nxp_tag_cmd &&
++			err == NCI_STATUS_OK &&
++			ntf.rf_interface == NCI_RF_INTERFACE_ISO_DEP &&
++			ntf.rf_protocol == NCI_RF_PROTOCOL_ISO_DEP &&
++			ntf.activation_rf_tech_and_mode == NCI_NFC_A_PASSIVE_LISTEN_MODE;
++		mutex_unlock(&ndev->ndef_lock);
+ 		if (err == NCI_STATUS_OK &&
+ 		    ntf.rf_protocol == NCI_RF_PROTOCOL_NFC_DEP) {
+ 			err = nfc_tm_activated(ndev->nfc_dev,
+@@ -913,6 +924,9 @@ static int nci_rf_deactivate_ntf_packet(struct nci_dev *ndev,
+ 
+ 	ntf = (struct nci_rf_deactivate_ntf *)skb->data;
+ 	WRITE_ONCE(ndev->tag_cmd_active, false);
++	mutex_lock(&ndev->ndef_lock);
++	ndev->ndef_active = false;
++	mutex_unlock(&ndev->ndef_lock);
+ 
+ 	pr_debug("entry, type 0x%x, reason 0x%x\n", ntf->type, ntf->reason);
+ 
+diff --git a/net/nfc/nci/rsp.c b/net/nfc/nci/rsp.c
+index 9eeb862..d914518 100644
+--- a/net/nfc/nci/rsp.c
++++ b/net/nfc/nci/rsp.c
+@@ -234,7 +234,9 @@ static void nci_rf_deactivate_rsp_packet(struct nci_dev *ndev,
+ 
+ 	/* If target was active, complete the request only in deactivate_ntf */
+ 	if ((status != NCI_STATUS_OK) ||
+-	    (atomic_read(&ndev->state) != NCI_POLL_ACTIVE)) {
++	    (atomic_read(&ndev->state) != NCI_POLL_ACTIVE &&
++	     !(ndev->ops->nxp_tag_cmd &&
++	       atomic_read(&ndev->state) == NCI_LISTEN_ACTIVE))) {
+ 		nci_clear_target_list(ndev);
+ 		atomic_set(&ndev->state, NCI_IDLE);
+ 		nci_req_complete(ndev, status);

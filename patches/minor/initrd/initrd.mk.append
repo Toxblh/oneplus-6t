@@ -1,0 +1,6 @@
+# GPU-прошивки Adreno 630 в initrd: DRM_MSM встроен в ядро и пробует их до
+# монтирования корня. zap — по пути из DT (firmware_class.path=droid-juicer).
+PUT_FILES += \
+	$(wildcard /lib/firmware/qcom/a630_sqe.fw*) \
+	$(wildcard /lib/firmware/qcom/a630_gmu.bin*) \
+	$(wildcard /lib/firmware/droid-juicer/qcom/sdm845/OnePlus/*/a630_zap.mbn*)

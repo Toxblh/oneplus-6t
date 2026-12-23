@@ -1,0 +1,4 @@
+# call recordings contain talk from the room
+*.wav
+!sent.wav
+__pycache__/

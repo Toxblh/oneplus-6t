@@ -1,0 +1,53 @@
+From: OnePlus 6T bring-up
+Subject: [PATCH] nfc: nxp-nci: report MIFARE Classic targets and enable ISO 15693 polling
+
+PN5xx controllers report MIFARE Classic with the proprietary RF protocol
+0x80. nxp-nci has no get_rfprotocol hook, so the NCI core drops such
+targets ("the target found does not have the desired protocol") and
+userspace never sees the card. Map 0x80 to NFC_PROTO_MIFARE_MASK so at
+least UID/ATQA/SAK are reported.
+
+The NCI core already supports NFC-V (T5T) polling; PN553/PN547 support
+it in hardware, so advertise NFC_PROTO_ISO15693_MASK too.
+---
+--- a/drivers/nfc/nxp-nci/core.c
++++ b/drivers/nfc/nxp-nci/core.c
+@@ -25,7 +25,11 @@
+ 			       NFC_PROTO_FELICA_MASK | \
+ 			       NFC_PROTO_ISO14443_MASK | \
+ 			       NFC_PROTO_ISO14443_B_MASK | \
+-			       NFC_PROTO_NFC_DEP_MASK)
++			       NFC_PROTO_NFC_DEP_MASK | \
++			       NFC_PROTO_ISO15693_MASK)
++
++/* NXP proprietary RF protocol reported for MIFARE Classic in RF_INTF_ACTIVATED_NTF */
++#define NXP_NCI_RF_PROTOCOL_MIFARE_CLASSIC	0x80
+ 
+ #define NXP_NCI_RF_PLL_UNLOCKED_NTF nci_opcode_pack(NCI_GID_RF_MGMT, 0x21)
+ #define NXP_NCI_RF_TXLDO_ERROR_NTF nci_opcode_pack(NCI_GID_RF_MGMT, 0x23)
+@@ -122,11 +126,25 @@
+ 	},
+ };
+ 
++static __u32 nxp_nci_get_rfprotocol(struct nci_dev *ndev, __u8 rf_protocol)
++{
++	/*
++	 * Report MIFARE Classic as a MIFARE (T2T-like) target so that it is
++	 * not dropped as "no desired protocol": userspace then at least sees
++	 * UID/ATQA/SAK. Sector access needs the NXP TAG-CMD interface, which
++	 * the NCI core does not support.
++	 */
++	if (rf_protocol == NXP_NCI_RF_PROTOCOL_MIFARE_CLASSIC)
++		return NFC_PROTO_MIFARE_MASK;
++	return 0;
++}
++
+ static const struct nci_ops nxp_nci_ops = {
+ 	.open = nxp_nci_open,
+ 	.close = nxp_nci_close,
+ 	.send = nxp_nci_send,
+ 	.fw_download = nxp_nci_fw_download,
++	.get_rfprotocol = nxp_nci_get_rfprotocol,
+ 	.core_ops = nxp_nci_core_ops,
+ 	.n_core_ops = ARRAY_SIZE(nxp_nci_core_ops),
+ };

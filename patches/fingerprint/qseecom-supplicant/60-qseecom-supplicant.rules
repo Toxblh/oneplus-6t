@@ -1,0 +1,2 @@
+# Start the QSEE listeners once the QSEECOM TEE supplicant device exists
+ACTION=="add", SUBSYSTEM=="tee", KERNEL=="teepriv*", TAG+="systemd", ENV{SYSTEMD_WANTS}+="qseecom-supplicant.service"

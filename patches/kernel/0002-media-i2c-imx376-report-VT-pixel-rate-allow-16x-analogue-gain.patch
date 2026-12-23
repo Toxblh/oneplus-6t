@@ -1,0 +1,28 @@
+diff --git a/drivers/media/i2c/imx376.c b/drivers/media/i2c/imx376.c
+index 21d5398..bd9c336 100644
+--- a/drivers/media/i2c/imx376.c
++++ b/drivers/media/i2c/imx376.c
+@@ -42,7 +42,7 @@
+ /* Analog gain control */
+ #define IMX376_REG_ANALOG_GAIN		CCI_REG16(0x0204)
+ #define IMX376_ANA_GAIN_MIN		0
+-#define IMX376_ANA_GAIN_MAX		480
++#define IMX376_ANA_GAIN_MAX		960	/* 16x, as in OnePlus CamX com.qti.sensor.imx376k.so */
+ #define IMX376_ANA_GAIN_STEP		1
+ #define IMX376_ANA_GAIN_DEFAULT		0x0
+ 
+@@ -613,7 +613,13 @@ static const struct imx376_link_freq_config link_freq_configs_24[] = {
+ 		.pixels_per_line = IMX376_PPL_DEFAULT,
+ 		.link_cfg = {
+ 			[IMX376_4_LANE_MODE] = {
+-				.lf_to_pix_rate_factor = 4,
++				/*
++				 * VT pixel clock: 24 MHz / 3 * 250 / 5 / 2 * 4
++				 * = 800 MHz (matches 5624 x 4736 @ 30.04 fps in
++				 * the OnePlus CamX module and the measured rate);
++				 * 500 MHz * 2 * 8 / 10 = 800 MHz.
++				 */
++				.lf_to_pix_rate_factor = 8,
+ 				.reg_list = REGS(mipi_1000mbps_24mhz_4l),
+ 			},
+ 		}

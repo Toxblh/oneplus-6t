@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: CC0-1.0
+%YAML 1.1
+---
+# SoftISP tuning for imx519 (OnePlus 6T). Generated from OnePlus CamX tuning
+# com.qti.tuned.semco_imx519.bin @ 0x8be04: cc13 BPS, AEC lux-index region 165-215 (normal light).
+# CCM rows/columns assumed R,G,B (both R and B rows carry the large negative
+# term in the middle column). Each Qualcomm CCT range [start,end] is emitted
+# as two points with the same matrix, so libcamera's linear interpolation
+# reproduces Qualcomm's piecewise-constant table with blends in the gaps.
+version: 1
+algorithms:
+  - BlackLevel:
+      blackLevel: 4096   # 0x40 @ 10 bit (measured 63.6-64.7 on dark frames)
+  - Awb:
+  - Ccm:
+      ccms:
+        - ct: 2000
+          ccm: [ 1.5834,  -0.6585,   0.0751,
+                -0.3265,   1.1088,   0.2178,
+                -0.2070,  -0.7893,   1.9963 ]
+        - ct: 2400
+          ccm: [ 1.5834,  -0.6585,   0.0751,
+                -0.3265,   1.1088,   0.2178,
+                -0.2070,  -0.7893,   1.9963 ]
+        - ct: 2650
+          ccm: [ 1.5947,  -0.6712,   0.0765,
+                -0.2148,   1.1305,   0.0843,
+                -0.0446,  -0.5400,   1.5846 ]
+        - ct: 3150
+          ccm: [ 1.5947,  -0.6712,   0.0765,
+                -0.2148,   1.1305,   0.0843,
+                -0.0446,  -0.5400,   1.5846 ]
+        - ct: 4000
+          ccm: [ 1.7043,  -0.9818,   0.2776,
+                -0.1500,   1.0454,   0.1046,
+                 0.0911,  -0.9378,   1.8468 ]
+        - ct: 4500
+          ccm: [ 1.7043,  -0.9818,   0.2776,
+                -0.1500,   1.0454,   0.1046,
+                 0.0911,  -0.9378,   1.8468 ]
+        - ct: 4900
+          ccm: [ 1.5474,  -0.4539,  -0.0936,
+                -0.1988,   1.4018,  -0.2030,
+                 0.0250,  -0.5847,   1.5597 ]
+        - ct: 6000
+          ccm: [ 1.5474,  -0.4539,  -0.0936,
+                -0.1988,   1.4018,  -0.2030,
+                 0.0250,  -0.5847,   1.5597 ]
+        - ct: 6750
+          ccm: [ 1.5474,  -0.4539,  -0.0936,
+                -0.1988,   1.4018,  -0.2030,
+                 0.0250,  -0.5847,   1.5597 ]
+        - ct: 10000
+          ccm: [ 1.5474,  -0.4539,  -0.0936,
+                -0.1988,   1.4018,  -0.2030,
+                 0.0250,  -0.5847,   1.5597 ]
+  - Adjust:
+  - Agc:
+...

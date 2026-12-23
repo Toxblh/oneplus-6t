@@ -1,0 +1,43 @@
+#!/usr/bin/python3 -I
+"""OnePlus Alert Slider -> feedbackd profile.
+
+Mainline driver reports EV_ABS/ABS_SND_PROFILE: 0=silent, 1=vibrate, 2=ring
+(dt-bindings SND_PROFILE_*). Slider top=silent, middle=vibrate, bottom=ring.
+"""
+import fcntl, glob, os, struct, subprocess, sys
+
+EV_ABS, ABS_SND_PROFILE = 0x03, 0x22
+PROFILE = {0: "silent", 1: "quiet", 2: "full"}   # quiet = vibrate only
+EVENT = struct.Struct("qqHHi")                   # 64-bit input_event
+EVIOCGABS = (2 << 30) | (24 << 16) | (ord("E") << 8) | (0x40 + ABS_SND_PROFILE)
+
+
+def find_dev():
+    for p in glob.glob("/sys/class/input/event*/device/name"):
+        if open(p).read().strip() == "Alert slider":
+            return "/dev/input/" + p.split("/")[4]
+    sys.exit("Alert slider input device not found")
+
+
+def apply(value):
+    prof = PROFILE.get(value)
+    if prof:
+        print(f"slider={value} -> {prof}", flush=True)
+        subprocess.run(["gsettings", "set", "org.sigxcpu.feedbackd", "profile", prof])
+
+
+def main():
+    path = sys.argv[1] if len(sys.argv) > 1 else find_dev()
+    with open(path, "rb", buffering=0) as f:
+        buf = bytearray(24)
+        fcntl.ioctl(f, EVIOCGABS, buf)
+        apply(struct.unpack("6i", buf)[0])
+        while True:
+            _, _, typ, code, val = EVENT.unpack(f.read(EVENT.size))
+            if typ == EV_ABS and code == ABS_SND_PROFILE:
+                apply(val)
+
+
+if __name__ == "__main__":
+    assert EVENT.size == 24 and PROFILE[0] == "silent" and PROFILE[2] == "full"
+    main()

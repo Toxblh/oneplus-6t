@@ -1,0 +1,18 @@
+diff --git a/install.sh b/install.sh
+index f0762ba..d756c93 100755
+--- a/install.sh
++++ b/install.sh
+@@ -603,6 +603,13 @@ desktop_file() { # file, where, mode
+ }
+ mkdir -p "$DATA/icons/hicolor/scalable/apps" "$DATA/applications"
+ [ -f "$SRC/assets/luch.svg" ] && install -m644 "$SRC/assets/luch.svg" "$DATA/icons/hicolor/scalable/apps/luch.svg"
++# Another app's install may have left an icon-theme.cache here: GTK trusts it, and without luch.svg in it the menu shows
++# a question mark (seen on phosh). Refresh it when there is one; with none GTK reads the folder itself.
++if [ -f "$DATA/icons/hicolor/icon-theme.cache" ]; then
++    for c in gtk4-update-icon-cache gtk-update-icon-cache; do
++        have "$c" && { "$c" -q -t -f "$DATA/icons/hicolor" || :; break; }
++    done
++fi
+ for f in "$FM"/applications/*.desktop; do desktop_file "$f" "$DATA/applications/${f##*/}" 644; done
+ # The window, in the applications menu.
+ desktop_file "$SRC/contrib/dev.luch.Luch.desktop" "$DATA/applications/dev.luch.Luch.desktop" 644

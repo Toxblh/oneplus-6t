@@ -1,0 +1,278 @@
+diff --git a/drivers/media/i2c/imx371.c b/drivers/media/i2c/imx371.c
+index c2a6ce2..ce977ea 100644
+--- a/drivers/media/i2c/imx371.c
++++ b/drivers/media/i2c/imx371.c
+@@ -42,7 +42,7 @@
+ /* Analog gain control */
+ #define IMX371_REG_ANALOG_GAIN		CCI_REG16(0x0204)
+ #define IMX371_ANA_GAIN_MIN		0
+-#define IMX371_ANA_GAIN_MAX		480
++#define IMX371_ANA_GAIN_MAX		960	/* 16x, as in OnePlus CamX com.qti.sensor.imx371.so */
+ #define IMX371_ANA_GAIN_STEP		1
+ #define IMX371_ANA_GAIN_DEFAULT		0x0
+ 
+@@ -153,6 +153,10 @@ struct imx371_mode {
+ 	u32 vts_def;
+ 	u32 vts_min;
+ 
++	/* H-timing (line_length_pck, 0x0342) and VT pixel clock of this mode */
++	u32 ppl;
++	u64 pixel_rate;
++
+ 	/* Index of Link frequency config to be used */
+ 	u32 link_freq_index;
+ 	/* Default register values */
+@@ -321,6 +325,107 @@ static const struct cci_reg_sequence mode_common_regs[] = {
+ 	{CCI_REG8(0x5617), 0x0A},
+ };
+ 
++/*
++ * 2x2 binned 2304x1728@30 mode. IMX371 is a 4-cell (quad Bayer) sensor: the
++ * full-resolution readout is a 2x2-block Bayer mosaic which a normal demosaic
++ * renders as monochrome. Binning folds each 2x2 same-colour block into one
++ * pixel and yields a regular RGGB mosaic.
++ *
++ * Values from the OnePlus 6/6T CamX module com.qti.sensormodule.liteon_imx371.bin
++ * (resolution #1: line_length 3488, frame_length 2544, 2x2 binning, 30.02 fps).
++ * VT PLL: 24 MHz / 4 * 222 / 5 / 4 * 4 = 266.4 MHz pixel rate.
++ * OP PLL and requested link bit rate are left at the full mode values
++ * (1308 Mbps/lane) instead of CamX's 798 Mbps; the FIFO between the pixel
++ * pipeline and the CSI-2 serialiser allows the faster output clock.
++ */
++static const struct cci_reg_sequence mode_2304x1728_regs[] = {
++	{CCI_REG8(0x0112), 0x0A},
++	{CCI_REG8(0x0113), 0x0A},
++	{CCI_REG8(0x0114), 0x03},
++	{CCI_REG8(0x0342), 0x0D},
++	{CCI_REG8(0x0343), 0xA0},
++	{CCI_REG8(0x0340), 0x09},
++	{CCI_REG8(0x0341), 0xF0},
++	{CCI_REG8(0x0344), 0x00},
++	{CCI_REG8(0x0345), 0x00},
++	{CCI_REG8(0x0346), 0x00},
++	{CCI_REG8(0x0347), 0x00},
++	{CCI_REG8(0x0348), 0x12},
++	{CCI_REG8(0x0349), 0x2F},
++	{CCI_REG8(0x034A), 0x0D},
++	{CCI_REG8(0x034B), 0xA7},
++	{CCI_REG8(0x0381), 0x01},
++	{CCI_REG8(0x0383), 0x01},
++	{CCI_REG8(0x0385), 0x01},
++	{CCI_REG8(0x0387), 0x01},
++	{CCI_REG8(0x0900), 0x01},
++	{CCI_REG8(0x0901), 0x22},
++	{CCI_REG8(0x0902), 0x08},
++	{CCI_REG8(0x3F4C), 0x81},
++	{CCI_REG8(0x3F4D), 0x81},
++	{CCI_REG8(0x4254), 0x7F},
++	{CCI_REG8(0x0401), 0x00},
++	{CCI_REG8(0x0404), 0x00},
++	{CCI_REG8(0x0405), 0x10},
++	{CCI_REG8(0x0408), 0x00},
++	{CCI_REG8(0x0409), 0x0C},
++	{CCI_REG8(0x040A), 0x00},
++	{CCI_REG8(0x040B), 0x0A},
++	{CCI_REG8(0x040C), 0x09},
++	{CCI_REG8(0x040D), 0x00},
++	{CCI_REG8(0x040E), 0x06},
++	{CCI_REG8(0x040F), 0xC0},
++	{CCI_REG8(0x034C), 0x09},
++	{CCI_REG8(0x034D), 0x00},
++	{CCI_REG8(0x034E), 0x06},
++	{CCI_REG8(0x034F), 0xC0},
++	/* VT PLL (CamX binned values) */
++	{CCI_REG8(0x0301), 0x05},
++	{CCI_REG8(0x0303), 0x04},
++	{CCI_REG8(0x0305), 0x04},
++	{CCI_REG8(0x0306), 0x00},
++	{CCI_REG8(0x0307), 0xDE},
++	/* OP PLL / link rate: same as 4656x3496 mode (1308 Mbps/lane) */
++	{CCI_REG8(0x030B), 0x01},
++	{CCI_REG8(0x030D), 0x04},
++	{CCI_REG8(0x030E), 0x00},
++	{CCI_REG8(0x030F), 0xDA},
++	{CCI_REG8(0x0310), 0x01},
++	{CCI_REG8(0x0820), 0x14},
++	{CCI_REG8(0x0821), 0x70},
++	{CCI_REG8(0x0822), 0x00},
++	{CCI_REG8(0x0823), 0x00},
++	{CCI_REG8(0xBC41), 0x01},
++	{CCI_REG8(0x0106), 0x00},
++	{CCI_REG8(0x0B00), 0x00},
++	{CCI_REG8(0x0B05), 0x01},
++	{CCI_REG8(0x0B06), 0x01},
++	{CCI_REG8(0x3230), 0x00},
++	{CCI_REG8(0x3602), 0x01},
++	{CCI_REG8(0x3C00), 0x7B},
++	{CCI_REG8(0x3C01), 0x69},
++	{CCI_REG8(0x3C02), 0x77},
++	{CCI_REG8(0x3C03), 0x66},
++	{CCI_REG8(0x3C04), 0x00},
++	{CCI_REG8(0x3C05), 0x9C},
++	{CCI_REG8(0x3C06), 0x14},
++	{CCI_REG8(0x3C07), 0x00},
++	{CCI_REG8(0x3C08), 0x01},
++	{CCI_REG8(0x3F14), 0x00},
++	{CCI_REG8(0x3F17), 0x00},
++	{CCI_REG8(0x3F3C), 0x00},
++	{CCI_REG8(0x3F78), 0x02},
++	{CCI_REG8(0x3F79), 0x44},
++	{CCI_REG8(0x3F7C), 0x00},
++	{CCI_REG8(0x3F7D), 0x00},
++	{CCI_REG8(0x0202), 0x09},
++	{CCI_REG8(0x0203), 0xDC},
++	{CCI_REG8(0x0204), 0x00},
++	{CCI_REG8(0x0205), 0x00},
++	{CCI_REG8(0x020E), 0x01},
++	{CCI_REG8(0x020F), 0x00},
++};
++
+ static const struct cci_reg_sequence mode_4656x3496_regs[] = {
+ 	{CCI_REG8(0x0112), 0x0A},
+ 	{CCI_REG8(0x0113), 0x0A},
+@@ -460,18 +565,9 @@ enum {
+  * blanking on the CSI2 bus, and the configuration of register 0x0301 allows the
+  * divider to be altered.
+  *
+- * The actual factor between link frequency and pixel rate is in the
+- * imx371_link_cfg, so use this to convert between the two.
+- * bits per pixel being 10, and D-PHY being DDR is assumed by this function, so
+- * the value is only the combination of number of lanes and pixel clock divider.
++ * V4L2_CID_PIXEL_RATE therefore reports the per-mode VT pixel clock
++ * (imx371_mode.pixel_rate), not a value derived from the link frequency.
+  */
+-static u64 link_freq_to_pixel_rate(u64 f, const struct imx371_link_cfg *link_cfg)
+-{
+-	f *= 2 * link_cfg->lf_to_pix_rate_factor;
+-	do_div(f, 10);
+-
+-	return f;
+-}
+ 
+ static const s64 link_freq_menu_items_24[] = {
+ 	654000000ULL,
+@@ -491,13 +587,40 @@ static const struct imx371_link_freq_config link_freq_configs_24[] = {
+ 	},
+ };
+ 
+-/* Mode configs */
++/* Mode configs; the first entry is the default mode */
+ static const struct imx371_mode supported_modes[] = {
+ 	{
++		.width = 2304,
++		.height = 1728,
++		.vts_def = 2544,
++		.vts_min = 2544,
++		.ppl = 3488,
++		.pixel_rate = 266400000,
++		.reg_list = {
++			.num_of_regs = ARRAY_SIZE(mode_2304x1728_regs),
++			.regs = mode_2304x1728_regs,
++		},
++		.link_freq_index = IMX371_LINK_FREQ_1308MBPS,
++		.crop = {
++			.left = IMX371_PIXEL_ARRAY_LEFT,
++			.top = IMX371_PIXEL_ARRAY_TOP,
++			.width = IMX371_PIXEL_ARRAY_WIDTH,
++			.height = IMX371_PIXEL_ARRAY_HEIGHT,
++		},
++	},
++	{
++		/*
++		 * Full resolution, raw 4-cell (quad Bayer) mosaic: needs a
++		 * remosaic step (Android uses com.qti.node.remosaic), renders
++		 * monochrome through a plain Bayer pipeline.
++		 */
+ 		.width = IMX371_PIXEL_ARRAY_WIDTH,
+ 		.height = IMX371_PIXEL_ARRAY_HEIGHT,
+ 		.vts_def = IMX371_VTS_30FPS,
+ 		.vts_min = IMX371_VTS_30FPS,
++		.ppl = IMX371_PPL_DEFAULT,
++		/* VT clock: 24 MHz / 4 * 268 / 5 / 2 * 4; measured 30.0 fps */
++		.pixel_rate = 643200000,
+ 		.reg_list = {
+ 			.num_of_regs = ARRAY_SIZE(mode_4656x3496_regs),
+ 			.regs = mode_4656x3496_regs,
+@@ -772,15 +895,12 @@ static int imx371_set_pad_format(struct v4l2_subdev *sd,
+ 				 struct v4l2_subdev_format *fmt)
+ {
+ 	struct imx371 *imx371 = to_imx371(sd);
+-	const struct imx371_link_freq_config *link_freq_cfgs;
+-	const struct imx371_link_cfg *link_cfg;
+ 	struct v4l2_mbus_framefmt *framefmt;
+ 	const struct imx371_mode *mode;
+ 	s32 vblank_def;
+ 	s32 vblank_min;
+ 	s64 h_blank;
+ 	s64 pixel_rate;
+-	s64 link_freq;
+ 
+ 	mutex_lock(&imx371->mutex);
+ 
+@@ -797,12 +917,7 @@ static int imx371_set_pad_format(struct v4l2_subdev *sd,
+ 		imx371->cur_mode = mode;
+ 		__v4l2_ctrl_s_ctrl(imx371->link_freq, mode->link_freq_index);
+ 
+-		link_freq = imx371->link_freq_menu_items[mode->link_freq_index];
+-		link_freq_cfgs =
+-			&imx371->link_freq_configs[mode->link_freq_index];
+-
+-		link_cfg = &link_freq_cfgs->link_cfg[imx371->lane_mode_idx];
+-		pixel_rate = link_freq_to_pixel_rate(link_freq, link_cfg);
++		pixel_rate = mode->pixel_rate;
+ 		__v4l2_ctrl_modify_range(imx371->pixel_rate, pixel_rate,
+ 					 pixel_rate, 1, pixel_rate);
+ 		/* Update limits and set FPS to default */
+@@ -815,9 +930,7 @@ static int imx371_set_pad_format(struct v4l2_subdev *sd,
+ 			IMX371_VTS_MAX - imx371->cur_mode->height, 1,
+ 			vblank_def);
+ 		__v4l2_ctrl_s_ctrl(imx371->vblank, vblank_def);
+-		h_blank =
+-			imx371->link_freq_configs[mode->link_freq_index].pixels_per_line
+-			 - imx371->cur_mode->width;
++		h_blank = mode->ppl - mode->width;
+ 		__v4l2_ctrl_modify_range(imx371->hblank, h_blank,
+ 					 h_blank, 1, h_blank);
+ 	}
+@@ -1085,10 +1198,8 @@ static const struct v4l2_subdev_internal_ops imx371_internal_ops = {
+ static int imx371_init_controls(struct imx371 *imx371)
+ {
+ 	struct i2c_client *client = v4l2_get_subdevdata(&imx371->sd);
+-	const struct imx371_link_freq_config *link_freq_cfgs;
+ 	struct v4l2_fwnode_device_properties props;
+ 	struct v4l2_ctrl_handler *ctrl_hdlr;
+-	const struct imx371_link_cfg *link_cfg;
+ 	s64 vblank_def;
+ 	s64 vblank_min;
+ 	s64 pixel_rate;
+@@ -1121,10 +1232,12 @@ static int imx371_init_controls(struct imx371 *imx371)
+ 	if (imx371->vflip)
+ 		imx371->vflip->flags |= V4L2_CTRL_FLAG_MODIFY_LAYOUT;
+ 
+-	link_freq_cfgs = &imx371->link_freq_configs[0];
+-	link_cfg = link_freq_cfgs[imx371->lane_mode_idx].link_cfg;
+-	pixel_rate = link_freq_to_pixel_rate(imx371->link_freq_menu_items[0],
+-					     link_cfg);
++	/*
++	 * V4L2_CID_PIXEL_RATE must be the pixel array (VT) clock, which is
++	 * what (width + hblank) * (height + vblank) / pixel_rate assumes; the
++	 * CSI-2 output rate derived from the link frequency differs from it.
++	 */
++	pixel_rate = imx371->cur_mode->pixel_rate;
+ 	dev_dbg(&client->dev, "pixel_rate: %lld\n", pixel_rate);
+ 
+ 	/* By default, PIXEL_RATE is read only */
+@@ -1143,10 +1256,10 @@ static int imx371_init_controls(struct imx371 *imx371)
+ 
+ 	imx371->hblank = v4l2_ctrl_new_std(
+ 				ctrl_hdlr, &imx371_ctrl_ops, V4L2_CID_HBLANK,
+-				IMX371_PPL_DEFAULT - imx371->cur_mode->width,
+-				IMX371_PPL_DEFAULT - imx371->cur_mode->width,
++				imx371->cur_mode->ppl - imx371->cur_mode->width,
++				imx371->cur_mode->ppl - imx371->cur_mode->width,
+ 				1,
+-				IMX371_PPL_DEFAULT - imx371->cur_mode->width);
++				imx371->cur_mode->ppl - imx371->cur_mode->width);
+ 
+ 	if (imx371->hblank)
+ 		imx371->hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;

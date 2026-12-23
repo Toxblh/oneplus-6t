@@ -1,0 +1,14 @@
+# NOT installed. Optional: fingerprint for sudo / polkit prompts, put as the
+# FIRST auth line of /etc/pam.d/sudo or /etc/pam.d/polkit-1:
+#
+auth		sufficient	pam_fprintd.so max-tries=1 timeout=10
+#
+# No sensor / no fprintd / no enrolled finger -> pam_fprintd returns
+# AUTHINFO_UNAVAIL at once and the password line runs (checked with pam-try).
+# With a sensor it waits up to `timeout` s for a finger before the password.
+#
+# Deliberately NOT for /etc/pam.d/phosh: phosh runs PAM only after the PIN is
+# typed, so pam_fprintd there would just delay every PIN unlock by `timeout`.
+# The lock screen asks fprintd directly instead (phosh patch). Do NOT use
+# `control system-auth fprintd` (ALT's system-auth-fprintd) for the same reason.
+# There is no login screen to change: phosh.service autologins.

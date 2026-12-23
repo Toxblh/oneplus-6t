@@ -1,0 +1,29 @@
+From: Anton Palgunov <toxblh@gmail.com>
+Subject: [PATCH] arm64: dts: qcom: sdm845-oneplus: talk CVD 2.3 to the voice DSP
+
+The OnePlus 6/6T ADSP firmware speaks CVD 2.3. Without the flag q6voice uses
+the old session setup, and the DSP then accepts only the TX topologies 0x10F70
+(none) and 0x10F71 (SM_ECNS). With it the session is created by
+CREATE_FULL_CONTROL_SESSION_V3 plus a topology commit, and the DSP also takes
+0x10F8A and 0x10F8B (measured on fajita, 2026-12-22).
+
+Goes on top of the q6voicedai node from "arm64: dts: qcom: sdm845-oneplus:
+Add q6voicedai" (kernel-image-qualcomm-sdm845 patch set).
+---
+ arch/arm64/boot/dts/qcom/sdm845-oneplus-common.dtsi | 2 ++
+ 1 file changed, 2 insertions(+)
+
+--- a/arch/arm64/boot/dts/qcom/sdm845-oneplus-common.dtsi
++++ b/arch/arm64/boot/dts/qcom/sdm845-oneplus-common.dtsi
+@@ -968,9 +968,11 @@
+ 	};
+ };
+ 
+ &q6voicedai {
++	qcom,cvd-v2.3;
++
+ 	dai@1 {
+ 		reg = <VOICEMMODE1>;
+ 	};
+ };
+ 

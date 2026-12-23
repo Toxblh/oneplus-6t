@@ -1,0 +1,3 @@
+# OnePlus 6T: let QMI messages from the modem (calls, SMS) wake the phone from s2idle.
+# LTE data wakes it by itself through the IPA interrupt.
+ACTION=="add|change|bind", SUBSYSTEM=="rpmsg", KERNEL=="4080000.remoteproc:glink-edge.IPCRTR.*", ATTR{power/wakeup}="enabled"

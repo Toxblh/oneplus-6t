@@ -1,0 +1,79 @@
+From bb522c8005d8398b9c5c379b0a9cefc63d662758 Mon Sep 17 00:00:00 2001
+From: toxblh <toxblh@localhost>
+Date: Tue, 22 Dec 2026 14:49:39 +0000
+Subject: [PATCH 1/2] ASoC: qdsp6: q6core: register custom topologies from a
+ firmware file at runtime
+
+The vendor ACDB of the OnePlus 6T asks for its own vocproc topologies
+(Rx 0x1000BFF2, Tx 0x1000BFF0/0x1000BFF1). The DSP refuses a TOPOLOGY_COMMIT
+for them until the ACDB CORE_CUSTOM_TOPOLOGIES blob has been registered with
+AVCS_CMD_REGISTER_TOPOLOGIES. q6core already knows how to send that blob
+in-band, but only from a Global_cal.acdb named in the DT at probe time.
+
+Add a write-only custom_topologies parameter that takes a firmware file
+with the raw blob (what the vendor ACDB loader hands over as cal type 39)
+and sends it with the same in-band helper, and log the DSP's answer to
+REGISTER/DEREGISTER_TOPOLOGIES.
+---
+ sound/soc/qcom/qdsp6/q6core.c | 38 +++++++++++++++++++++++++++++++++++
+ 1 file changed, 38 insertions(+)
+
+diff --git a/sound/soc/qcom/qdsp6/q6core.c b/sound/soc/qcom/qdsp6/q6core.c
+index 051149d..6b29a9f 100644
+--- a/sound/soc/qcom/qdsp6/q6core.c
++++ b/sound/soc/qcom/qdsp6/q6core.c
+@@ -109,6 +109,12 @@ static int q6core_callback(struct apr_device *adev, const struct apr_resp_pkt *d
+ 				core->get_state_supported = false;
+ 			core->resp_received = true;
+ 			break;
++		case AVCS_CMD_REGISTER_TOPOLOGIES:
++		case AVCS_CMD_DEREGISTER_TOPOLOGIES:
++			dev_info(&adev->dev, "%s topologies: status %#x\n",
++				 result->opcode == AVCS_CMD_REGISTER_TOPOLOGIES ?
++				 "register" : "deregister", result->status);
++			break;
+ 		}
+ 		break;
+ 	}
+@@ -373,6 +379,38 @@ bool q6core_is_adsp_ready(void)
+ }
+ EXPORT_SYMBOL_GPL(q6core_is_adsp_ready);
+ 
++/*
++ * Register the vendor's custom topologies (the ACDB CORE_CUSTOM_TOPOLOGIES
++ * blob, e.g. what the vendor ACDB loader hands over as cal type 39) from a
++ * firmware file at runtime: echo <file> > /sys/module/q6core/parameters/custom_topologies
++ * The DSP's answer is logged.
++ */
++static int q6core_set_custom_topologies(const char *val, const struct kernel_param *kp)
++{
++	const struct firmware *fw;
++	char name[128];
++	int ret;
++
++	if (!g_core)
++		return -ENODEV;
++	strscpy(name, val, sizeof(name));
++	strim(name);
++	ret = request_firmware(&fw, name, &g_core->adev->dev);
++	if (ret)
++		return ret;
++	ret = q6core_register_topologies(&g_core->adev->dev, fw->size, fw->data);
++	dev_info(&g_core->adev->dev, "sent custom topologies %s (%zu bytes): %d\n",
++		 name, fw->size, ret);
++	release_firmware(fw);
++	return ret < 0 ? ret : 0;
++}
++
++static const struct kernel_param_ops q6core_custom_topologies_ops = {
++	.set = q6core_set_custom_topologies,
++};
++module_param_cb(custom_topologies, &q6core_custom_topologies_ops, NULL, 0200);
++MODULE_PARM_DESC(custom_topologies, "firmware file with custom topologies to register");
++
+ static int acdb_section_offset(const struct firmware *fw,
+ 			       u64 section, u32 *off_out)
+ {
+-- 
+2.50.1
+

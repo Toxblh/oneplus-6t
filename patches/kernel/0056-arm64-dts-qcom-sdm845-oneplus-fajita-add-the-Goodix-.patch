@@ -1,0 +1,98 @@
+From 3688f3cef81d5286f35f16c01fbe36f0e37120fb Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Tue, 22 Dec 2026 14:07:10 +0000
+Subject: [PATCH 56/57] arm64: dts: qcom: sdm845-oneplus-fajita: add the Goodix
+ fingerprint sensor
+
+The in-display optical sensor (trusted application gfp9508): 3.2 V from
+L22, reset on GPIO 35 (active low), finger interrupt on GPIO 121 (rising
+edge), and GPIO 80 driven high to enable it. The TA owns the SPI bus, so
+the node carries only power, reset and the interrupt, for goodix_fp_spi.
+
+The touchscreen on the same panel gets the panel phandle and becomes a
+wakeup source, so a finger on the sensor can wake the phone.
+
+After the device tree overlay in Henry Hiles' NixOS configuration,
+https://git.federated.nexus/Henry-Hiles/nixos
+clients/quadphone/fingerprint/default.nix, values from the downstream
+OnePlus fajita.dtsi.
+---
+ .../boot/dts/qcom/sdm845-oneplus-fajita.dts   | 61 +++++++++++++++++++
+ 1 file changed, 61 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sdm845-oneplus-fajita.dts b/arch/arm64/boot/dts/qcom/sdm845-oneplus-fajita.dts
+index 7ffcad24d..a93a81ba6 100644
+--- a/arch/arm64/boot/dts/qcom/sdm845-oneplus-fajita.dts
++++ b/arch/arm64/boot/dts/qcom/sdm845-oneplus-fajita.dts
+@@ -41,6 +41,32 @@ main_cam_ois: main-cam-ois-regulator {
+ 
+ 		vin-supply = <&vreg_l21a_2p95>;
+ 	};
++
++	/*
++	 * Goodix optical in-display sensor (TA gfp9508). The secure world owns
++	 * its SPI bus; this node only gives power, reset and the finger IRQ.
++	 * Values from the downstream fajita.dtsi. Only the reference part is
++	 * matched by the driver, which needs the same handling.
++	 */
++	fingerprint {
++		compatible = "goodix,gf3626";
++
++		interrupts-extended = <&tlmm 121 IRQ_TYPE_EDGE_RISING>;
++		reset-gpios = <&tlmm 35 GPIO_ACTIVE_LOW>;
++		vdd-supply = <&vreg_l22a_3p3>;
++
++		firmware-name = "gfp9508";
++
++		/* Under the panel, and where on its touchscreen */
++		panel = <&display_panel>;
++		x-origin = <431>;
++		y-origin = <1953>;
++		x-size = <200>;
++		y-size = <200>;
++
++		pinctrl-0 = <&fp_enable_default &fp_int_default>;
++		pinctrl-names = "default";
++	};
+ };
+ 
+ &display_panel {
+@@ -101,3 +127,38 @@ &wcd9340 {
+ 	qcom,micbias3-microvolt = <2700000>;
+ 	qcom,micbias4-microvolt = <2700000>;
+ };
++
++/*
++ * The touchscreen on the same panel tells a finger on the sensor, and can
++ * wake the phone for one while suspended.
++ */
++&i2c12 {
++	synaptics-rmi4-i2c@20 {
++		panel = <&display_panel>;
++		wakeup-source;
++	};
++};
++
++&tlmm {
++	fp_enable_default: fp-enable-default-state {
++		pins = "gpio80";
++		function = "gpio";
++		drive-strength = <8>;
++		bias-pull-up;
++		output-high;
++	};
++
++	fp_int_default: fp-int-default-state {
++		pins = "gpio121";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++		input-enable;
++	};
++};
++
++/* L22 feeds only the fingerprint sensor on fajita, which wants 3.2 V */
++&vreg_l22a_3p3 {
++	regulator-min-microvolt = <3200000>;
++	regulator-max-microvolt = <3200000>;
++};

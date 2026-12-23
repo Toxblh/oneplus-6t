@@ -1,0 +1,28 @@
+From 8ccacbfe8d6da9b38a5778a4f361fe39ffb93e17 Mon Sep 17 00:00:00 2001
+From: Henry-Hiles <henry@henryhiles.com>
+Date: Thu, 3 Dec 2026 13:19:07 -0500
+Subject: [PATCH 2/4] tests: Fix building without introspection
+
+The fallback that skips the driver tests iterates drivers_tests, a
+dictionary, with a single variable, which meson rejects, so configuring
+with -Dintrospection=false fails.
+---
+ tests/meson.build | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/tests/meson.build b/tests/meson.build
+index aad0675e..1281bcba 100644
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -292,7 +292,7 @@ else
+         args: ['-c', 'exit 77']
+     )
+ 
+-    foreach driver_test: drivers_tests
++    foreach driver_test, _: drivers_tests
+         test(driver_test,
+             sh,
+             args: ['-c', 'exit 77']
+-- 
+2.50.1
+

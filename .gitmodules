@@ -1,0 +1,15 @@
+[submodule "camera-ppp"]
+	path = camera-ppp
+	url = https://github.com/Toxblh/camera-ppp.git
+[submodule "gallery-ppp"]
+	path = gallery-ppp
+	url = https://github.com/Toxblh/gallery-ppp.git
+[submodule "GPSTestLinux"]
+	path = GPSTestLinux
+	url = https://github.com/Toxblh/GPSTestLinux.git
+[submodule "luch-linux"]
+	path = luch-linux
+	url = https://github.com/Luch-stream/luch-linux.git
+[submodule "TunerMobileTweaks"]
+	path = TunerMobileTweaks
+	url = https://altlinux.space/alt-mobile/TunerMobileTweaks.git

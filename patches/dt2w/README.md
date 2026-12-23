@@ -1,0 +1,91 @@
+# Double-tap-to-wake (DT2W) — OnePlus 6T, mainline 7.1, phosh 0.59
+
+Userspace only, no new kernel and no reboot.
+
+## How it works
+
+- Mainline `rmi_i2c`/`rmi_core` has no open/close, no inhibit handling and no
+  drm panel follower. When phosh blanks the panel (DSI `dpms=Off`, `bl_power=4`),
+  the touch controller keeps scanning. Its regulators are not shared with the
+  panel: `ldo28` (vdd) and `ts_1p8_supply` (vio) each have one consumer,
+  `12-0020`, and stay enabled. `input4/inhibited=0`.
+- phoc (`seat.c: handle_touch_down`) drops touches while the output is disabled,
+  so with the screen off a tap does not reach apps and does not wake the screen.
+- phoc (`seat.c: on_keyboard_activity`) wakes the screen on any key from a device
+  whose keys are wakeup keys. gmobile hwdb sets `GM_WAKEUP_KEY_DEFAULT` to 1 by
+  default, so `KEY_WAKEUP` from a new uinput device unblanks phosh.
+- `dt2w.py` reads the touchscreen evdev node directly, below phoc. It detects
+  two short taps close together and, only while `/sys/class/drm/card0-DSI-1/dpms`
+  reads `Off`, sends `KEY_WAKEUP` through uinput (a device named `dt2w`). That
+  device has only `KEY_WAKEUP`, so udev tags it `ID_INPUT_KEY`, not
+  `ID_INPUT_KEYBOARD`, the same as the power key. The OSK is not affected.
+
+Detector defaults, which can be changed with env variables in the unit:
+`DT2W_TAP_MS=250` (longest a single tap can last), `DT2W_GAP_MS=300` (longest
+pause between the taps), `DT2W_SLOP_PX=40` (how far a finger can move during one
+tap), `DT2W_DIST_PX=120` (how far apart the two taps can be). Touch coordinates
+are in panel pixels, 0..1079 by 0..2339. A tap with two fingers or a swipe resets
+the detector.
+
+## Install
+
+    sudo install -m755 dt2w.py /usr/local/bin/dt2w
+    sudo install -m644 dt2w.service /etc/systemd/system/
+    sudo systemctl daemon-reload && sudo systemctl enable --now dt2w
+    dt2w --selftest                     # detector check, no hardware needed
+
+## Check
+
+1. `journalctl -fu dt2w` shows `watching /dev/input/event4`.
+2. Lock the phone with the power button and wait until the screen goes dark.
+3. Tap twice. The log shows `double tap -> KEY_WAKEUP` and the lock screen comes up.
+4. If the screen does not come on, but `grep rmi4_i2c /proc/interrupts` goes up
+   when you touch the dark screen, the touch side works and the problem is the
+   wake. Look at `G_MESSAGES_DEBUG=all` from phoc: it logs "Keycode 143 pressed.
+   is_wakeup=1".
+
+## Battery
+
+Nothing new is drawn. The controller already runs at full scan rate while the
+screen is off, with or without dt2w. The daemon sleeps in `read()` and only gets
+events while a finger is on the glass. SoC suspend (s2idle) does not hold on this
+phone anyway. The controller itself costs an estimated 10–20 mW, roughly 1.5–3 %
+of the battery a day. A firmware gesture mode would bring that below 1 mW (see
+below).
+
+Known gap: no proximity check, so the phone can wake in a pocket.
+`DT2W_TAP_MS` and `DT2W_DIST_PX` can be tightened if that happens.
+
+## Phase 2: firmware gesture mode (low power, wake from suspend), not done
+
+Downstream OnePlus (`drivers/input/touchscreen/synaptics_driver_s3320.c`,
+LineageOS android_kernel_oneplus_sdm845) does this when the framebuffer blanks:
+- page 0, `F12_2D_CTRL20 = F12 ctrl base + 0x06` (S3706): read 3 bytes and set
+  `byte[2] |= 0x02` ("report wakeup gestures only"). Clear the bit to leave the mode.
+- F01 CTRL00 (device control): `0x80` (nosleep/doze) in gesture mode, `0x01`
+  (sleep) when gestures are off.
+- IRQ with `F12` (int bit 0x04): read the gesture type at page 0, addr `0x000A`:
+  `0x03` = native double tap, `0x10` = single tap.
+  On fajita (`project_version 0x03`) they turn on single-tap reports instead:
+  page 4 regs `0x22=0x01, 0x23=0x1e, 0x24=0x1e, 0x25=0x32`, then F54 command
+  `0x04` (force update). They detect the double tap in the driver from two
+  single taps less than 600 ms apart and within 100×120 units, with the
+  coordinates from F51 data base (page 4). It reports `KEY_WAKEUP`.
+- `enable_irq_wake()` and the regulators stay on in system suspend. Henry Hiles'
+  `rmi4-i2c-wake-power.patch` (nixos, clients/quadphone/fingerprint) only does
+  this second part: it skips `regulator_bulk_disable` in `rmi_i2c_suspend` when
+  `device_may_wakeup()`.
+
+This was skipped because mainline rmi4 has nothing that tells it the screen
+went off: phoc neither inhibits nor closes the device. It would need a
+drm_panel_follower in rmi_i2c, like i2c-hid has, or an inhibit from phoc. It
+also needs a new kernel, and testing it means a live swap of rmi4, which is
+forbidden while other work runs on the phone. I found no linux-input patch for
+an F12 wakeup gesture. Add it when s2idle works and DT2W has to wake the SoC.
+
+## Во сне (23.12.2026, проверка тапом ещё не сделана)
+
+`dt2w.py` во сне заморожен, а сенсор оставлен источником пробуждения и будит телефон от любого касания.
+`../kernel/0063-Input-rmi4-f12-wake-on-double-tap.patch` включает на время сна жест самого S3706: F12 control 20 (0x19), байт 2, бит 1;
+тип жеста в data 4 (0x0A), двойной тап = 0x03. Так же делает `synaptics_driver_s3320.c` OnePlus.
+Модули собраны на телефоне в `~/rmi4-gesture`, загружены вручную. До установки в initrd перезагрузка возвращает прежние.

@@ -1,0 +1,15 @@
+[Modem Manager]
+CarrierMMSC=http://mmsc.tele2.ru
+MMS_APN=m.tinkoff
+CarrierMMSProxy=193.12.40.65:8080
+DefaultModemNumber=NULL
+AutoProcessOnConnection=true
+AutoProcessSMSWAP=true
+IMSI=<заполняет mmsd-tng сам>
+
+[Settings]
+UseDeliveryReports=false
+TotalMaxAttachmentSize=1100000
+MaxAttachments=25
+AutoCreateSMIL=false
+ForceCAres=true

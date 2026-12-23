@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Tue, 22 Dec 2026 20:16:00 +0000
+Subject: [PATCH 60/60] Input: goodix_fp_spi - do not arm the finger IRQ for
+ wakeup
+
+fprintd keeps the device open, so the finger IRQ stayed armed for system
+wakeup all the time. It fires while the devices are being suspended and
+aborts every s2idle attempt on the OnePlus 6T. The sensor needs a lit
+panel to read a finger, so it cannot wake the phone usefully anyway.
+
+---
+--- a/drivers/input/misc/goodix_fp_spi.c
++++ b/drivers/input/misc/goodix_fp_spi.c
+@@ -490,7 +490,6 @@
+ 		goto err_vdd;
+ 	}
+ 
+-	enable_irq_wake(gf_dev->irq);
+ 	gf_dev->irq_enabled = true;
+ 	gf_disable_irq(gf_dev);
+ 
+@@ -519,7 +518,6 @@
+ 	gpiod_set_value_cansleep(gf_dev->reset_gpiod, 1);
+ 	if (gf_dev->irq_enabled)
+ 		gf_disable_irq(gf_dev);
+-	disable_irq_wake(gf_dev->irq);
+ 	free_irq(gf_dev->irq, gf_dev);
+ 
+ 	gf_dev->device_available = false;
+-- 
+2.51.0

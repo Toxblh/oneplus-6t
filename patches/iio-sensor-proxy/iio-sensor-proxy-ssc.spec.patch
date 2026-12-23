@@ -1,0 +1,48 @@
+diff --git a/iio-sensor-proxy.spec b/iio-sensor-proxy.spec
+index 71a2bfb..47ee214 100644
+--- a/iio-sensor-proxy.spec
++++ b/iio-sensor-proxy.spec
+@@ -3,15 +3,16 @@
+ %define _libexecdir %_prefix/libexec
+ %define rdn_name net.hadess.SensorProxy
+ 
+-# QRTR bus unavailable. Make sure access to AF_QIPCRTR address family is granted
+-%def_disable ssc_support
++# Qualcomm Sensor Core (SSC) via libssc: sensors on sdm845 and other
++# Qualcomm phones (OnePlus 6/6T, Pixel 3, Xiaomi Poco F1, ...)
++%def_enable ssc_support
+ %def_enable gtk_doc
+ %def_disable gtk_tests
+ %def_enable check
+ 
+ Name: iio-sensor-proxy
+ Version: %ver_major.9
+-Release: alt1
++Release: alt2
+ 
+ Summary: IIO sensors to input device proxy
+ Group: System/Kernel and hardware
+@@ -66,6 +67,12 @@ Developer documentation for %name.
+ %prep
+ %setup
+ %patch -p1
++%if_enabled ssc_support
++# tests/ssc-test.py talks to the real sensor DSP over QRTR
++# (AF_QIPCRTR), unavailable in hasher: "QRTR bus unavailable"
++sed -i "s/^if get_option('ssc-support').enabled()$/if false/" tests/meson.build
++grep -q '^if false$' tests/meson.build
++%endif
+ 
+ %build
+ %meson \
+@@ -100,6 +107,10 @@ dbus-run-session %__meson_test -t 4
+ 
+ 
+ %changelog
++* Tue Dec 22 2026 Packager Name <packager@altlinux.org> 3.9-alt2
++- enabled Qualcomm SSC support via libssc (ALT #59720);
++  SSC tests skipped in %%check (need real QRTR bus)
++
+ * Tue Mar 03 2026 Yuri N. Sedunov <aris@altlinux.org> 3.9-alt1
+ - 3.9
+ - optional "Qualcomm SSC support" via libssc (disabled now)

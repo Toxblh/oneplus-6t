@@ -1,0 +1,34 @@
+From: OnePlus 6T bring-up
+Subject: [PATCH] arm64: dts: qcom: sdm845-oneplus-fajita: raise DCP input limit to 2.4 A
+
+qcom_smbx programs constant-charge-current-max of the monitored battery as
+the USB input current limit when APSD finds a DCP. The battery charge
+current is limited separately by FAST_CHARGE_CURRENT_CFG (1.95 A), so at
+1.8 A input the battery only gets its full 1.95 A when the system is idle.
+Give the input 2.4 A (12 W at 5 V) so the system load does not come out of
+the battery current. AICL still lowers the limit on weaker adapters.
+
+bq27411 reports this value as constant_charge_current_max; it does not act
+on it.
+---
+--- a/arch/arm64/boot/dts/qcom/sdm845-oneplus-fajita.dts
++++ b/arch/arm64/boot/dts/qcom/sdm845-oneplus-fajita.dts
+@@ -20,12 +20,13 @@
+ 		voltage-max-design-microvolt = <4400000>;
+ 
+ 		/*
+-		 * Typical designs have multiple charger ICs which can handle more
+-		 * current but the OnePlus 6/T do not, hence the lower limit. This
+-		 * does not apply when using the Dash Charger, however this is not
+-		 * yet supported.
++		 * qcom_smbx uses this as the input current limit (ICL) for a DCP;
++		 * the battery current itself stays capped by FAST_CHARGE_CURRENT_CFG
++		 * (1.95 A, the stock ibatmax-normal). Stock non-Dash ICL is 1.8 A;
++		 * 2.4 A leaves room for the system load on top of a full 1.95 A
++		 * into the battery. AICL backs off on adapters that cannot keep up.
+ 		 */
+-		constant-charge-current-max-microamp = <1800000>;
++		constant-charge-current-max-microamp = <2400000>;
+ 	};
+ 
+ 	main_cam_ois: main-cam-ois-regulator {

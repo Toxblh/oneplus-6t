@@ -1,0 +1,31 @@
+Предложение для ALT (gears chatty и mmsd-tng). Политика ALT — «disable *» в
+/usr/lib/systemd/{system,user}-preset/99-default-disable.preset, поэтому user-юниты
+без своего preset-файла после установки остаются выключенными.
+
+--- chatty.spec
++++ chatty.spec
+@@
++Source10: 80-chatty.preset
+@@ %install
++install -Dm644 %SOURCE10 %buildroot%_userpresetdir/80-chatty.preset
+@@
++%post
++%post_systemd_user sm.puri.Chatty-daemon.service
++
++%preun
++%preun_systemd_user sm.puri.Chatty-daemon.service
+@@ %files
++%_userpresetdir/80-chatty.preset
+
+--- mmsd-tng.spec    (scriptlets там уже есть, не хватает только preset)
++Source10: 80-mmsd-tng.preset
+@@ %install
++install -Dm644 %SOURCE10 %buildroot%_userpresetdir/80-mmsd-tng.preset
+@@ %files
++%_userpresetdir/80-mmsd-tng.preset
+
+Если макросов %_userpresetdir/%post_systemd_user нет, подойдут
+/usr/lib/systemd/user-preset и «/lib/systemd/systemd-update-helper install-user-units
+<unit>» (так уже сделано в %post у mmsd-tng). Можно и без preset: статический
+симлинк %_userunitdir/gnome-session.target.wants/sm.puri.Chatty-daemon.service
+(для mmsd-tng — в default.target.wants).

@@ -1,0 +1,152 @@
+From: OnePlus 6T bring-up <nfc@localhost>
+Subject: [PATCH] nfc: map NXP Classic to TAG-CMD and expose activation state
+
+Use the advertised proprietary interface for Classic only. Preserve the
+protocol selected at discovery and expose the actual activation to the
+reader before it supplies a sector key. Requires a full NCI rebuild.
+
+diff --git a/drivers/nfc/nxp-nci/core.c b/drivers/nfc/nxp-nci/core.c
+index c96704d..2252663 100644
+--- a/drivers/nfc/nxp-nci/core.c
++++ b/drivers/nfc/nxp-nci/core.c
+@@ -197,5 +197,15 @@ static int nxp_nci_post_setup(struct nci_dev *ndev)
+ }
+ 
++static ssize_t tag_cmd_active_show(struct device *dev,
++				   struct device_attribute *attr, char *buf)
++{
++	struct nci_dev *ndev = nfc_get_drvdata(to_nfc_dev(dev));
++
++	return sysfs_emit(buf, "%u\n", READ_ONCE(ndev->tag_cmd_active));
++}
++static DEVICE_ATTR_RO(tag_cmd_active);
++
+ static const struct nci_ops nxp_nci_ops = {
++	.nxp_tag_cmd = true,
+ 	.open = nxp_nci_open,
+ 	.close = nxp_nci_close,
+@@ -251,4 +261,8 @@ int nxp_nci_probe(void *phy_id, struct device *pdev,
+ 	}
+ 
++	if (device_create_file(&info->ndev->nfc_dev->dev,
++			       &dev_attr_tag_cmd_active))
++		dev_warn(pdev, "cannot expose TAG-CMD state\n");
++
+ 	*ndev = info->ndev;
+ 	return r;
+@@ -263,4 +277,5 @@ void nxp_nci_remove(struct nci_dev *ndev)
+ 		nxp_nci_fw_work_complete(info, -ESHUTDOWN);
+ 	cancel_work_sync(&info->fw_info.work);
++	device_remove_file(&ndev->nfc_dev->dev, &dev_attr_tag_cmd_active);
+ 
+ 	/*
+diff --git a/include/net/nfc/nci_core.h b/include/net/nfc/nci_core.h
+index 664d505..3aeafb9 100644
+--- a/include/net/nfc/nci_core.h
++++ b/include/net/nfc/nci_core.h
+@@ -63,5 +63,9 @@ struct nci_driver_ops {
+ };
+ 
++#define NCI_NXP_MFC_PROTOCOL 0x80
++#define NCI_NXP_TAG_CMD 0x80
++
+ struct nci_ops {
++	bool nxp_tag_cmd;
+ 	int   (*init)(struct nci_dev *ndev);
+ 	int   (*open)(struct nci_dev *ndev);
+@@ -91,5 +95,5 @@ struct nci_ops {
+ };
+ 
+-#define NCI_MAX_SUPPORTED_RF_INTERFACES		4
++#define NCI_MAX_SUPPORTED_RF_INTERFACES		8
+ #define NCI_MAX_DISCOVERED_TARGETS		10
+ #define NCI_MAX_NUM_NFCEE   255
+@@ -236,4 +240,6 @@ struct nci_dev {
+ 	__u32			poll_prots;
+ 	__u32			target_active_prot;
++	bool			tag_cmd_active;
++	bool			mfc_target[NCI_MAX_DISCOVERED_TARGETS];
+ 
+ 	struct nfc_target	targets[NCI_MAX_DISCOVERED_TARGETS];
+diff --git a/net/nfc/nci/core.c b/net/nfc/nci/core.c
+index 73e3a96..02ad094 100644
+--- a/net/nfc/nci/core.c
++++ b/net/nfc/nci/core.c
+@@ -204,4 +204,10 @@ static void nci_init_complete_req(struct nci_dev *ndev, const void *opt)
+ 			cfg[*num].rf_interface = NCI_RF_INTERFACE_NFC_DEP;
+ 			(*num)++;
++		} else if (ndev->ops->nxp_tag_cmd &&
++			   ndev->supported_rf_interfaces[i] == NCI_NXP_TAG_CMD) {
++			cfg[*num].rf_protocol = NCI_NXP_MFC_PROTOCOL;
++			cfg[*num].mode = NCI_DISC_MAP_MODE_POLL;
++			cfg[*num].rf_interface = NCI_NXP_TAG_CMD;
++			(*num)++;
+ 		}
+ 
+@@ -314,4 +320,8 @@ static void nci_rf_discover_select_req(struct nci_dev *ndev, const void *opt)
+ 
+ 	switch (cmd.rf_protocol) {
++	case NCI_NXP_MFC_PROTOCOL:
++		cmd.rf_interface = NCI_NXP_TAG_CMD;
++		break;
++
+ 	case NCI_RF_PROTOCOL_ISO_DEP:
+ 		cmd.rf_interface = NCI_RF_INTERFACE_ISO_DEP;
+@@ -946,5 +956,6 @@ static int nci_activate_target(struct nfc_dev *nfc_dev,
+ 			param.rf_protocol = NCI_RF_PROTOCOL_T1T;
+ 		else if (protocol == NFC_PROTO_MIFARE)
+-			param.rf_protocol = NCI_RF_PROTOCOL_T2T;
++			param.rf_protocol = ndev->mfc_target[i] ?
++				NCI_NXP_MFC_PROTOCOL : NCI_RF_PROTOCOL_T2T;
+ 		else if (protocol == NFC_PROTO_FELICA)
+ 			param.rf_protocol = NCI_RF_PROTOCOL_T3T;
+@@ -980,4 +991,5 @@ static void nci_deactivate_target(struct nfc_dev *nfc_dev,
+ 	}
+ 
++	WRITE_ONCE(ndev->tag_cmd_active, false);
+ 	ndev->target_active_prot = 0;
+ 
+diff --git a/net/nfc/nci/ntf.c b/net/nfc/nci/ntf.c
+index e275815..9325948 100644
+--- a/net/nfc/nci/ntf.c
++++ b/net/nfc/nci/ntf.c
+@@ -386,4 +386,7 @@ static int nci_add_new_protocol(struct nci_dev *ndev,
+ 	}
+ 
++	if (ndev->ops->nxp_tag_cmd && rf_protocol == NCI_NXP_MFC_PROTOCOL)
++		ndev->mfc_target[target - ndev->targets] = true;
++
+ 	target->supported_protocols |= protocol;
+ 
+@@ -435,4 +438,5 @@ void nci_clear_target_list(struct nci_dev *ndev)
+ 	       (sizeof(struct nfc_target)*NCI_MAX_DISCOVERED_TARGETS));
+ 
++	memset(ndev->mfc_target, 0, sizeof(ndev->mfc_target));
+ 	ndev->n_targets = 0;
+ }
+@@ -839,4 +843,10 @@ static int nci_rf_intf_activated_ntf_packet(struct nci_dev *ndev,
+ 			break;
+ 
++		case NCI_NXP_TAG_CMD:
++			if (!ndev->ops->nxp_tag_cmd ||
++			    ntf.rf_protocol != NCI_NXP_MFC_PROTOCOL)
++				err = NCI_STATUS_RF_PROTOCOL_ERROR;
++			break;
++
+ 		case NCI_RF_INTERFACE_FRAME:
+ 			/* no activation params */
+@@ -857,4 +867,8 @@ exit:
+ 			return 0;
+ 
++		WRITE_ONCE(ndev->tag_cmd_active,
++			   ndev->ops->nxp_tag_cmd &&
++			   ntf.rf_interface == NCI_NXP_TAG_CMD &&
++			   ntf.rf_protocol == NCI_NXP_MFC_PROTOCOL);
+ 		conn_info->max_pkt_payload_len = ntf.max_data_pkt_payload_size;
+ 		conn_info->initial_num_credits = ntf.initial_num_credits;
+@@ -923,4 +937,5 @@ static int nci_rf_deactivate_ntf_packet(struct nci_dev *ndev,
+ 
+ 	ntf = (struct nci_rf_deactivate_ntf *)skb->data;
++	WRITE_ONCE(ndev->tag_cmd_active, false);
+ 
+ 	pr_debug("entry, type 0x%x, reason 0x%x\n", ntf->type, ntf->reason);

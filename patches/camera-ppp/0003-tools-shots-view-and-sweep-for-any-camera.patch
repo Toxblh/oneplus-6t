@@ -1,0 +1,68 @@
+From 76628e8bf8c73289c8b47ea5b2d3ecc61596f4c5 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Tue, 22 Dec 2026 15:29:40 +0000
+Subject: [PATCH 3/3] tools: shots, view and sweep for any camera
+
+shots: every camera, TAP=x,y meters on a spot, PPP_RAW=1 keeps the burst. view: CAM=n. sweep: contrast over the whole
+lens travel.
+---
+ tools/shots.c |  5 +++--
+ tools/sweep.c | 16 ++++++++++++++++
+ tools/view.c  |  2 +-
+ 3 files changed, 20 insertions(+), 3 deletions(-)
+ create mode 100644 tools/sweep.c
+
+diff --git a/tools/shots.c b/tools/shots.c
+index a0e1d89..5421061 100644
+--- a/tools/shots.c
++++ b/tools/shots.c
+@@ -1,8 +1,9 @@
+-/* One photo with each camera, without the window: shots DIR */
++/* One photo with each camera, without the window: shots DIR [CAMERA] */
+ #include "../src/camera.h"
+ #include <stdio.h>
++#include <stdlib.h>
+ static GMainLoop *loop; static void done(const char *p, const char *e, double s, int n, gpointer d) { printf("%s %s, %d frames, %.1f s\n", p, e ? e : "ok", n, s); g_main_loop_quit(loop); }
+ int main(int argc, char **argv)
+ {
+-	loop = g_main_loop_new(NULL, FALSE); for (int k = 0; k < 2; k++) { GError *e = NULL; PppCamera *c = ppp_camera_new(k, FALSE, &e); if (!c) { puts(e->message); return 1; } g_usleep(3500000); puts(ppp_camera_describe(c)); g_autofree char *p = g_strdup_printf("%s/%s.jpg", argv[1], k ? "front" : "rear"); ppp_camera_shoot(c, p, 1, PPP_MODE_PHOTO, FALSE, done, NULL); g_main_loop_run(loop); ppp_camera_free(c); } return 0;
++	loop = g_main_loop_new(NULL, FALSE); const char *name[3] = { "rear", "front", "rear2" }; for (int k = 0; k < ppp_cameras(); k++) { if (argc > 2 && atoi(argv[2]) != k) continue; GError *e = NULL; PppCamera *c = ppp_camera_new(k, FALSE, &e); if (!c) { puts(e->message); return 1; } if (g_getenv("TAP")) { double x, y; sscanf(g_getenv("TAP"), "%lf,%lf", &x, &y); g_usleep(1000000); ppp_camera_focus_at(c, x, y); } /* metering on that spot */ g_usleep(3500000); puts(ppp_camera_describe(c)); g_autofree char *p = g_strdup_printf("%s/%s.jpg", argv[1], name[k]); ppp_camera_shoot(c, p, 1, PPP_MODE_PHOTO, g_getenv("PPP_RAW") != NULL, done, NULL); g_main_loop_run(loop); ppp_camera_free(c); } return 0;
+ }
+diff --git a/tools/sweep.c b/tools/sweep.c
+new file mode 100644
+index 0000000..1f7e76f
+--- /dev/null
++++ b/tools/sweep.c
+@@ -0,0 +1,16 @@
++/* Contrast across the whole lens travel, to find where a new VCM focuses: sweep [CAMERA [STEP]]; prints logical position,
++ * device position and contrast in the middle of the picture. */
++#define main unused_main
++#include "../src/camera.c"
++#undef main
++int main(int argc, char **argv)
++{
++	GError *e = NULL; setvbuf(stdout, NULL, _IOLBF, 0); PppCamera *c = ppp_camera_new(argc > 1 ? atoi(argv[1]) : 0, FALSE, &e); if (!c) { puts(e->message); return 1; }
++	const int step = argc > 2 ? atoi(argv[2]) : 20; g_usleep(2500000); puts(ppp_camera_describe(c));
++	for (int p = FOCUS_MIN; p <= FOCUS_MAX; p += step) {
++		g_mutex_lock(&c->lock); ppp_lens(c, p); c->fwait = 1 << 30; guint last = c->seq; g_mutex_unlock(&c->lock);
++		double s = 0; for (int i = 0; i < 4; i++) { for (;;) { g_mutex_lock(&c->lock); if (c->seq != last && c->nheld) break; g_mutex_unlock(&c->lock); g_usleep(1000); } last = c->seq; Buf b = c->b[c->held[c->nheld - 1]]; if (i >= 2) s += contrast(c, &b); g_mutex_unlock(&c->lock); }
++		printf("%4d %5d %12.0f\n", p, p * MAX(c->m->fscale, 1), s / 2);
++	}
++	ppp_camera_free(c); return 0;
++}
+diff --git a/tools/view.c b/tools/view.c
+index 79ff46b..eae2a41 100644
+--- a/tools/view.c
++++ b/tools/view.c
+@@ -5,7 +5,7 @@ int main(int argc, char **argv)
+ 	enum { W = 720, H = 960 }; GError *e = NULL; setvbuf(stdout, NULL, _IOLBF, 0); gboolean video = !strcmp(argv[1], "video");
+ 	EGLDisplay d = eglGetPlatformDisplayEXT(EGL_PLATFORM_SURFACELESS_MESA, 0, 0); eglInitialize(d, NULL, NULL); eglBindAPI(EGL_OPENGL_ES_API); EGLint a[] = { EGL_CONTEXT_MAJOR_VERSION, 3, EGL_NONE }; EGLContext x = eglCreateContext(d, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, a); if (!eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, x)) { puts("no GL"); return 1; } puts((const char *) glGetString(GL_RENDERER));
+ 	GLuint t, f; glGenTextures(1, &t); glBindTexture(GL_TEXTURE_2D, t); glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, W, H); glGenFramebuffers(1, &f); glBindFramebuffer(GL_FRAMEBUFFER, f); glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t, 0);
+-	PppCamera *c = ppp_camera_new(FALSE, video, &e); if (!c) { puts(e->message); return 1; } ppp_camera_set_rotation(c, 1); static Model md; md = *c->m; int slide = argc > 3 ? atoi(argv[3]) : 0, told = argc < 5, step = 0, ox0 = md.ox;
++	PppCamera *c = ppp_camera_new(g_getenv("CAM") ? atoi(g_getenv("CAM")) : 0, video, &e); if (!c) { puts(e->message); return 1; } ppp_camera_set_rotation(c, 1); static Model md; md = *c->m; int slide = argc > 3 ? atoi(argv[3]) : 0, told = argc < 5, step = 0, ox0 = md.ox;
+ 	static guint8 p[2][W * H * 4]; guint last = 0, lost = 0; static double lums[400], wj; int nl = 0; double ms = 0, worst = 0; int n = 0; gint64 start = g_get_monotonic_time();
+ 	while (g_get_monotonic_time() - start < 5000000) {
+ 		guint s = ppp_camera_get_sequence(c); if (s == last) { g_usleep(1000); continue; } if (slide) { static const int saw[8] = { 0, 1, 2, 3, 4, 3, 2, 1 }; int was = md.ox; step++; md.ox = ox0 + 2 * slide * saw[step & 7]; g_mutex_lock(&c->lock); c->m = &md; if (told) c->px -= md.ox - was; g_mutex_unlock(&c->lock); }
+-- 
+2.50.1
+

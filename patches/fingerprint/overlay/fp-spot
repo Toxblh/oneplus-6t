@@ -1,0 +1,410 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-only
+# fp-spot: marks the OnePlus 6T in-display sensor with a fingerprint symbol
+# while fprintd wants a finger. While one is on it the mark is a pure green
+# (0x00FF00) spot at full backlight.
+#
+# The backlight is one for the whole panel. As Android does, the rest of the
+# screen is dimmed by as much as the backlight goes up, so that only the spot
+# looks brighter. Only phosh's top bar on the lock screen is above any client's
+# overlay: phosh (our lockscreen patch) fades that itself.
+#
+# The goodixqsee driver reports finger-needed / finger-present on fprintd's
+# D-Bus device (as Henry Hiles' quadshell watches them); the sensor's
+# anti-spoof check only passes a finger lit green (andmike1968's finding,
+# else error 1140). The driver captures 350 ms after the touch, enough for the
+# spot to light up. Raw Wayland wlr-layer-shell client, after
+# andmike1968's overlay/circle_overlay.py. Runs as a systemd user service in
+# the phosh session. Position knobs: FP_SPOT="x y radius" in panel pixels.
+import os
+import re
+import select
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+from gi.repository import Gio, GLib
+
+W, H = 1080, 2340                       # panel, physical pixels
+CX, CY, R = map(int, os.environ.get("FP_SPOT", "531 2053 100").split())
+GAMMA = float(os.environ.get("FP_GAMMA", "2.2"))  # panel gamma, for the dimming
+ICON = "/usr/share/icons/Adwaita/symbolic/devices/auth-fingerprint-symbolic.svg"
+SYNC = float(os.environ.get("FP_SYNC_MS", "0")) / 1000  # backlight later than the frame by this
+UP, DOWN = 0.18, 0.25                    # fades; the driver captures 0.35 s after the touch
+HIDE_DELAY = 0.4                        # a verify retry hides it only for a moment
+
+
+def log(*a):
+    print(*a, file=sys.stderr, flush=True)
+
+
+class Wayland:
+    def __init__(self):
+        path = os.path.join(os.environ["XDG_RUNTIME_DIR"], os.environ.get("WAYLAND_DISPLAY", "wayland-0"))
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.connect(path)
+        self.last_id = 1
+        self.buf = b""
+
+    def new_id(self):
+        self.last_id += 1
+        return self.last_id
+
+    def send(self, obj, op, payload=b"", fds=()):
+        msg = struct.pack("<II", obj, ((8 + len(payload)) << 16) | op) + payload
+        if fds:
+            socket.send_fds(self.sock, [msg], list(fds))
+        else:
+            self.sock.sendall(msg)
+
+    def events(self):
+        data = self.sock.recv(65536)
+        if not data:
+            raise SystemExit("wayland connection closed")
+        self.buf += data
+        while len(self.buf) >= 8:
+            obj, so = struct.unpack_from("<II", self.buf)
+            size = so >> 16
+            if len(self.buf) < size:
+                break
+            yield obj, so & 0xFFFF, self.buf[8:size]
+            self.buf = self.buf[size:]
+
+
+def wl_str(t):
+    b = t.encode() + b"\0"
+    return struct.pack("<I", len(b)) + b + b"\0" * (-len(b) % 4)
+
+
+def read_str(p, o):
+    n = struct.unpack_from("<I", p, o)[0]
+    return p[o + 4:o + 4 + n - 1].decode(), o + 4 + ((n + 3) & ~3)
+
+
+def icon_mask(side):
+    """Opacity of the fingerprint symbol, side x side bytes; blank if there's no icon."""
+    try:
+        import gi
+        gi.require_version("GdkPixbuf", "2.0")
+        from gi.repository import GdkPixbuf
+        pb = GdkPixbuf.Pixbuf.new_from_file_at_size(ICON, side, side)
+        px, stride = pb.get_pixels(), pb.get_rowstride()
+        if not pb.get_has_alpha() or (pb.get_width(), pb.get_height()) != (side, side):
+            raise ValueError("unexpected icon format")
+        return b"".join(px[y * stride + 3:y * stride + side * 4:4] for y in range(side))
+    except Exception as e:
+        log("no fingerprint icon:", e)
+        return bytes(side * side)
+
+
+def draw_marks():
+    """The two looks of the spot as premultiplied ARGB8888: waiting and lit."""
+    d, side = 2 * R + 1, round(R * 1.15)
+    mask, at = icon_mask(side), R - side // 2
+    idle, lit = bytearray(d * d * 4), bytearray(d * d * 4)
+    for y in range(d):
+        for x in range(d):
+            cover = min(1, max(0, R + 0.5 - ((x - R) ** 2 + (y - R) ** 2) ** 0.5))
+            if not cover:
+                continue
+            o = (y * d + x) * 4
+            g = round(255 * cover)
+            lit[o + 1], lit[o + 3] = g, g
+            ix, iy = x - at, y - at
+            white = mask[iy * side + ix] / 255 if 0 <= ix < side and 0 <= iy < side else 0
+            # white symbol on black glass of 60 %
+            v = round(255 * white * cover)
+            idle[o:o + 4] = bytes((v, v, v, round(255 * cover * (white + (1 - white) * 0.6))))
+    return bytes(idle), bytes(lit)
+
+
+class Spot:
+    def __init__(self):
+        self.wl = wl = Wayland()
+        reg = wl.new_id()
+        wl.send(1, 1, struct.pack("<I", reg))              # wl_display.get_registry
+        cb = wl.new_id()
+        wl.send(1, 0, struct.pack("<I", cb))               # wl_display.sync
+        glob, done = {}, False
+        while not done:
+            for obj, op, p in wl.events():
+                if obj == reg and op == 0:
+                    name = struct.unpack_from("<I", p)[0]
+                    iface, o = read_str(p, 4)
+                    glob[iface] = (name, struct.unpack_from("<I", p, o)[0])
+                elif obj == 1 and op == 0:
+                    raise SystemExit("wayland error %r" % p)
+                elif obj == cb:
+                    done = True
+
+        def bind(iface, ver):
+            i = wl.new_id()
+            wl.send(reg, 0, struct.pack("<I", glob[iface][0]) + wl_str(iface)
+                    + struct.pack("<II", min(ver, glob[iface][1]), i))
+            return i
+        self.comp = bind("wl_compositor", 4)
+        shm = bind("wl_shm", 1)
+        self.layer_shell = bind("zwlr_layer_shell_v1", 1)
+        self.viewporter = bind("wp_viewporter", 1)
+        self.subcomp = bind("wl_subcompositor", 1)
+
+        # One pool: the spot waiting and lit, then 256 black pixels of every
+        # opacity. A pixel stretched over the screen dims it, the spot lies on top.
+        self.D = 2 * R + 1
+        pixels = b"".join(draw_marks()) + b"".join(bytes((0, 0, 0, a)) for a in range(256))
+        fd = os.memfd_create("fp-spot")
+        os.write(fd, pixels)
+        self.pool = wl.new_id()
+        wl.send(shm, 0, struct.pack("<Ii", self.pool, len(pixels)), fds=[fd])
+        os.close(fd)
+        self.marks = [self.shm_buffer(i * self.D * self.D * 4, self.D) for i in range(2)]
+        self.shades = {}
+        self.surf, self.ready, self.alpha, self.lit = None, False, 0, False
+        self.frame, self.then, self.then_at = None, None, None
+
+    def shm_buffer(self, offset, side):
+        i = self.wl.new_id()
+        self.wl.send(self.pool, 0, struct.pack("<IiiiiI", i, offset, side, side, side * 4, 0))
+        return i
+
+    def flush(self):
+        """Do what was left for when the frame is drawn."""
+        then, self.then, self.then_at, self.frame = self.then, None, None, None
+        if then:
+            then()
+
+    def light(self, lit, alpha, then=None):
+        """
+        Set the spot's look and cover all else with black of this opacity,
+        0..255. Then is called as that frame is drawn, or soon if it never is.
+        """
+        self.lit, self.alpha = lit, alpha
+        if then:
+            self.then, self.then_at = then, time.monotonic() + 0.1
+        if not self.surf or not self.ready:
+            self.flush()
+            return
+        if alpha not in self.shades:
+            self.shades[alpha] = self.shm_buffer((2 * self.D * self.D + alpha) * 4, 1)
+        # The child's commit takes effect with the parent's: both change in one frame
+        self.wl.send(self.dsurf, 1, struct.pack("<Iii", self.marks[lit], 0, 0))
+        self.wl.send(self.dsurf, 9, struct.pack("<iiii", 0, 0, self.D, self.D))
+        self.wl.send(self.dsurf, 6)
+        self.wl.send(self.surf, 1, struct.pack("<Iii", self.shades[alpha], 0, 0))
+        self.wl.send(self.surf, 9, struct.pack("<iiii", 0, 0, 1, 1))
+        if then:
+            self.frame = self.wl.new_id()
+            self.wl.send(self.surf, 3, struct.pack("<I", self.frame))
+        self.wl.send(self.surf, 6)
+
+    def show(self):
+        if self.surf:
+            return
+        wl = self.wl
+        self.surf = wl.new_id()
+        wl.send(self.comp, 0, struct.pack("<I", self.surf))
+        self.view = wl.new_id()
+        wl.send(self.viewporter, 1, struct.pack("<II", self.view, self.surf))
+        self.dsurf, self.sub, self.dview = wl.new_id(), wl.new_id(), wl.new_id()
+        wl.send(self.comp, 0, struct.pack("<I", self.dsurf))
+        wl.send(self.subcomp, 1, struct.pack("<III", self.sub, self.dsurf, self.surf))
+        wl.send(self.viewporter, 1, struct.pack("<II", self.dview, self.dsurf))
+        self.lsurf = wl.new_id()
+        # layer 3 = overlay, above phosh's lock screen; anchored to all edges
+        wl.send(self.layer_shell, 0, struct.pack("<III", self.lsurf, self.surf, 0)
+                + struct.pack("<I", 3) + wl_str("fp-spot"))
+        wl.send(self.lsurf, 1, struct.pack("<I", 15))     # set_anchor
+        wl.send(self.lsurf, 2, struct.pack("<i", -1))     # set_exclusive_zone
+        wl.send(self.surf, 6)                             # commit, wait for configure
+
+    def hide(self):
+        if not self.surf:
+            return
+        self.wl.send(self.dview, 0)
+        self.wl.send(self.sub, 0)
+        self.wl.send(self.dsurf, 0)
+        self.wl.send(self.lsurf, 7)                       # zwlr_layer_surface_v1.destroy
+        self.wl.send(self.view, 0)
+        self.wl.send(self.surf, 0)
+        self.surf, self.ready = None, False
+
+    def on_event(self, obj, op, p):
+        wl = self.wl
+        if obj == 1 and op == 0:
+            raise SystemExit("wayland error %r" % p)
+        if obj == self.frame and op == 0:
+            self.frame, self.then_at = None, time.monotonic() + SYNC
+        if not self.surf or obj != self.lsurf:
+            return
+        if op == 1:                                       # closed
+            self.surf, self.ready = None, False
+            return
+        serial, w, h = struct.unpack_from("<III", p)
+        wl.send(self.lsurf, 6, struct.pack("<I", serial))  # ack_configure
+        if not w or not h or w > h:                       # the sensor is only there upright
+            return
+        s = W / w
+        wl.send(self.view, 2, struct.pack("<ii", w, h))   # set_destination
+        # Touches on the spot are for the sensor, not what's underneath
+        rgn = wl.new_id()
+        wl.send(self.comp, 1, struct.pack("<I", rgn))
+        wl.send(rgn, 1, struct.pack("<iiii", int((CX - R) / s), int((CY - R) / s),
+                                    int(2 * R / s) + 1, int(2 * R / s) + 1))
+        wl.send(self.surf, 5, struct.pack("<I", rgn))
+        wl.send(rgn, 0)
+        # The spot: a child with no input of its own
+        side = round(self.D / s)
+        wl.send(self.sub, 1, struct.pack("<ii", round((CX - R) / s), round((CY - R) / s)))
+        wl.send(self.dview, 2, struct.pack("<ii", side, side))
+        none = wl.new_id()
+        wl.send(self.comp, 1, struct.pack("<I", none))
+        wl.send(self.dsurf, 5, struct.pack("<I", none))
+        wl.send(none, 0)
+        self.ready = True
+        self.light(self.lit, self.alpha)
+
+
+def shade(level, top):
+    """Opacity of black that hides a backlight going from level to top."""
+    return round(255 * (1 - (max(level, 1) / top) ** (1 / GAMMA)))
+
+
+class Backlight:
+    """Full brightness on the spot while a finger is on the sensor, through logind."""
+    def __init__(self, spot):
+        names = os.listdir("/sys/class/backlight") if os.path.isdir("/sys/class/backlight") else []
+        self.name = names[0] if names else None
+        self.spot = spot
+        self.base = None                                  # the user's level, while it's changed
+        self.level = self.goal = 0
+        self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+
+    def _get(self, f):
+        with open(f"/sys/class/backlight/{self.name}/{f}") as fh:
+            return int(fh.read())
+
+    def _set(self, v):
+        try:
+            self.bus.call_sync("org.freedesktop.login1", "/org/freedesktop/login1/session/auto",
+                               "org.freedesktop.login1.Session", "SetBrightness",
+                               GLib.Variant("(ssu)", ("backlight", self.name, v)), None, 0, 2000, None)
+        except GLib.Error as e:
+            log("SetBrightness:", e.message)
+
+    def full(self, on):
+        if not self.name:
+            self.spot.light(on, 0)
+            return
+        if self.base is None:
+            if not on:
+                return
+            self.base = self.level = max(1, self._get("brightness"))
+        self.on, self.start, self.since = on, self.level, time.monotonic()
+        self.goal = self._get("max_brightness") if on else self.base
+        if not self.spot.then:
+            self.step()
+
+    def step(self):
+        """
+        The panel takes a frame and a backlight level separately, so they never
+        change at quite the same time. Both fade against each other, a little
+        every frame: what a mismatch leaves is too small to see.
+        """
+        part = min(1, (time.monotonic() - self.since) / (UP if self.on else DOWN))
+        self.level = round(self.start * (self.goal / self.start) ** part)
+        self.spot.light(self.on, shade(self.base, self.level), lambda: self.apply(part == 1))
+
+    def apply(self, last):
+        self._set(self.level)
+        if self.level != self.goal or not last:
+            self.step()
+        elif not self.on:
+            self.base = None
+
+    def finish(self):
+        """Back to the user's level at once."""
+        if self.base is not None:
+            self.spot.then = self.spot.then_at = None
+            self._set(self.base)
+            self.base = None
+            self.spot.light(False, 0)
+
+
+def wait(spot, until, *files):
+    """Select on the display and files until then, doing the spot's part."""
+    ends = [t for t in (until, spot.then_at) if t is not None]
+    r = select.select([spot.wl.sock, *files], [], [], max(0, min(ends) - time.monotonic()) if ends else None)[0]
+    if spot.wl.sock in r:
+        for ev in spot.wl.events():
+            spot.on_event(*ev)
+    if spot.then_at is not None and time.monotonic() >= spot.then_at:
+        spot.flush()
+    return r
+
+
+def test(secs):
+    """fp-spot --test N: the spot for N seconds, then again as with a finger on it."""
+    assert shade(1023, 1023) == 0 and 0 < shade(500, 1023) < shade(40, 1023) < 255
+    spot = Spot()
+    bl = Backlight(spot)
+    for finger in (False, True):
+        spot.show()
+        end = time.monotonic() + 1
+        while time.monotonic() < end:
+            wait(spot, end)
+        bl.full(finger)
+        end = time.monotonic() + max(1, secs / 2 - 1)
+        while time.monotonic() < end - 1:
+            wait(spot, end - 1)
+        bl.full(False)
+        while time.monotonic() < end:
+            wait(spot, end)
+        bl.finish()
+        spot.hide()
+    spot.wl.send(1, 0, struct.pack("<I", spot.wl.new_id()))   # sync: surface any error
+    spot.wl.sock.settimeout(2)
+    for ev in spot.wl.events():
+        spot.on_event(*ev)
+    print("ok")
+
+
+def main():
+    if sys.argv[1:2] == ["--test"]:
+        return test(float(sys.argv[2]) if len(sys.argv) > 2 else 2)
+    spot = Spot()
+    bl = Backlight(spot)
+    needed_re = re.compile(r"'finger-needed': <(true|false)>")
+    present_re = re.compile(r"'finger-present': <(true|false)>")
+    mon, hide_at = None, None
+    while True:
+        if mon is None or mon.poll() is not None:
+            mon = subprocess.Popen(["gdbus", "monitor", "--system", "--dest", "net.reactivated.Fprint"],
+                                   stdout=subprocess.PIPE, text=True, bufsize=1)
+        if mon.stdout in wait(spot, hide_at, mon.stdout):
+            line = mon.stdout.readline()
+            if not line:
+                mon.wait()
+                time.sleep(1)
+                continue
+            m = present_re.search(line)
+            if m:
+                bl.full(m[1] == "true")
+            m = needed_re.search(line)
+            if m and m[1] == "true":
+                hide_at = None
+                spot.show()
+            elif m or "does not have an owner" in line:
+                bl.full(False)
+                hide_at = time.monotonic() + HIDE_DELAY
+            if "VerifyStatus ('verify-match'" in line:    # unlocked: no retry to wait for
+                hide_at = time.monotonic()
+        if hide_at is not None and time.monotonic() >= hide_at:
+            hide_at = None
+            bl.finish()
+            spot.hide()
+
+
+if __name__ == "__main__":
+    main()

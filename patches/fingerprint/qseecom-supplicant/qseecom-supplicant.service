@@ -1,0 +1,16 @@
+[Unit]
+Description=Listeners for QSEE trusted apps (qseecom-supplicant, Henry Hiles)
+# Started by 60-qseecom-supplicant.rules when /dev/teepriv* appears (kernel
+# with CONFIG_TEE_QSEECOM), so on a kernel without it this never runs
+ConditionPathExistsGlob=/dev/teepriv*
+Before=fprintd.service
+StartLimitIntervalSec=0
+
+[Service]
+# Re-links gfp9508.* into /lib/firmware (idempotent, mounts read-only)
+ExecStartPre=/usr/local/sbin/goodix-fp-firmware
+# <root>: the apps' Android paths (Goodix templates under data/vendor_de/0/fpdata).
+# No apps listed: libfprint loads gfp9508 on open and unloads it on close
+ExecStart=/usr/local/bin/qseecom-supplicant /var/lib/goodix-fp /lib/firmware
+Restart=on-failure
+RestartSec=5

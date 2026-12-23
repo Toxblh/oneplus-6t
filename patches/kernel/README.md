@@ -1,0 +1,47 @@
+# Патчи ядра для OnePlus 6T (fajita)
+
+Накладываются поверх ALT-пакета `kernel-image-qualcomm-sdm845-7.1.0-alt1.rc1`
+(kernel-source-7.0 + `kernel-image-qualcomm-sdm845-7.1.0-alt1.rc1.patch` из SRPM Sisyphus),
+по порядку, `patch -p1` / `git am`. Предыдущий пакет: `7.1.0-alt1.rc1.op6t1`.
+
+`kernel-image-sdm845.spec.patch` — изменения spec из SRPM: release `alt1.rc1.op6t2`,
+Patch0 под фиксированным именем, Patch101… = файлы 0001–0062, запись в changelog.
+Сборка: `rpmbuild -bb --define "__gcc_version_base 15" kernel-image-sdm845.spec`
+(на телефоне по умолчанию gcc 16, исходный пакет собран gcc 15).
+
+| Патчи | Что | Источник |
+| --- | --- | --- |
+| 0001 | imx371 (фронталка): режим 2x2 binning 2304x1728, верный pixel rate | наш, против vanilla-mobile-nixos; к ALT лёг без правок |
+| 0002 | imx376 (основная): VT pixel rate, аналоговое усиление до 16x | наш |
+| 0003 | imx519 (вторая): VT pixel rate для C-PHY | наш |
+| 0004 | DT sdm845-oneplus: `qcom,cvd-v2.3` в `&q6voicedai` (новый протокол сессии голоса, DSP принимает топологии 0x10F8A/0x10F8B) | наш, `../echo/0001-…`; сдвиг +27 строк, иначе без изменений |
+| 0005–0049 | QSEECOM TEE driver (`CONFIG_TEE_QSEECOM`): загрузка legacy QSEE apps в qcom_scm, listeners, mdt_loader, документация — 45 коммитов | https://github.com/wrobelda/linux/tree/qcom-qseecom-tee (`8cd9520d…4855f9e2`) |
+| 0050–0052 | Goodix SPI fingerprint (`CONFIG_INPUT_GOODIX_FP_SPI`): питание/reset/IRQ, `/dev/goodix_fp`, биндинг, документация | https://github.com/wrobelda/linux/tree/goodix-fp-spi (`8cd9520d…83178d72`), коммиты 1–3 из 4; в 0051 разрешён конфликт в `drivers/input/misc/Kconfig` с ALT-шным `INPUT_QCOM_SPMI_HAPTICS` (оставлены оба) |
+| 0053 | qseecom: ожидание supplicant'а freezable — suspend не висит 20 с | Henry Hiles, https://git.federated.nexus/Henry-Hiles/nixos `clients/quadphone/fingerprint/qseecom-tee-freezable-listener.patch` |
+| 0054 | goodix_fp_spi: `touch_area` в sysfs из DT (x/y-origin, x/y-size) | Henry Hiles, `goodix-fp-spi-touch-area.patch` |
+| 0055 | rmi4-i2c: тачскрин-wakeup-source не теряет питание в suspend | Henry Hiles, `rmi4-i2c-wake-power.patch` (у него помечен «wip») |
+| 0056 | DT fajita: узел `goodix,gf3626` (fw `gfp9508`, vdd L22 3.2 В, reset gpio35 active-low, irq gpio121 rising, gpio80 output-high), панель + `wakeup-source` у rmi4 | оверлей из `clients/quadphone/fingerprint/default.nix` Henry Hiles, оформлен патчем к `sdm845-oneplus-fajita.dts` (L22 на enchilada питает другое, поэтому не в common) |
+| 0057 | `sdm845.config`: `CONFIG_TEE_QSEECOM=m`, `CONFIG_INPUT_GOODIX_FP_SPI=m` | наш |
+
+| 0058 | nxp-nci: сообщать MIFARE Classic, включить опрос ISO 15693 | наш, `../nfc/0001-…` |
+| 0059 | nxp-nci: self-deadlock в `nxp_nci_remove()` (rmmod после включения) | наш, `../nfc/0002-…` |
+| 0060 | goodix_fp_spi: прерывание пальца не будит систему (срывало каждый suspend). В op6t1 нет, стоит модулем в `updates/fp/` | наш, см. `../sleep/` |
+
+0058–0059 добавлены в уже шедшую сборку op6t1: наложены прямо в дерево
+`~/RPM/BUILD/…` до компиляции `drivers/nfc/nxp-nci`, в spec — Patch158/159.
+
+Ожидаются ещё патчи DT/ядра от других агентов (Wi-Fi MAC, ramoops, echo/q6voice) —
+войдут в следующую сборку (op6t2), сюда же с номерами 0060+.
+
+Не вошло: коммит 4/4 ветки goodix-fp-spi (`arm64: dts: qcom: sm8250-xiaomi-elish: add the Goodix…`) — DT другого телефона.
+
+Заметка, не исправлено: у imx376 в `sdm845-oneplus-common.dtsi` `rotation = <270>`,
+вероятно должно быть `<90>`.
+
+Для работы отпечатка нужен ещё userspace (не в ядре): `qseecom-supplicant`
+(https://git.federated.nexus/Henry-Hiles/qseecom-supplicant), TA `gfp9508.mdt/.b0x`
+и `fake_params` с телефона в `/lib/firmware`, libfprint с драйвером goodixqsee.
+
+Серия op6t2 добавляет 0061 и 0062 (экспериментальные TAG-CMD и NDEF Type 4, см. ../nfc/README.md).
+Сборка на устройстве пока не проверена. Для обновления нужен полный согласованный
+набор ядра и модулей из-за изменений структур NCI.

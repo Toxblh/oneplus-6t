@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Tue, 22 Dec 2026 21:25:00 +0000
+Subject: [PATCH] manager: keep modems connected over suspend
+
+Disconnecting the modem before suspend also takes down the IMS bearer, so a
+phone can't receive VoLTE calls or push data while asleep, and the modem
+wakes the host at once to get its IMS bearer back.
+
+---
+--- a/src/core/nm-manager.c
++++ b/src/core/nm-manager.c
+@@ -7348,6 +7348,16 @@
+                 if (suspending)
+                     continue;
+             }
++            /* A modem keeps its bearers over suspend and wakes the host for calls
++             * and incoming data. ModemManager syncs its state on resume.
++             */
++            if (suspending && nm_device_get_device_type(device) == NM_DEVICE_TYPE_MODEM) {
++                _LOGD(LOGD_SUSPEND,
++                      "sleep: device %s is a modem, skipping",
++                      nm_device_get_iface(device));
++                continue;
++            }
++
+             /* Wake-on-LAN devices will be taken down post-suspend rather than pre- */
+             if (suspending && device_is_wake_on_lan(priv->platform, device)) {
+                 _LOGD(LOGD_SUSPEND,

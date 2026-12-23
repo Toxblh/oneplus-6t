@@ -1,0 +1,14 @@
+diff --git a/src/lib.c b/src/lib.c
+index 129af6e..787c66d 100644
+--- a/src/lib.c
++++ b/src/lib.c
+@@ -244,7 +244,8 @@ static gboolean thumb_other_image(GpLib *l, Job *j, GpItem *it) {
+ /* first frame of a video through GStreamer (loaded here, lazily, never at start-up) */
+ /* decodebin asks before it plugs an element: 2 = skip this one (hardware decoders, for the second attempt) */
+ static int skip_hardware(GstElement *bin, GstPad *pad, GstCaps *caps, GstElementFactory *f, gpointer d) {
+-	return gst_element_factory_list_is_type(f, GST_ELEMENT_FACTORY_TYPE_DECODER | GST_ELEMENT_FACTORY_TYPE_HARDWARE) ? 2 : 0;
++	/* HARDWARE alone: list_is_type ORs its type flags, so DECODER | HARDWARE would skip every decoder, avdec_h264 too */
++	return gst_element_factory_list_is_type(f, GST_ELEMENT_FACTORY_TYPE_HARDWARE) ? 2 : 0;
+ }
+ static gboolean thumb_video_try(GpLib *l, Job *j, GpItem *it, gboolean software) {
+ 	gboolean ok = FALSE;

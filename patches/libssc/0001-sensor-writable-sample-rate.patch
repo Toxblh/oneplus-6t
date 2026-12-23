@@ -1,0 +1,99 @@
+diff --git a/src/libssc-sensor.c b/src/libssc-sensor.c
+index 5947dba..b828084 100644
+--- a/src/libssc-sensor.c
++++ b/src/libssc-sensor.c
+@@ -55,6 +55,8 @@ typedef struct _SSCSensorPrivate {
+ 	guint stream_type;
+ 	gboolean available;
+ 	gfloat sample_rate;
++	GArray *sample_rates;
++	gfloat requested_rate;
+ 	gfloat mount_matrix[3][3];
+ 
+ 	SSCClient *client;
+@@ -221,6 +223,19 @@ sensor_open (SSCSensor *self, GCancellable *cancellable, GAsyncReadyCallback cal
+ 			return;
+ 		}
+ 
++		/* A requested rate picks the highest advertised one not above it, else the lowest advertised one */
++		if (priv->requested_rate > 0.0 && priv->sample_rates && priv->sample_rates->len > 0) {
++			gfloat best = 0.0, lowest = G_MAXFLOAT;
++			for (guint j = 0; j < priv->sample_rates->len; j++) {
++				gfloat f = g_array_index (priv->sample_rates, gfloat, j);
++				if (f <= priv->requested_rate && f > best)
++					best = f;
++				if (f < lowest)
++					lowest = f;
++			}
++			priv->sample_rate = best > 0.0 ? best : lowest;
++		}
++
+ 		msg.sample_rate = priv->sample_rate;
+ 		buf = g_array_new (FALSE, FALSE, 1);
+ 		g_array_set_size (buf, ssc_enable_config_request__get_packed_size (&msg));
+@@ -391,12 +406,16 @@ report_received (SSCClient *self, guint32 msg_id, guint64 uid_high, guint64 uid_
+ 						priv->available = attr_msg->attr[i]->value_array->v[0]->b;
+ 					break;
+ 				case SSC_ATTRIBUTE_SAMPLE_RATE:
+-					/* Only a single sample rate is supported for now. */
++					/* Keep every advertised rate; the first one stays the default */
++					if (!priv->sample_rates)
++						priv->sample_rates = g_array_new (FALSE, FALSE, sizeof (gfloat));
+ 					for (gsize j = 0; j < attr_msg->attr[i]->value_array->n_v; j++) {
+ 						if (attr_msg->attr[i]->value_array->v[j]->has_f
+ 						 && attr_msg->attr[i]->value_array->v[j]->f > 0) {
+-							priv->sample_rate = attr_msg->attr[i]->value_array->v[j]->f;
+-							break;
++							gfloat f = attr_msg->attr[i]->value_array->v[j]->f;
++							if (priv->sample_rate <= 0.0)
++								priv->sample_rate = f;
++							g_array_append_val (priv->sample_rates, f);
+ 						}
+ 					}
+ 					break;
+@@ -436,6 +455,8 @@ report_received (SSCClient *self, guint32 msg_id, guint64 uid_high, guint64 uid_
+ 		g_debug ("  data-type: %s", priv->data_type);
+ 		g_debug ("  stream-type: %s", priv->stream_type == SSC_STREAM_TYPE_CONTINUOUS ? "continuous" : "on-change");
+ 		g_debug ("  sample-rate: %f Hz", priv->sample_rate);
++		for (guint j = 0; priv->sample_rates && j < priv->sample_rates->len; j++)
++			g_debug ("  advertised rate: %f Hz", g_array_index (priv->sample_rates, gfloat, j));
+ 		g_debug ("  available: %s", priv->available ? "yes" : "no");
+ 		if (mount_matrix_attribute_populated) {
+ 			g_debug ("  mount-matrix: [[%f,%f,%f],[%f,%f,%f],[%f,%f,%f]]",
+@@ -764,6 +785,9 @@ sensor_set_property (GObject *object, guint prop_id, const GValue *value, GParam
+ 		case PROP_CLIENT:
+ 			priv->client = g_value_dup_object (value);
+ 			break;
++		case PROP_SAMPLE_RATE:
++			priv->requested_rate = g_value_get_float (value);
++			break;
+ 		default:
+ 			G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+ 			break;
+@@ -827,6 +851,8 @@ sensor_dispose (GObject *object)
+ 	if (priv->vendor)
+ 		g_free (priv->vendor);
+ 
++	g_clear_pointer (&priv->sample_rates, g_array_unref);
++
+ 	if (priv->data_type)
+ 		g_free (priv->data_type);
+ 
+@@ -909,11 +935,12 @@ ssc_sensor_class_init (SSCSensorClass *klass)
+ 	g_object_class_install_property (object_class, PROP_AVAILABLE, properties[PROP_AVAILABLE]);
+ 
+ 	properties[PROP_SAMPLE_RATE] =
+-		g_param_spec_string (SSC_SENSOR_SAMPLE_RATE,
+-				     "Sample rate",
+-				     "The sample rate in Hz supported by the sensor.",
+-				     NULL,
+-				     G_PARAM_READABLE);
++		g_param_spec_float (SSC_SENSOR_SAMPLE_RATE,
++				    "Sample rate",
++				    "The sample rate in Hz of the sensor. Set it before opening the sensor to ask for another "
++				    "rate: the highest one the sensor advertises not above it is used, else its lowest one.",
++				    0.0, G_MAXFLOAT, 0.0,
++				    G_PARAM_READWRITE);
+ 	g_object_class_install_property (object_class, PROP_SAMPLE_RATE, properties[PROP_SAMPLE_RATE]);
+ 
+ 	properties[PROP_MOUNT_MATRIX] =

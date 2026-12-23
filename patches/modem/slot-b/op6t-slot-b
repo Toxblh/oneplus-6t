@@ -1,0 +1,9 @@
+#!/bin/sh
+# Slot B active: show its firmware, DSP files and a separate EFS copy instead of slot A's. On slot A: do nothing.
+R=/var/lib/op6t-slot-b
+case "$(qbootctl 2>/dev/null)" in *"Current slot: _b"*) ;; *) [ "$1" = --force ] || exit 0 ;; esac
+[ -f $R/ready ] || exit 1
+mount --bind $R/fw /usr/lib/firmware/droid-juicer &&
+mount --bind $R/dsp /var/lib/droid-juicer/sensors/dsp &&
+mount --bind $R/efs /var/lib/rmtfs-volte &&
+touch /run/op6t-slot-b

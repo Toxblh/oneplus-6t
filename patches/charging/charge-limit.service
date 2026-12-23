@@ -1,0 +1,10 @@
+[Unit]
+Description=OnePlus 6T charger input limit by battery temperature
+After=multi-user.target
+
+[Service]
+ExecStart=/usr/local/sbin/charge-limit.sh
+Restart=always
+
+[Install]
+WantedBy=multi-user.target

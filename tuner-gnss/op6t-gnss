@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /usr/bin/python3 -I -c 'import sys; sys.path.insert(0,"/usr/local/libexec/op6t-gnss"); import runpy; runpy.run_module("op6t_gnss",run_name="__main__")' "$@"

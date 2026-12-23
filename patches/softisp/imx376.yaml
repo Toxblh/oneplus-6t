@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: CC0-1.0
+%YAML 1.1
+---
+# SoftISP tuning for imx376 (OnePlus 6T). Generated from OnePlus CamX tuning
+# com.qti.tuned.semco_imx376k.bin @ 0x40344: cc13 BPS, single table for all CCT/lux.
+# CCM rows/columns assumed R,G,B (both R and B rows carry the large negative
+# term in the middle column). Each Qualcomm CCT range [start,end] is emitted
+# as two points with the same matrix, so libcamera's linear interpolation
+# reproduces Qualcomm's piecewise-constant table with blends in the gaps.
+version: 1
+algorithms:
+  - BlackLevel:
+      blackLevel: 4096   # 0x40 @ 10 bit (measured 63.6-64.7 on dark frames)
+  - Awb:
+  - Ccm:
+      ccms:
+        - ct: 6500
+          ccm: [ 1.7858,  -0.7494,  -0.0364,
+                -0.1317,   1.2090,  -0.0773,
+                 0.0400,  -0.7876,   1.7476 ]
+  - Adjust:
+  - Agc:
+...

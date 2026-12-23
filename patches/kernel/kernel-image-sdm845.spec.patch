@@ -1,0 +1,98 @@
+--- kernel-image-sdm845.spec.orig	2026-12-22 14:08:42.818425111 +0000
++++ kernel-image-sdm845.spec	2026-12-22 14:33:28.240316014 +0000
+@@ -1,5 +1,5 @@
+ Name: kernel-image-qualcomm-sdm845
+-Release: alt1.rc1
++Release: alt1.rc1.op6t2
+ %define kernel_src_version	7.0
+ %define kernel_base_version	7.1
+ %define kernel_sublevel	.0
+@@ -35,7 +35,70 @@
+ Group: System/Kernel and hardware
+ Url: http://www.kernel.org/
+ 
+-Patch0: %name-%version-%release.patch
++Patch0: %name-7.1.0-alt1.rc1.patch
++# OnePlus 6T (fajita): cameras, CVD 2.3 voice, QSEECOM TEE + Goodix fingerprint
++Patch101: 0001-media-i2c-imx371-add-2x2-binned-2304x1728-mode-fix-pixel-rate.patch
++Patch102: 0002-media-i2c-imx376-report-VT-pixel-rate-allow-16x-analogue-gain.patch
++Patch103: 0003-media-i2c-imx519-report-VT-pixel-rate-for-C-PHY.patch
++Patch104: 0004-arm64-dts-qcom-sdm845-oneplus-talk-CVD-2.3-to-the-vo.patch
++Patch105: 0005-firmware-qcom-scm-do-not-WARN-on-an-unsupported-qsee.patch
++Patch106: 0006-firmware-qcom-scm-add-QSEECom-app-loading-and-listen.patch
++Patch107: 0007-tee-add-Qualcomm-QSEECOM-TEE-driver.patch
++Patch108: 0008-firmware-qcom-scm-add-QSEECom-app-shutdown.patch
++Patch109: 0009-tee-qseecom-unload-an-application-when-its-load-sess.patch
++Patch110: 0010-tee-qseecom-reject-a-request-too-short-for-the-addre.patch
++Patch111: 0011-Documentation-tee-document-the-QSEECOM-driver.patch
++Patch112: 0012-tee-qseecom-replace-a-stale-registry-entry-instead-o.patch
++Patch113: 0013-tee-qseecom-require-CAP_SYS_ADMIN-to-open-the-privil.patch
++Patch114: 0014-firmware-qcom-scm-verify-the-image-really-is-TZ-memo.patch
++Patch115: 0015-firmware-qcom-scm-do-not-truncate-the-listener-id.patch
++Patch116: 0016-tee-qseecom-drop-the-references-the-core-took-before.patch
++Patch117: 0017-tee-qseecom-only-free-a-listener-once-TZ-has-let-go-.patch
++Patch118: 0018-tee-qseecom-refuse-an-invoke-that-cannot-be-staged-r.patch
++Patch119: 0019-tee-qseecom-unregister-the-device-whose-registration.patch
++Patch120: 0020-tee-qseecom-say-why-qcom_mdt_load-is-not-the-missing.patch
++Patch121: 0021-Documentation-tee-say-what-the-copy-through-guarante.patch
++Patch122: 0022-tee-qseecom-describe-the-two-struct-members-kernel-d.patch
++Patch123: 0023-tee-qseecom-record-that-the-image-layout-was-tested-.patch
++Patch124: 0024-tee-qseecom-unload-an-application-that-could-not-be-.patch
++Patch125: 0025-tee-qseecom-do-not-let-a-session-outlive-the-applica.patch
++Patch126: 0026-tee-qseecom-use-the-facilities-the-kernel-already-ha.patch
++Patch127: 0027-tee-qseecom-do-not-sleep-inside-the-supplicant-s-wai.patch
++Patch128: 0028-tee-qseecom-allow-only-one-supplicant-at-a-time.patch
++Patch129: 0029-tee-qseecom-refuse-an-answer-to-a-request-that-has-m.patch
++Patch130: 0030-firmware-qcom-scm-answer-a-listener-before-abandonin.patch
++Patch131: 0031-tee-qseecom-allocate-through-the-core-s-dynamic-shm-.patch
++Patch132: 0032-Documentation-tee-the-supplicant-s-blast-radius-and-.patch
++Patch133: 0033-MAINTAINERS-add-the-Qualcomm-QSEECOM-TEE-driver.patch
++Patch134: 0034-soc-qcom-mdt_loader-assemble-an-image-as-one-contigu.patch
++Patch135: 0035-tee-qseecom-load-the-image-from-firmware-not-from-us.patch
++Patch136: 0036-tee-qseecom-drop-every-parameter-s-reference-before-.patch
++Patch137: 0037-tee-qseecom-allow-one-receiver-not-one-opener-on-the.patch
++Patch138: 0038-tee-qseecom-bind-a-supplicant-s-answer-to-the-reques.patch
++Patch139: 0039-tee-qseecom-keep-at-most-one-registry-entry-per-appl.patch
++Patch140: 0040-firmware-qcom-scm-report-the-qseecom-paths-that-leav.patch
++Patch141: 0041-Documentation-tee-what-qseecom-does-not-report-back.patch
++Patch142: 0042-tee-qseecom-reference-count-applications-instead-of-.patch
++Patch143: 0043-tee-qseecom-say-why-this-driver-exists-alongside-QTE.patch
++Patch144: 0044-tee-qseecom-restate-why-this-driver-exists-as-a-case.patch
++Patch145: 0045-Documentation-fixes.patch
++Patch146: 0046-firmware-qcom-scm-sort-qseecom-declarations-in-rever.patch
++Patch147: 0047-firmware-qcom-scm-keep-TZ-memory-below-4-GiB-for-QSE.patch
++Patch148: 0048-firmware-qcom-scm-accept-single-file-images-in-qseec.patch
++Patch149: 0049-tee-qseecom-load-single-file-application-images.patch
++Patch150: 0050-dt-bindings-input-add-Goodix-fingerprint-sensor.patch
++Patch151: 0051-input-misc-add-Goodix-SPI-fingerprint-sensor-driver.patch
++Patch152: 0052-Documentation-input-document-the-Goodix-SPI-fingerpr.patch
++Patch153: 0053-tee-qseecom-let-the-freezer-through-a-wait-on-the-su.patch
++Patch154: 0054-input-misc-goodix_fp_spi-report-the-in-display-senso.patch
++Patch155: 0055-Input-rmi4-i2c-keep-power-over-suspend-for-a-wakeup-.patch
++Patch156: 0056-arm64-dts-qcom-sdm845-oneplus-fajita-add-the-Goodix-.patch
++Patch157: 0057-arm64-configs-sdm845-enable-TEE_QSEECOM-and-INPUT_GO.patch
++Patch158: 0058-nfc-nxp-nci-report-MIFARE-Classic-targets-and-enable.patch
++Patch159: 0059-nfc-nxp-nci-fix-self-deadlock-in-nxp_nci_remove.patch
++Patch160: 0060-Input-goodix_fp_spi-do-not-arm-the-finger-IRQ-for-wa.patch
++Patch161: 0061-nfc-nci-nxp-tag-cmd.patch
++Patch162: 0062-nfc-nci-ndef-type4-listen.patch
+ 
+ ExclusiveArch: aarch64
+ 
+@@ -358,6 +421,16 @@
+ %modules_dir/build
+ 
+ %changelog
++* Tue Dec 22 2026 Anton Palgunov <toxblh@gmail.com> 7.1.0-alt1.rc1.op6t2
++- local test build for OnePlus 6T (fajita):
++  + imx371/imx376/imx519 camera fixes
++  + sdm845-oneplus: qcom,cvd-v2.3 for q6voice
++  + QSEECOM TEE driver (wrobelda/linux qcom-qseecom-tee) and
++    Goodix SPI fingerprint driver (wrobelda/linux goodix-fp-spi),
++    Henry Hiles' freezable listener, touch area and rmi4 wake patches,
++    fajita fingerprint DT node, TEE_QSEECOM=m, INPUT_GOODIX_FP_SPI=m
++  + nxp-nci: report MIFARE Classic, ISO 15693 polling, remove() deadlock fix, TAG-CMD and NDEF Type 4
++
+ * Wed Sep 30 2026 Vasiliy Doylov <neko@altlinux.org> 7.1.0-alt1.rc1
+ - Add USB OTG for oneplus-enchilada and oneplus-fajita
+ 

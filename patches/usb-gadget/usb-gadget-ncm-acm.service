@@ -1,0 +1,13 @@
+[Unit]
+Description=USB gadget NCM (172.16.42.1) + ACM serial console
+After=sys-kernel-config.mount
+Wants=serial-getty@ttyGS0.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/usb-gadget-setup start
+ExecStop=/usr/local/sbin/usb-gadget-setup stop
+
+[Install]
+WantedBy=usb-gadget.target

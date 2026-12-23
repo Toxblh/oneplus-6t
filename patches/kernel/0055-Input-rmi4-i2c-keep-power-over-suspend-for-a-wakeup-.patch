@@ -1,0 +1,52 @@
+From 40a2648c39a6d7b958b9d5575b723dff425a63d5 Mon Sep 17 00:00:00 2001
+From: Henry Hiles <henry@henryhiles.com>
+Date: Tue, 22 Dec 2026 14:05:28 +0000
+Subject: [PATCH 55/57] Input: rmi4 - i2c: keep power over suspend for a wakeup
+ source
+
+The touchscreen, as a wakeup source, keeps its power over suspend, so a
+finger on the in-display sensor can wake the phone.
+
+From https://git.federated.nexus/Henry-Hiles/nixos
+clients/quadphone/fingerprint/rmi4-i2c-wake-power.patch (commit dca96c8a15a4).
+---
+ drivers/input/rmi4/rmi_i2c.c | 18 +++++++++++-------
+ 1 file changed, 11 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/input/rmi4/rmi_i2c.c b/drivers/input/rmi4/rmi_i2c.c
+index 3c0c5fd44..27724db2a 100644
+--- a/drivers/input/rmi4/rmi_i2c.c
++++ b/drivers/input/rmi4/rmi_i2c.c
+@@ -297,8 +297,10 @@ static int rmi_i2c_suspend(struct device *dev)
+ 	if (ret)
+ 		dev_warn(dev, "Failed to resume device: %d\n", ret);
+ 
+-	regulator_bulk_disable(ARRAY_SIZE(rmi_i2c->supplies),
+-			       rmi_i2c->supplies);
++	/* A device left to wake the system needs its power to sense a touch */
++	if (!device_may_wakeup(dev))
++		regulator_bulk_disable(ARRAY_SIZE(rmi_i2c->supplies),
++				       rmi_i2c->supplies);
+ 
+ 	return ret;
+ }
+@@ -309,12 +311,14 @@ static int rmi_i2c_resume(struct device *dev)
+ 	struct rmi_i2c_xport *rmi_i2c = i2c_get_clientdata(client);
+ 	int ret;
+ 
+-	ret = regulator_bulk_enable(ARRAY_SIZE(rmi_i2c->supplies),
+-				    rmi_i2c->supplies);
+-	if (ret)
+-		return ret;
++	if (!device_may_wakeup(dev)) {
++		ret = regulator_bulk_enable(ARRAY_SIZE(rmi_i2c->supplies),
++					    rmi_i2c->supplies);
++		if (ret)
++			return ret;
+ 
+-	msleep(rmi_i2c->startup_delay);
++		msleep(rmi_i2c->startup_delay);
++	}
+ 
+ 	ret = rmi_driver_resume(rmi_i2c->xport.rmi_dev, true);
+ 	if (ret)

@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+# личное: на снимке лицо
+/camera-ppp-samples/front-imx371-preview.png
+# таблицы ключей карт: ждёт решения, публиковать ли
+/nfc-reader/

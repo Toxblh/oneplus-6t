@@ -1,0 +1,12 @@
+[Unit]
+Description=Double-tap-to-wake (touchscreen double tap -> KEY_WAKEUP)
+After=systemd-udevd.service
+
+[Service]
+ExecStart=/usr/local/bin/dt2w
+Restart=on-failure
+RestartSec=5
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

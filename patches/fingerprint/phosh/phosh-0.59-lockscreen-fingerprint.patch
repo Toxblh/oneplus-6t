@@ -1,0 +1,359 @@
+diff --git a/src/lockscreen.c b/src/lockscreen.c
+index ced5d2d..75c4d06 100644
+--- a/src/lockscreen.c
++++ b/src/lockscreen.c
+@@ -40,6 +40,10 @@
+ 
+ #define LOCKSCREEN_SMALL_DISPLAY 700
+ 
++/* Failed fingerprint matches per lock before only the PIN is offered */
++#define LOCKSCREEN_FP_MAX_FAILURES 5
++#define FPRINT_BUS_NAME "net.reactivated.Fprint"
++
+ /**
+  * PhoshLockscreen:
+  *
+@@ -128,6 +132,15 @@ typedef struct {
+   char *active;              /* opaque handle to the active call */
+ 
+   PhoshLockscreenBg *background;
++
++  /* fingerprint, through fprintd: verify while the keypad isn't shown */
++  GDBusProxy        *fp_device;     /* NULL once disposed */
++  gboolean           fp_disposed;
++  gboolean           fp_claimed;
++  gboolean           fp_verifying;  /* VerifyStart sent, VerifyStop not yet */
++  gboolean           fp_busy;       /* a Verify call is in flight */
++  gboolean           fp_reclaimed;
++  guint              fp_failures;
+ } PhoshLockscreenPrivate;
+ 
+ G_DEFINE_TYPE_WITH_PRIVATE (PhoshLockscreen, phosh_lockscreen, PHOSH_TYPE_LAYER_SURFACE)
+@@ -400,6 +413,242 @@ focus_pin_entry (PhoshLockscreen *self, gboolean enable_osk)
+ }
+ 
+ 
++/*
++ * Fingerprint unlock. fprintd is asked directly (as the polkit-authorized
++ * active session) rather than through PAM, so the PIN path and its PAM stack
++ * stay exactly as they are: no sensor, no fprintd, no enrolled finger or any
++ * D-Bus error only means there's no fingerprint unlock. Everything is async.
++ * A sensor that needs the screen to light it (the OnePlus 6T's) is lit by a
++ * separate overlay watching the same fprintd device.
++ */
++static void fp_update (PhoshLockscreen *self);
++static void on_fp_verify_call_done (GObject *source_object, GAsyncResult *res, gpointer user_data);
++
++
++static void
++fp_call (PhoshLockscreen *self, gboolean start)
++{
++  PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
++
++  priv->fp_verifying = start;
++  priv->fp_busy = TRUE;
++  g_dbus_proxy_call (priv->fp_device,
++                     start ? "VerifyStart" : "VerifyStop",
++                     start ? g_variant_new ("(s)", "any") : NULL,
++                     G_DBUS_CALL_FLAGS_NONE, -1, NULL,
++                     on_fp_verify_call_done, g_object_ref (self));
++}
++
++static void
++fp_release (GDBusProxy *device, gboolean verifying)
++{
++  /* Fire and forget: fprintd orders the calls, and nothing waits on them */
++  if (verifying)
++    g_dbus_proxy_call (device, "VerifyStop", NULL, G_DBUS_CALL_FLAGS_NONE, -1, NULL, NULL, NULL);
++  g_dbus_proxy_call (device, "Release", NULL, G_DBUS_CALL_FLAGS_NONE, -1, NULL, NULL, NULL);
++}
++
++
++static void
++on_fp_verify_call_done (GObject *source_object, GAsyncResult *res, gpointer user_data)
++{
++  g_autoptr (PhoshLockscreen) self = PHOSH_LOCKSCREEN (user_data);
++  PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
++  g_autoptr (GVariant) ret = NULL;
++  g_autoptr (GError) err = NULL;
++
++  ret = g_dbus_proxy_call_finish (G_DBUS_PROXY (source_object), res, &err);
++  priv->fp_busy = FALSE;
++  if (priv->fp_disposed)
++    return;
++  if (err) {
++    g_debug ("Fingerprint: %s", err->message);
++    if (priv->fp_verifying) {
++      /* VerifyStart failed, e.g. no enrolled fingers: no sensor for this lock */
++      priv->fp_verifying = FALSE;
++      priv->fp_failures = LOCKSCREEN_FP_MAX_FAILURES;
++      return;
++    }
++  }
++  fp_update (self);
++}
++
++
++static void
++fp_update (PhoshLockscreen *self)
++{
++  PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
++  gboolean want;
++
++  if (!priv->fp_device || !priv->fp_claimed || priv->fp_busy)
++    return;
++
++  /*
++   * Not on the keypad page, nor with a call on screen: the spot lighting the
++   * sensor would sit over the keypad's or the call's buttons
++   */
++  want = priv->require_unlock &&
++    priv->fp_failures < LOCKSCREEN_FP_MAX_FAILURES &&
++    priv->active == NULL &&
++    hdy_deck_get_visible_child (priv->deck) == priv->box_info &&
++    phosh_lockscreen_get_page (self) != PHOSH_LOCKSCREEN_PAGE_UNLOCK;
++  if (want != priv->fp_verifying)
++    fp_call (self, want);
++}
++
++
++static void
++on_fp_signal (PhoshLockscreen *self,
++              const char      *sender_name,
++              const char      *signal_name,
++              GVariant        *parameters,
++              GDBusProxy      *device)
++{
++  PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
++  const char *result;
++  gboolean done;
++
++  if (g_strcmp0 (signal_name, "VerifyStatus") != 0 ||
++      !g_variant_is_of_type (parameters, G_VARIANT_TYPE ("(sb)")))
++    return;
++
++  g_variant_get (parameters, "(&sb)", &result, &done);
++  g_debug ("Fingerprint: %s%s", result, done ? " (done)" : "");
++  if (!done)
++    return;
++
++  if (g_strcmp0 (result, "verify-match") == 0)
++    priv->fp_failures = LOCKSCREEN_FP_MAX_FAILURES;
++  else if (g_strcmp0 (result, "verify-no-match") == 0)
++    priv->fp_failures++;
++  else
++    priv->fp_failures = LOCKSCREEN_FP_MAX_FAILURES; /* disconnected, unknown error */
++
++  /*
++   * A finished verify has to be stopped before the next one; once stopped,
++   * fp_update() starts another if tries are left. VerifyStart's reply comes
++   * before its VerifyStatus, so no call is in flight here.
++   */
++  if (priv->fp_verifying && !priv->fp_busy)
++    fp_call (self, FALSE);
++
++  if (g_strcmp0 (result, "verify-match") == 0)
++    g_signal_emit (self, signals[LOCKSCREEN_UNLOCK], 0);
++}
++
++
++static void
++on_fp_properties_changed (PhoshLockscreen *self,
++                          GVariant        *changed,
++                          GStrv            invalidated,
++                          GDBusProxy      *device)
++{
++  gboolean present;
++
++  /* A finger on the sensor wakes a blanked screen, which has to light it */
++  if (!g_variant_lookup (changed, "finger-present", "b", &present))
++    return;
++  if (present)
++    g_signal_emit (self, signals[WAKEUP_OUTPUT], 0);
++  /* The backlight goes up for the sensor: only the spot is to look brighter */
++  phosh_shell_set_top_panel_hidden (phosh_shell_get_default (), present);
++}
++
++
++static void
++on_fp_claimed (GObject *source_object, GAsyncResult *res, gpointer user_data)
++{
++  g_autoptr (PhoshLockscreen) self = PHOSH_LOCKSCREEN (user_data);
++  PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
++  g_autoptr (GVariant) ret = NULL;
++  g_autoptr (GError) err = NULL;
++
++  ret = g_dbus_proxy_call_finish (G_DBUS_PROXY (source_object), res, &err);
++  if (err) {
++    g_autofree char *name = g_dbus_error_get_remote_error (err);
++
++    g_debug ("Fingerprint: can't claim the sensor: %s", err->message);
++    /* Still ours from a lock whose release didn't go through: once more */
++    if (!priv->fp_disposed && !priv->fp_reclaimed &&
++        g_strcmp0 (name, "net.reactivated.Fprint.Error.AlreadyInUse") == 0) {
++      priv->fp_reclaimed = TRUE;
++      fp_release (G_DBUS_PROXY (source_object), TRUE);
++      g_dbus_proxy_call (G_DBUS_PROXY (source_object), "Claim", g_variant_new ("(s)", ""),
++                         G_DBUS_CALL_FLAGS_NONE, -1, NULL, on_fp_claimed, g_object_ref (self));
++    }
++    return;
++  }
++  if (priv->fp_disposed) {
++    fp_release (G_DBUS_PROXY (source_object), FALSE);
++    return;
++  }
++  priv->fp_claimed = TRUE;
++  fp_update (self);
++}
++
++
++static void
++on_fp_device_proxy (GObject *source_object, GAsyncResult *res, gpointer user_data)
++{
++  g_autoptr (PhoshLockscreen) self = PHOSH_LOCKSCREEN (user_data);
++  PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
++  g_autoptr (GError) err = NULL;
++  GDBusProxy *device = g_dbus_proxy_new_for_bus_finish (res, &err);
++
++  if (!device || priv->fp_disposed) {
++    if (err)
++      g_debug ("Fingerprint: %s", err->message);
++    g_clear_object (&device);
++    return;
++  }
++  priv->fp_device = device;
++  g_signal_connect_object (device, "g-signal", G_CALLBACK (on_fp_signal), self, G_CONNECT_SWAPPED);
++  g_signal_connect_object (device, "g-properties-changed",
++                           G_CALLBACK (on_fp_properties_changed), self, G_CONNECT_SWAPPED);
++  /* "" is the caller's own user */
++  g_dbus_proxy_call (device, "Claim", g_variant_new ("(s)", ""), G_DBUS_CALL_FLAGS_NONE,
++                     -1, NULL, on_fp_claimed, g_object_ref (self));
++}
++
++
++static void
++on_fp_default_device (GObject *source_object, GAsyncResult *res, gpointer user_data)
++{
++  g_autoptr (PhoshLockscreen) self = PHOSH_LOCKSCREEN (user_data);
++  PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
++  g_autoptr (GVariant) ret = NULL;
++  g_autoptr (GError) err = NULL;
++  const char *path;
++
++  ret = g_dbus_connection_call_finish (G_DBUS_CONNECTION (source_object), res, &err);
++  if (!ret || priv->fp_disposed) {
++    /* No sensor, or no fprintd: PIN only, as without this */
++    if (err)
++      g_debug ("Fingerprint: %s", err->message);
++    return;
++  }
++  g_variant_get (ret, "(&o)", &path);
++  g_dbus_proxy_new_for_bus (G_BUS_TYPE_SYSTEM, G_DBUS_PROXY_FLAGS_NONE, NULL,
++                            FPRINT_BUS_NAME, path, "net.reactivated.Fprint.Device",
++                            NULL, on_fp_device_proxy, g_object_ref (self));
++}
++
++
++static void
++on_fp_system_bus (GObject *source_object, GAsyncResult *res, gpointer user_data)
++{
++  g_autoptr (PhoshLockscreen) self = PHOSH_LOCKSCREEN (user_data);
++  g_autoptr (GDBusConnection) bus = g_bus_get_finish (res, NULL);
++
++  if (!bus)
++    return;
++  g_dbus_connection_call (bus, FPRINT_BUS_NAME, "/net/reactivated/Fprint/Manager",
++                          "net.reactivated.Fprint.Manager", "GetDefaultDevice",
++                          NULL, G_VARIANT_TYPE ("(o)"), G_DBUS_CALL_FLAGS_NONE, -1, NULL,
++                          on_fp_default_device, g_object_ref (self));
++}
++
++
+ static void
+ on_auth_authenticate_ready (GObject *source_object, GAsyncResult *result, gpointer user_data)
+ {
+@@ -646,6 +895,7 @@ carousel_page_changed_cb (PhoshLockscreen *self,
+     clear_input (self, TRUE);
+   }
+ 
++  fp_update (self);
+   g_object_notify_by_pspec (G_OBJECT (self), props[PROP_PAGE]);
+ }
+ 
+@@ -740,6 +990,7 @@ on_deck_visible_child_changed (PhoshLockscreen *self, GParamSpec *pspec, HdyDeck
+ 
+   hdy_deck_set_can_swipe_forward (deck, swipe_forward);
+   hdy_deck_set_can_swipe_back (deck, swipe_back);
++  fp_update (self);
+ }
+ 
+ 
+@@ -996,6 +1247,8 @@ phosh_lockscreen_constructed (GObject *object)
+   on_info_reveal_child_changed (self);
+ 
+   phosh_lockscreen_add_background (self);
++
++  g_bus_get (G_BUS_TYPE_SYSTEM, NULL, on_fp_system_bus, g_object_ref (self));
+ }
+ 
+ static void
+@@ -1032,6 +1285,14 @@ phosh_lockscreen_dispose (GObject *object)
+ 
+   g_clear_pointer (&priv->background, phosh_cp_widget_destroy);
+ 
++  if (!priv->fp_disposed && priv->fp_device)
++    phosh_shell_set_top_panel_hidden (phosh_shell_get_default (), FALSE);
++  priv->fp_disposed = TRUE;
++  if (priv->fp_device && priv->fp_claimed)
++    fp_release (priv->fp_device, priv->fp_verifying);
++  priv->fp_claimed = FALSE;
++  g_clear_object (&priv->fp_device);
++
+   G_OBJECT_CLASS (phosh_lockscreen_parent_class)->dispose (object);
+ }
+ 
+diff --git a/src/shell-priv.h b/src/shell-priv.h
+index 177328b..fb2a279 100644
+--- a/src/shell-priv.h
++++ b/src/shell-priv.h
+@@ -108,6 +108,7 @@ void                 phosh_shell_set_state (PhoshShell *self, PhoshShellStateFla
+ gboolean             phosh_shell_get_show_splash (PhoshShell *self);
+ gboolean             phosh_shell_get_docked      (PhoshShell *self);
+ gboolean             phosh_shell_get_blanked     (PhoshShell *self);
++void                 phosh_shell_set_top_panel_hidden (PhoshShell *self, gboolean hidden);
+ gboolean             phosh_shell_activate_action (PhoshShell *self,
+                                                   const char *action,
+                                                   GVariant   *parameter);
+diff --git a/src/shell.c b/src/shell.c
+index 8224d60..1d3effd 100644
+--- a/src/shell.c
++++ b/src/shell.c
+@@ -2686,6 +2686,28 @@ phosh_shell_get_state (PhoshShell *self)
+ }
+ 
+ 
++/**
++ * phosh_shell_set_top_panel_hidden:
++ * @self: The shell
++ * @hidden: Whether to hide the top panel
++ *
++ * Make the top panel fully transparent, keeping its place. On the lock
++ * screen it's above any other overlay, so nothing else can cover it.
++ */
++void
++phosh_shell_set_top_panel_hidden (PhoshShell *self, gboolean hidden)
++{
++  PhoshShellPrivate *priv;
++
++  g_return_if_fail (PHOSH_IS_SHELL (self));
++  priv = phosh_shell_get_instance_private (self);
++
++  if (priv->top_panel == NULL)
++    return;
++
++  phosh_layer_surface_set_alpha (PHOSH_LAYER_SURFACE (priv->top_panel), hidden ? 0.0 : 1.0);
++}
++
+ /**
+  * phosh_shell_fold_top_panel:
+  * @self: The shell

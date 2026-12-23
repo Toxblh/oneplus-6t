@@ -1,0 +1,60 @@
+diff --git a/src/ipa/libipa/camera_sensor_helper.cpp b/src/ipa/libipa/camera_sensor_helper.cpp
+index c5c8a44..f9e5e8d 100644
+--- a/src/ipa/libipa/camera_sensor_helper.cpp
++++ b/src/ipa/libipa/camera_sensor_helper.cpp
+@@ -666,6 +666,36 @@ public:
+ };
+ REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperImx355, "imx355")
+ 
++/*
++ * OnePlus 6/6T sensors. Gain model from the OnePlus CamX sensor libraries
++ * (com.qti.sensor.imx371/imx376k/imx519.so: real = 1024 / (1024 - code),
++ * code clamped to 960 = 16x), same as Qualcomm's reference imx376/imx519
++ * drivers. Black level 0x40 at 10 bits, confirmed on dark raw frames.
++ */
++class CameraSensorHelperImx371 : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperImx371()
++	{
++		blackLevel_ = 4096;
++		gain_ = AnalogueGainLinear{ 0, 1024, -1, 1024 };
++		exposureMargin_ = 10;
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperImx371, "imx371")
++
++class CameraSensorHelperImx376 : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperImx376()
++	{
++		blackLevel_ = 4096;
++		gain_ = AnalogueGainLinear{ 0, 1024, -1, 1024 };
++		exposureMargin_ = 10;
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperImx376, "imx376")
++
+ class CameraSensorHelperImx415 : public CameraSensorHelper
+ {
+ public:
+@@ -737,6 +767,18 @@ public:
+ REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperImx678, "imx662", "imx675",
+ 			      "imx678", "imx832")
+ 
++class CameraSensorHelperImx519 : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperImx519()
++	{
++		blackLevel_ = 4096;
++		gain_ = AnalogueGainLinear{ 0, 1024, -1, 1024 };
++		exposureMargin_ = 32;
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperImx519, "imx519")
++
+ class CameraSensorHelperImx708 : public CameraSensorHelper
+ {
+ public:

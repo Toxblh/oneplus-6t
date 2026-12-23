@@ -1,0 +1,49 @@
+From a5f893070ba8b60c1d61664b87b9ccbdd7ed78cc Mon Sep 17 00:00:00 2001
+From: Henry Hiles <henry@henryhiles.com>
+Date: Tue, 22 Dec 2026 14:05:27 +0000
+Subject: [PATCH 53/57] tee: qseecom: let the freezer through a wait on the
+ supplicant
+
+An app call waiting on the supplicant lets the freezer through, so
+suspending in the middle of one does not stall for 20 s.
+
+From https://git.federated.nexus/Henry-Hiles/nixos
+clients/quadphone/fingerprint/qseecom-tee-freezable-listener.patch (commit 5a39a471bc34).
+---
+ drivers/tee/qseecom/core.c | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/tee/qseecom/core.c b/drivers/tee/qseecom/core.c
+index da6ac5fd6..44a7bc5b5 100644
+--- a/drivers/tee/qseecom/core.c
++++ b/drivers/tee/qseecom/core.c
+@@ -35,6 +35,7 @@
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/platform_device.h>
++#include <linux/sched.h>
+ #include <linux/sizes.h>
+ #include <linux/slab.h>
+ #include <linux/string.h>
+@@ -1047,9 +1048,19 @@ static int qseecom_tee_listener_service(struct qcom_scm_qseecom_listener *scm)
+ 	 * secure world; abandoning the exchange on a signal would leave TZ
+ 	 * waiting for an answer that is never coming, which is exactly the
+ 	 * state that wedges the machine.
++	 *
++	 * But freezable: suspend freezes the supplicant, and maybe before it
++	 * answers, so a waiter the freezer couldn't take would hold up suspend
++	 * until the timeout, and fail the exchange. Frozen, it waits out the
++	 * suspend with the supplicant, and the timeout only counts time awake.
++	 * The call lock is held, so it's the unsafe kind: nothing that suspends
++	 * or resumes the system calls into QSEECOM.
+ 	 */
+-	left = wait_event_timeout(supp->wq, READ_ONCE(supp->answered),
+-				  QSEECOM_TEE_SUPP_TIMEOUT);
++	left = ___wait_event(supp->wq,
++			     ___wait_cond_timeout(READ_ONCE(supp->answered)),
++			     TASK_UNINTERRUPTIBLE | TASK_FREEZABLE_UNSAFE, 0,
++			     QSEECOM_TEE_SUPP_TIMEOUT,
++			     __ret = schedule_timeout(__ret));
+ 
+ 	scoped_guard(mutex, &supp->mutex) {
+ 		status = left ? supp->status : QSEECOM_LISTENER_FAILURE;

@@ -1,0 +1,9 @@
+# Заводской MAC Wi-Fi OnePlus 6T: persist/wlan_mac.bin, Intf0MacAddress.
+# ath10k_snoc его не знает (нет local-mac-address в DT) и берёт случайный.
+# Перегенерировать: см. README.md.
+[Match]
+Driver=ath10k_snoc
+Property=DEVTYPE=wlan
+
+[Link]
+MACAddress=02:00:00:00:00:01

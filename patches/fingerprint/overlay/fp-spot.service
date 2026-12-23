@@ -1,0 +1,15 @@
+# ~/.config/systemd/user/fp-spot.service (or /etc/systemd/user/)
+[Unit]
+Description=Green spot over the in-display fingerprint sensor while fprintd wants a finger
+PartOf=graphical-session.target
+After=graphical-session.target mobi.phosh.Shell.service
+
+[Service]
+ExecStart=/usr/local/bin/fp-spot
+# FP_SPOT="x y radius", panel pixels (DT: x-origin 431, y-origin 1953, 200x200)
+#Environment=FP_SPOT=531 2053 100
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target

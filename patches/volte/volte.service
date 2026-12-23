@@ -1,0 +1,14 @@
+# The modem's IMS stack asks 81voltd for its ims connection; this keeps the
+# netdev of that connection up. Needs the setup of README.md (EFS in files, ROW MBN).
+[Unit]
+Description=Keep the VoLTE (ims) network interface up
+After=ModemManager.service 81voltd.service
+Wants=81voltd.service
+
+[Service]
+ExecStart=/usr/local/bin/volte.sh watch
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

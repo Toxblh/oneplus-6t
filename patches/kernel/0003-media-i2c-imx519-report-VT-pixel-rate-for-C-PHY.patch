@@ -1,0 +1,19 @@
+diff --git a/drivers/media/i2c/imx519.c b/drivers/media/i2c/imx519.c
+index 4834d68..79cb7a0 100644
+--- a/drivers/media/i2c/imx519.c
++++ b/drivers/media/i2c/imx519.c
+@@ -103,7 +103,13 @@
+  * C-PHY: 3 trios * 500.4 MHz * 2.28 bits/symbol * 16/7 / 10 bpp ≈ 1143.77 Mpix/s
+  */
+ #define IMX519_PIXEL_RATE_DPHY		592000000LL
+-#define IMX519_PIXEL_RATE_CPHY		1143770000LL
++/*
++ * VT pixel clock for the C-PHY PLL setup: 24 MHz / 4 * 343 / 6 * 2 = 686 MHz.
++ * 1143.77 MHz is CamX's outputPixelClock of a 50 fps mode, not the pixel
++ * array clock; with it the reported frame time was 1.67x too short (measured
++ * 11.37 fps for 16896 x 3572 = 686 MHz).
++ */
++#define IMX519_PIXEL_RATE_CPHY		686000000LL
+ 
+ /*
+  * Internal total pixel clock used for frame-length timing math.

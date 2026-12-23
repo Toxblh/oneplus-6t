@@ -1,0 +1,175 @@
+Subject: [PATCH] Input: rmi4 - f12: wake the system on a double tap only
+
+A touchscreen left as a wakeup source wakes the system on any touch. Use the
+sensor's own gesture detection while suspended (control 20, byte 2, bit 1) and
+report KEY_WAKEUP when data 4 says it saw a double tap (0x03).
+
+Register use as in OnePlus synaptics_driver_s3320.c (S3706). Tested on: see
+patches/dt2w/README.md.
+---
+--- a/drivers/input/rmi4/rmi_f12.c
++++ b/drivers/input/rmi4/rmi_f12.c
+@@ -4,6 +4,7 @@
+  */
+ #include <linux/input.h>
+ #include <linux/input/mt.h>
++#include <linux/pm_wakeup.h>
+ #include <linux/rmi.h>
+ #include "rmi_driver.h"
+ #include "rmi_2d_sensor.h"
+@@ -24,6 +25,12 @@
+ };
+ 
+ #define F12_DATA1_BYTES_PER_OBJ			8
++
++/* Control 20, byte 2: report recognised gestures only, no finger positions */
++#define F12_CTRL20_SIZE				3
++#define F12_CTRL20_GESTURE_ONLY			BIT(1)
++/* Data 4, byte 0: the recognised gesture */
++#define F12_GESTURE_DOUBLE_TAP			0x03
+ #define RMI_F12_QUERY_RESOLUTION		29
+ 
+ struct f12_data {
+@@ -31,6 +38,11 @@
+ 	struct rmi_2d_sensor_platform_data sensor_pdata;
+ 	bool has_dribble;
+ 
++	/* Addresses for the wakeup gesture, 0 if it is not supported */
++	u16 ctrl20_addr;
++	u16 data4_addr;
++	bool gesture_mode;
++
+ 	u16 data_addr;
+ 
+ 	struct rmi_register_descriptor query_reg_desc;
+@@ -253,6 +265,53 @@
+ 	sensor->attn_size += reg_desc->reg_size;
+ }
+ 
++static int rmi_f12_set_gesture_mode(struct rmi_function *fn, bool enable)
++{
++	struct f12_data *f12 = dev_get_drvdata(&fn->dev);
++	u8 buf[F12_CTRL20_SIZE];
++	int ret;
++
++	ret = rmi_read_block(fn->rmi_dev, f12->ctrl20_addr, buf, sizeof(buf));
++	if (ret)
++		return ret;
++
++	if (enable)
++		buf[2] |= F12_CTRL20_GESTURE_ONLY;
++	else
++		buf[2] &= ~F12_CTRL20_GESTURE_ONLY;
++
++	ret = rmi_write_block(fn->rmi_dev, f12->ctrl20_addr, buf, sizeof(buf));
++	if (ret)
++		return ret;
++
++	f12->gesture_mode = enable;
++	return 0;
++}
++
++static void rmi_f12_report_gesture(struct rmi_function *fn)
++{
++	struct f12_data *f12 = dev_get_drvdata(&fn->dev);
++	struct input_dev *input = f12->sensor.input;
++	u8 gesture;
++	int ret;
++
++	ret = rmi_read(fn->rmi_dev, f12->data4_addr, &gesture);
++	if (ret) {
++		dev_err(&fn->dev, "Failed to read the gesture: %d\n", ret);
++		return;
++	}
++
++	dev_dbg(&fn->dev, "gesture %#04x\n", gesture);
++	if (gesture != F12_GESTURE_DOUBLE_TAP)
++		return;
++
++	pm_wakeup_event(fn->rmi_dev->xport->dev, 0);
++	input_report_key(input, KEY_WAKEUP, 1);
++	input_sync(input);
++	input_report_key(input, KEY_WAKEUP, 0);
++	input_sync(input);
++}
++
+ static irqreturn_t rmi_f12_attention(int irq, void *ctx)
+ {
+ 	int retval;
+@@ -263,6 +322,11 @@
+ 	struct rmi_2d_sensor *sensor = &f12->sensor;
+ 	int valid_bytes = sensor->pkt_size;
+ 
++	if (f12->gesture_mode) {
++		rmi_f12_report_gesture(fn);
++		return IRQ_HANDLED;
++	}
++
+ 	if (drvdata->attn_data.data) {
+ 		if (sensor->attn_size > drvdata->attn_data.size)
+ 			valid_bytes = drvdata->attn_data.size;
+@@ -515,6 +579,17 @@
+ 	if (ret)
+ 		return ret;
+ 
++	item = rmi_get_register_desc_item(&f12->control_reg_desc, 20);
++	if (item && item->reg_size >= F12_CTRL20_SIZE &&
++	    rmi_get_register_desc_item(&f12->data_reg_desc, 4)) {
++		f12->ctrl20_addr = fn->fd.control_base_addr +
++			rmi_register_desc_calc_reg_offset(&f12->control_reg_desc, 20);
++		f12->data4_addr = fn->fd.data_base_addr +
++			rmi_register_desc_calc_reg_offset(&f12->data_reg_desc, 4);
++		dev_dbg(&fn->dev, "wakeup gesture: control 20 at %#06x, data 4 at %#06x\n",
++			f12->ctrl20_addr, f12->data4_addr);
++	}
++
+ 	/*
+ 	 * Figure out what data is contained in the data registers. HID devices
+ 	 * may have registers defined, but their data is not reported in the
+@@ -625,9 +700,39 @@
+ 	if (ret)
+ 		return ret;
+ 
++	if (f12->ctrl20_addr && sensor->input)
++		input_set_capability(sensor->input, EV_KEY, KEY_WAKEUP);
++
+ 	return 0;
+ }
+ 
++/*
++ * A sensor that may wake the system is left with its own double tap detection
++ * on, otherwise any touch, in a pocket too, would wake it.
++ */
++static int rmi_f12_suspend(struct rmi_function *fn)
++{
++	struct f12_data *f12 = dev_get_drvdata(&fn->dev);
++	int ret;
++
++	if (!f12->ctrl20_addr || !f12->sensor.input ||
++	    !device_may_wakeup(fn->rmi_dev->xport->dev))
++		return 0;
++
++	ret = rmi_f12_set_gesture_mode(fn, true);
++	if (ret)
++		dev_warn(&fn->dev, "Failed to enable the wakeup gesture: %d\n", ret);
++
++	return 0;
++}
++
++static int rmi_f12_resume(struct rmi_function *fn)
++{
++	struct f12_data *f12 = dev_get_drvdata(&fn->dev);
++
++	return f12->gesture_mode ? rmi_f12_set_gesture_mode(fn, false) : 0;
++}
++
+ struct rmi_function_handler rmi_f12_handler = {
+ 	.driver = {
+ 		.name = "rmi4_f12",
+@@ -636,4 +741,6 @@
+ 	.probe = rmi_f12_probe,
+ 	.config = rmi_f12_config,
+ 	.attention = rmi_f12_attention,
++	.suspend = rmi_f12_suspend,
++	.resume = rmi_f12_resume,
+ };

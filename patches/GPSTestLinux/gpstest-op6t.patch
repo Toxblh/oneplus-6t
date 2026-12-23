@@ -1,0 +1,300 @@
+diff --git a/README.md b/README.md
+index c223b9d..61bb522 100644
+--- a/README.md
++++ b/README.md
+@@ -40,7 +40,7 @@ gpstest-linux --dump-nmea | gpstest-linux --device /dev/stdin
+ gpstest-linux --dump-nmea > /tmp/track.nmea                # поток для gpsd и других программ
+ ```
+ 
+-Источник выбирается сам: gpsd, gnss-share, ModemManager, `/dev/gnss*`, GeoClue. Изменить: «Настройки», «Приёмник».
++Источник выбирается сам: gpsd, gnss-share, ModemManager, `/dev/gnss*`. GeoClue (позиция по сети, без спутников) только вручную: «Настройки», «Приёмник».
+ 
+ ## Устройство
+ 
+diff --git a/data/io.github.toxblh.GPSTestLinux.desktop.in b/data/io.github.toxblh.GPSTestLinux.desktop.in
+index c0f8b1e..4bd4f3b 100644
+--- a/data/io.github.toxblh.GPSTestLinux.desktop.in
++++ b/data/io.github.toxblh.GPSTestLinux.desktop.in
+@@ -1,7 +1,7 @@
+ [Desktop Entry]
+ Name=GPS Test
+ Comment=Satellites, position, compass, speed and time from the GNSS receiver
+-Exec=gpstest-linux
++Exec=@bindir@/gpstest-linux
+ Icon=io.github.toxblh.GPSTestLinux
+ Terminal=false
+ Type=Application
+diff --git a/data/meson.build b/data/meson.build
+index bb1c381..e9cd5e4 100644
+--- a/data/meson.build
++++ b/data/meson.build
+@@ -7,8 +7,11 @@ schemas = gnome.compile_schemas(build_by_default: true, depend_files: files(app_
+ install_data('icons' / app_id + '.svg', install_dir: datadir / 'icons/hicolor/scalable/apps')
+ install_data('icons' / app_id + '-symbolic.svg', install_dir: datadir / 'icons/hicolor/symbolic/apps')
+ 
++# an absolute Exec: the session's PATH may lack the prefix (~/.local/bin), and phosh then hides the entry
++desktop_in = configure_file(input: app_id + '.desktop.in', output: app_id + '.desktop.in',
++  configuration: {'bindir': get_option('prefix') / get_option('bindir')})
+ desktop = i18n.merge_file(
+-  input: app_id + '.desktop.in',
++  input: desktop_in,
+   output: app_id + '.desktop',
+   type: 'desktop',
+   po_dir: '../po',
+diff --git a/docs/BEHAVIOUR.md b/docs/BEHAVIOUR.md
+index 6a3ae59..94ddaa4 100644
+--- a/docs/BEHAVIOUR.md
++++ b/docs/BEHAVIOUR.md
+@@ -39,5 +39,5 @@
+ | gnss-share | NMEA, `/var/run/gnss-share.sock` | |
+ | ModemManager | `Location.Setup` (NMEA + raw), `GetLocation` раз в секунду | При выходе прежний режим возвращается синхронным вызовом: сообщения клиента, который сразу отключился, шина теряет |
+ | /dev/gnss*, файл | NMEA | |
+-| GeoClue | `Client`, `Location` | Без спутников, поэтому последний |
++| GeoClue | `Client`, `Location` | Позиция по сотам и Wi-Fi без спутников: в автоматический выбор не входит, только вручную |
+ | Компас | iio-sensor-proxy, иначе IIO `in_magn_*` и `in_accel_*` | Компенсация наклона, калибровка смещения на ходу |
+diff --git a/meson.build b/meson.build
+index b9ab886..50a0841 100644
+--- a/meson.build
++++ b/meson.build
+@@ -29,6 +29,14 @@ json = dependency('json-glib-1.0', version: '>= 1.6')
+ libm = cc.find_library('m', required: false)
+ posix = meson.get_compiler('vala').find_library('posix')
+ core_deps = [glib, gio, gio_unix, json, libm, posix]
++# Qualcomm Sensor Core: the only way to the magnetometer on sdm845 phones such as the OnePlus 6T.
++ssc = dependency('libssc', required: false)
++if ssc.found()
++  core_deps += ssc
++  add_project_arguments('-D', 'HAVE_SSC', language: 'vala')
++  # libssc.h (0.4.3) forgets this one header, the vapi only names libssc.h.
++  add_project_arguments('-include', 'libssc-sensor-magnetometer.h', language: 'c')
++endif
+ 
+ subdir('data')
+ subdir('src')
+diff --git a/po/ru.po b/po/ru.po
+index 1cc266c..43009b6 100644
+--- a/po/ru.po
++++ b/po/ru.po
+@@ -999,8 +999,8 @@ msgid "Single Line"
+ msgstr "В одну строку"
+ 
+ #: src/ui/settings-pages.vala:218
+-msgid "Automatic tries gpsd, gnss-share, ModemManager, /dev/gnss and GeoClue in turn."
+-msgstr "Автоматически: по очереди gpsd, gnss-share, ModemManager, /dev/gnss и GeoClue."
++msgid "Automatic tries gpsd, gnss-share, ModemManager and /dev/gnss in turn. GeoClue, a network position with no satellites, only when chosen."
++msgstr "Автоматически: по очереди gpsd, gnss-share, ModemManager и /dev/gnss. GeoClue, позиция по сети без спутников, только если выбрать его вручную."
+ 
+ #: src/ui/settings-pages.vala:219
+ msgid "Source"
+diff --git a/src/sources/compass.vala b/src/sources/compass.vala
+index 8db1442..8850ca3 100644
+--- a/src/sources/compass.vala
++++ b/src/sources/compass.vala
+@@ -28,8 +28,14 @@ namespace GpsTest {
+         private uint timer = 0;
+         private IioMagnetometer? magnetometer = null;
+         private int generation = 0;
++#if HAVE_SSC
++        private SSC.SensorMagnetometer? ssc_magn = null;
++        private SSC.SensorAccelerometer? ssc_accel = null;
++        private SSC.SensorGyroscope? ssc_gyro = null;
++#endif
+ 
+-        /* 0 automatic, 1 iio-sensor-proxy, 2 magnetometer and accelerometer directly. */
++        /* 0 automatic, 1 iio-sensor-proxy, 2 magnetometer and accelerometer directly (IIO, then Qualcomm
++         * Sensor Core). */
+         public async void start (int sensor) {
+             stop ();
+             int mine = generation;
+@@ -51,9 +57,117 @@ namespace GpsTest {
+                     }
+                     return GLib.Source.CONTINUE;
+                 });
++                return;
++            }
++#if HAVE_SSC
++            yield start_ssc (mine);
++#endif
++        }
++
++#if HAVE_SSC
++        /* sdm845 phones keep every sensor behind the SLPI; libssc talks to it over QRTR. Its own SensorCompass
++         * needs a rotation vector the 6T firmware does not offer, so fuse the raw vectors like for IIO. */
++        private async void start_ssc (int mine) {
++            var fusion = new IioMagnetometer ();
++            double[] a = { 0, 0, 1 };
++            /* Heading kept by the gyroscope between magnetometer samples, pulled towards the magnetometer slowly:
++               the gyro is smooth and quick but drifts, the magnetometer is right on average but noisy. */
++            double kept = double.NAN;
++            int64 last = 0;
++            SSC.SensorAccelerometer? acc = null;
++            try {
++                acc = yield new SSC.SensorAccelerometer (null);
++                ask_rate (acc, 100);
++                /* m/s², z out of the screen: the same axes as IIO, the mount matrix the firmware reports is zero. */
++                acc.measurement.connect ((x, y, z) => { a = { x, y, z }; });
++                yield acc.open (null);
++            } catch (Error e) {
++                debug ("No SSC accelerometer: %s", e.message);
++                acc = null;
++            }
++            SSC.SensorMagnetometer? m = null;
++            try {
++                m = yield new SSC.SensorMagnetometer (null);
++                ask_rate (m, 100);
++                /* µT, the fusion wants gauss. */
++                m.measurement.connect ((x, y, z) => {
++                    double h = fusion.fuse ({ x / 100.0, y / 100.0, z / 100.0 }, a);
++                    if (h.is_nan () || mine != generation) {
++                        return;
++                    }
++                    if (ssc_gyro == null || kept.is_nan ()) {
++                        kept = h;
++                        push (h, fusion.quality);
++                        return;
++                    }
++                    // ponytail: fixed gain, tau about 0.5 s at 100 Hz; make it adaptive (Kalman) if the needle lags or wanders
++                    kept = wrap360 (kept + MAG_PULL * Math.remainder (h - kept, 360));
++                });
++                yield m.open (null);
++            } catch (Error e) {
++                debug ("No SSC magnetometer: %s", e.message);
++                m = null;
++            }
++            if (mine != generation || m == null) {
++                if (m != null) {
++                    m.close.begin (null);
++                }
++                if (acc != null) {
++                    acc.close.begin (null);
++                }
++                return;
++            }
++            SSC.SensorGyroscope? gyro = null;
++            try {
++                gyro = yield new SSC.SensorGyroscope (null);
++                ask_rate (gyro, 120);
++                /* rad/s about the device axes, counter-clockwise positive: turning left about "up" lowers the heading. */
++                gyro.measurement.connect ((x, y, z) => {
++                    int64 now = get_monotonic_time ();
++                    double dt = (now - last) / 1e6;
++                    last = now;
++                    double an = Math.sqrt (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
++                    if (kept.is_nan () || dt <= 0 || dt > 0.1 || an < 1e-6 || mine != generation) {
++                        return;
++                    }
++                    double up = (a[0] * x + a[1] * y + a[2] * z) / an;
++                    kept = wrap360 (kept - up * dt / DEG);
++                    push (kept, fusion.quality);
++                });
++                yield gyro.open (null);
++            } catch (Error e) {
++                debug ("No SSC gyroscope: %s", e.message);
++                gyro = null;
+             }
++            if (mine != generation) {
++                if (gyro != null) {
++                    gyro.close.begin (null);
++                }
++                m.close.begin (null);
++                if (acc != null) {
++                    acc.close.begin (null);
++                }
++                return;
++            }
++            ssc_magn = m;
++            ssc_accel = acc;
++            ssc_gyro = gyro;
+         }
+ 
++        /* Share of the magnetometer's heading taken at each of its samples while the gyroscope keeps the needle. */
++        private const double MAG_PULL = 0.02;
++
++        /* libssc enables the sensor's first advertised rate, 10 Hz for the 6T's magnetometer. Newer libssc takes a
++         * request in the writable float "sample-rate" (it rounds down to an advertised one); older has a read-only
++         * string there, so look before setting. */
++        private static void ask_rate (SSC.Sensor s, float hz) {
++            unowned ParamSpec? p = s.get_class ().find_property ("sample-rate");
++            if (p != null && p.value_type == typeof (float) && (p.flags & ParamFlags.WRITABLE) != 0) {
++                s.set ("sample-rate", hz);
++            }
++        }
++#endif
++
+         public void start_simulation (bool frozen, double target = 155) {
+             stop ();
+             double t = 0;
+@@ -136,6 +250,20 @@ namespace GpsTest {
+                 orientation = null;
+             }
+             magnetometer = null;
++#if HAVE_SSC
++            if (ssc_magn != null) {
++                ssc_magn.close.begin (null);
++                ssc_magn = null;
++            }
++            if (ssc_gyro != null) {
++                ssc_gyro.close.begin (null);
++                ssc_gyro = null;
++            }
++            if (ssc_accel != null) {
++                ssc_accel.close.begin (null);
++                ssc_accel = null;
++            }
++#endif
+             angle = double.NAN;
+             accuracy = CompassAccuracy.UNKNOWN;
+         }
+@@ -251,6 +379,11 @@ namespace GpsTest {
+             if (accel != null && !vector (accel, "accel", accel_matrix, out a[0], out a[1], out a[2])) {
+                 a = { 0, 0, 1 };
+             }
++            return fuse (m, a);
++        }
++
++        /* Magnetic field in gauss and the accelerometer, both in device axes. */
++        public double fuse (double[] m, double[] a) {
+             double span = double.MAX;
+             for (int i = 0; i < 3; i++) {
+                 lo[i] = first ? m[i] : double.min (lo[i], m[i]);
+diff --git a/src/sources/manager.vala b/src/sources/manager.vala
+index 7d09280..e166f94 100644
+--- a/src/sources/manager.vala
++++ b/src/sources/manager.vala
+@@ -48,12 +48,11 @@ namespace GpsTest {
+             var gpsd = new GpsdSource (settings.get_string ("gpsd-host"), (uint16) settings.get_int ("gpsd-port"));
+             var share = new NmeaStreamSource ("/var/run/gnss-share.sock", "gnss-share");
+             var modem = new ModemManagerSource ();
+-            var clue = new GeoClueSource ();
+             switch (settings.get_string ("source")) {
+             case "gpsd": return { gpsd };
+             case "gnss-share": return { share };
+             case "modem-manager": return { modem };
+-            case "geoclue": return { clue };
++            case "geoclue": return { new GeoClueSource () };
+             case "simulator": return { new SimulatorSource () };
+             case "device":
+                 var p = settings.get_string ("device-path");
+@@ -67,8 +66,7 @@ namespace GpsTest {
+                     r += new NmeaStreamSource (p, p);
+                 }
+             }
+-            /* Last, since it reports a position but no satellites. */
+-            r += clue;
++            /* No GeoClue here: a GPS test must never show a cell or Wi-Fi position as if it were a fix. Pick it by hand. */
+             return r;
+         }
+ 
+diff --git a/src/ui/settings-pages.vala b/src/ui/settings-pages.vala
+index 3278829..4654762 100644
+--- a/src/ui/settings-pages.vala
++++ b/src/ui/settings-pages.vala
+@@ -215,7 +215,7 @@ namespace GpsTest {
+ 
+         public Adw.PreferencesGroup[] receiver () {
+             var g = group ();
+-            g.description = _("Automatic tries gpsd, gnss-share, ModemManager, /dev/gnss and GeoClue in turn.");
++            g.description = _("Automatic tries gpsd, gnss-share, ModemManager and /dev/gnss in turn. GeoClue, a network position with no satellites, only when chosen.");
+             text_choice (g, "source", _("Source"), { _("Automatic"), "gpsd", "gnss-share", "ModemManager", "GeoClue",
+                 _("Device or file"), _("Simulation") },
+                 { "auto", "gpsd", "gnss-share", "modem-manager", "geoclue", "device", "simulator" });

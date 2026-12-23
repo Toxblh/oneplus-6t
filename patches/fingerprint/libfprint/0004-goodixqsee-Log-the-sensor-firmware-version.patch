@@ -1,0 +1,27 @@
+From 12f44bac6b5c8376f881d81ee5cbd237a683e8c7 Mon Sep 17 00:00:00 2001
+From: oneplus-6t <none>
+Date: Tue, 22 Dec 2026 14:19:27 +0000
+Subject: [PATCH 4/4] goodixqsee: Log the sensor firmware version
+
+---
+ libfprint/drivers/goodixqsee/goodixqsee.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/libfprint/drivers/goodixqsee/goodixqsee.c b/libfprint/drivers/goodixqsee/goodixqsee.c
+index 8beaf94c..3a861c13 100644
+--- a/libfprint/drivers/goodixqsee/goodixqsee.c
++++ b/libfprint/drivers/goodixqsee/goodixqsee.c
+@@ -960,7 +960,9 @@ do_open (FpiDeviceGoodixQsee *self)
+   gf_args (self, 44);
+   rc = rc ? rc : gf (self, 1002, 1, 44);
+   gf_args (self, 632);
+-  gf (self, 1003, 7, 632);
++  if (!gf (self, 1003, 7, 632))
++    /* Firmware version string at +220, e.g. 02.01.02.00033 on the 6T */
++    g_message ("goodixqsee: sensor firmware %.32s", (char *) self->buf.va + 220);
+   gf_args (self, 240);
+   if (rc || (rc = gf (self, 1002, 2, 240)))
+     return result_error ("Sensor init: %d", rc);
+-- 
+2.50.1
+

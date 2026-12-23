@@ -1,0 +1,11 @@
+[Unit]
+Description=Put the modem on SIM slot 2 (OnePlus 6T)
+After=ModemManager.service
+Wants=ModemManager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/sim-slot2.sh
+
+[Install]
+WantedBy=multi-user.target
