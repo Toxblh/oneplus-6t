@@ -1,0 +1,110 @@
+From 1f28ca36516257ea8430b57330129292ac795b12 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Wed, 23 Dec 2026 17:51:32 +0000
+Subject: [PATCH] OnePlus 6T: white balance from the factory light points,
+ phase pixels of the IMX376
+
+The light estimate was mapped to the IMX258 by one LED photo of the front camera: red came out up to 1.6 times too strong, all
+three cameras were pink. Each sensor now has its own line of lights (A, D50, D75) from the CamX tuning.
+One blue sample in four of the IMX376 is a phase pixel, 16-30 % too bright: a mesh over the whole picture and twice the file size.
+---
+ src/camera.c         |  4 ++++
+ src/process-imx371.c |  1 +
+ src/process-imx376.c |  1 +
+ src/process-imx519.c |  1 +
+ src/process.c        | 17 ++++++++++-------
+ 5 files changed, 17 insertions(+), 7 deletions(-)
+
+diff --git a/src/camera.c b/src/camera.c
+index 7620881..a3ae663 100644
+--- a/src/camera.c
++++ b/src/camera.c
+@@ -141,6 +141,10 @@ static void unpack_rows(PppCamera *c, Buf *q, int y0, int y1)
+ 		if (c->bin == 1) {
+ 			const guint8 *s = row[0]; memcpy(row[0], q->raw + (size_t) (y + c->by) * c->rstride, n);
+ 			for (int x = 0; x < c->w; x += 4, s += 5) { const unsigned lo = s[4]; d[x] = s[0] | (lo & 3) << 14; d[x + 1] = s[1] | (lo >> 2 & 3) << 14; d[x + 2] = s[2] | (lo >> 4 & 3) << 14; d[x + 3] = s[3] | (lo >> 6) << 14; }
++			/* IMX376: one blue sample in four is a phase pixel under a green filter, up to a third too bright: a mesh all over
++			 * the picture. The blues beside it stand in. */
++			const int py = y - c->m->oy; if (c->m->eng == &ppp_imx376 && (py & 3) == 3) for (int x = py & 8 ? 9 : 5; x < c->w - 2; x += 8) {
++				const guint16 l = d[x - 2], r = d[x + 2]; const unsigned v = (((l & 255) << 2 | l >> 14) + ((r & 255) << 2 | r >> 14) + 1) >> 1; d[x] = v >> 2 | (v & 3) << 14; }
+ 		} else {
+ 			const int sy = 2 * (y + c->by); memcpy(row[0], q->raw + (size_t) sy * c->rstride, n); memcpy(row[1], q->raw + (size_t) (sy + 1) * c->rstride, n);
+ 			for (int x = 0; x < c->w; x += 2) { /* sensor columns 2(x+bx) .. +3 are one byte group */
+diff --git a/src/process-imx371.c b/src/process-imx371.c
+index c5e1ff2..eff5e04 100644
+--- a/src/process-imx371.c
++++ b/src/process-imx371.c
+@@ -7,5 +7,6 @@
+ #define OP_LSC_DAY CAL_IMX371_DAY
+ #define OP_M CAL_IMX371_M
+ #define OP_M_DAY CAL_IMX371_M_DAY
++#define OP_LIGHTS { { .894f, .382f }, { .540f, .591f }, { .444f, .783f } }   /* A, D50, D75: com.qti.tuned.oflim_imx371 0x21779c */
+ #define OP_ENGINE ppp_imx371
+ #include "process.c"
+diff --git a/src/process-imx376.c b/src/process-imx376.c
+index 31d94c5..6e0788a 100644
+--- a/src/process-imx376.c
++++ b/src/process-imx376.c
+@@ -7,5 +7,6 @@
+ #define OP_LSC_DAY CAL_IMX376_DAY
+ #define OP_M CAL_IMX376_M
+ #define OP_M_DAY CAL_IMX376_M_DAY
++#define OP_LIGHTS { { .832f, .326f }, { .545f, .524f }, { .449f, .674f } }   /* A, D50, D75: com.qti.tuned.semco_imx376k 0x1292da */
+ #define OP_ENGINE ppp_imx376
+ #include "process.c"
+diff --git a/src/process-imx519.c b/src/process-imx519.c
+index 5f86b09..8bbc62c 100644
+--- a/src/process-imx519.c
++++ b/src/process-imx519.c
+@@ -7,5 +7,6 @@
+ #define OP_LSC_DAY CAL_IMX519_DAY
+ #define OP_M CAL_IMX519_M
+ #define OP_M_DAY CAL_IMX519_M_DAY
++#define OP_LIGHTS { { .847f, .309f }, { .550f, .507f }, { .451f, .646f } }   /* A, D50, D75: com.qti.tuned.semco_imx519 0xda186e */
+ #define OP_ENGINE ppp_imx519
+ #include "process.c"
+diff --git a/src/process.c b/src/process.c
+index 7e3aa63..32c35f8 100644
+--- a/src/process.c
++++ b/src/process.c
+@@ -87,12 +87,12 @@ static const float OP_SHADE[4] = { 0, 0, 0, 0 };   /* the CamX tables are comple
+ #define SHADE_R2 1.f
+ #define MATRIX OP_M
+ #define MATRIX_DAY OP_M_DAY
+-/* Colour response against the IMX258, whose light line the estimate keeps: white ceiling under office LEDs (~4500 K) gave
+- * r/g .425, b/g .614 on the IMX371, where the IMX258 sees .67, .595. The rear sensors are taken to be alike (not measured). */
+-#define SEE_R .634f
+-#define SEE_B 1.03f
+-#define GAIN_R SEE_R
+-#define GAIN_B SEE_B
++/* Light estimates are in the sensor's own terms: its line of lights is OP_LIGHTS, from the CamX tuning. */
++#define SEE_R 1.f
++#define SEE_B 1.f
++#define GAIN_R 1.f
++#define GAIN_B 1.f
++#define LIGHTS OP_LIGHTS
+ #define LSC_WARM OP_LSC_WARM
+ #define LSC_DAY OP_LSC_DAY
+ #else
+@@ -126,6 +126,9 @@ static inline void noise_params(float gain, int wide, int plain, float *shot, fl
+ #define LSC_WARM CAL_LSC_WARM
+ #define LSC_DAY CAL_LSC_DAY
+ #endif
++#ifndef LIGHTS
++#define LIGHTS { { .86f, .35f }, { CAL_WHITE_DAY[0], CAL_WHITE_DAY[1] }, { .48f, .90f } }   /* r/g, b/g of a grey: lamp, day, shade */
++#endif
+ #define PPP_OUT_W (W - 2 * PPP_CROP)
+ #define PPP_OUT_H (H - 2 * PPP_CROP)
+ #define GW (W / 2)
+@@ -279,7 +282,7 @@ static void color(float rg, float bg, float m[9], float g[3])
+ static void light_from_cells(const float cells[48 * 64][3], float *orr, float *obb)
+ {
+ 	/* plausible lights lie on a bent line in log(r/g), log(b/g): lamp, daylight (measured), shade */
+-	const float P[3][2] = { { logf(.86f), logf(.35f) }, { logf(CAL_WHITE_DAY[0]), logf(CAL_WHITE_DAY[1]) }, { logf(.48f), logf(.90f) } }; float len[2], all; for (int i = 0; i < 2; i++) len[i] = hypotf(P[i+1][0] - P[i][0], P[i+1][1] - P[i][1]); all = len[0] + len[1];
++	static const float L[3][2] = LIGHTS; float P[3][2]; for (int i = 0; i < 6; i++) P[i / 2][i % 2] = logf(L[i / 2][i % 2]); float len[2], all; for (int i = 0; i < 2; i++) len[i] = hypotf(P[i+1][0] - P[i][0], P[i+1][1] - P[i][1]); all = len[0] + len[1];
+ 	/* Second axis: green tint, a factor on both ratios. Hardly any by day, when grass and trees would pass for it; up to a third
+ 	 * in the dark, where the light is made by lamps. The greatest agreement of cells wins, weighed by how likely such a light is. */
+ 	enum { NT = 48, NG = 24 }; const float G0 = -.06f, DG = .017f, wide = .035f + .13f * g_dim; static float hist[NT][NG], sm[NT][NG]; memset(hist, 0, sizeof hist); lens_table(0);
+-- 
+2.50.1
+
