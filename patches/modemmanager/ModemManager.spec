@@ -11,7 +11,7 @@
 
 Name: ModemManager
 Version: 1.24.2
-Release: alt2.op6t2
+Release: alt2.op6t3
 License: GPLv2+
 Group: System/Configuration/Networking
 Summary: Mobile broadband modem management service
@@ -22,6 +22,7 @@ Patch: %name-%version-alt2.patch
 Patch1: 0001-base-manager-fix-cleanup-of-multiplexed-bearers.patch
 Patch2: 0002-base-manager-fix-use-after-free-of-polkit-cancellable.patch
 Patch3: 0003-netlink-fix-use-after-free-calling-completion_fn.patch
+Patch4: 0004-broadband-modem-qmi-receive-Cell-Broadcast.patch
 
 Requires: dbus >= %dbus_version
 
@@ -134,6 +135,7 @@ Requires: libmm-glib-devel = %version-%release
 %patch1 -p1
 %patch2 -p1
 %patch3 -p1
+%patch4 -p1
 
 %build
 %meson \
@@ -232,6 +234,9 @@ fi
 %endif
 
 %changelog
+* Wed Dec 23 2026 Anton Palgunov <toxblh@gmail.com> 1.24.2-alt2.op6t3
+- backport Cell Broadcast over QMI from main, with the fix for CVE-2026-95622
+
 * Tue Dec 22 2026 Anton Palgunov <toxblh@gmail.com> 1.24.2-alt2.op6t2
 - backport upstream fixes: assertion on suspend with several multiplexed
   bearers, use-after-free of the polkit cancellable after resume,

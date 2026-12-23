@@ -171,3 +171,31 @@ sudo ./volte.sh mbn-orig      # останавливает 81voltd и возвр
 - После перезагрузки MBN снова Oversea-Commercial_DS, modemst1/2, fsg, fsc побайтно равны бэкапу.
 - Значит, `volte.service` в текущем виде не заработает: MBN должен быть активен уже при старте модема.
   Бэкап EFS есть и на ноутбуке: `~/oneplus-6t-efs-backup` (внутри IMEI, не публиковать).
+
+## Каким путём идёт звонок: `call-watch` (23.12.2026)
+
+ModemManager не пишет, прошёл ли вызов по LTE. `call-watch` пишет это на каждый звонок вместе с регистрацией IMS, без номеров. Ждёт записи
+ModemManager, сам модем в покое не опрашивает.
+
+    sudo install -m644 call-watch.py /usr/local/lib/ && sudo install -m644 call-watch.service /etc/systemd/system/
+    sudo systemctl daemon-reload && sudo systemctl enable --now call-watch
+    sudo python3 /usr/local/lib/call-watch.py now      # [] есть = звонков нет, IMS зарегистрирован
+    journalctl -u call-watch                            # после звонка: LTE = VoLTE, UMTS/GSM = ушёл в 3G/2G
+
+Откат: `sudo systemctl disable --now call-watch`, удалить оба файла. Проверено: служба работает, IMS «есть»; на живом звонке не проверено.
+
+- Настройки в порядке: `ps-preferred`, сеть отвечает `IMS voice support: yes`, IMS зарегистрирован. Домен выбирает модем: в QMI Dial Call
+  от ModemManager только номер.
+- Один вызов с LTE, похоже, не уходил: `ca-watch` (опрос раз в 5 с) не потерял несущую.
+- Другой вызов ушёл в 3G: за 18 с до него модем заново зарегистрировался в сети, а через 4 с пришёл отказ в UMTS.
+- Гипотеза: в 3G уходят вызовы, сделанные до восстановления IMS (после падения модема, пропажи сети, засыпания). Подтвердит `call-watch`.
+
+## VoWiFi: что нужно (23.12.2026)
+
+- **Сеть.** ePDG Tele2 в DNS есть (`epdg.epc.mnc020.mcc250.pub.3gppnetwork.org`). У Т-Мобайла (250-62) там `127.0.0.1`, стандартным путём VoWiFi у него нет.
+- **Путь OxygenOS, IMS в модеме.** Туннель строит модем, а его пакеты в Wi-Fi выводят закрытые `netmgrd` (обратные каналы rmnet, iwlan) и `cnd`.
+  В Linux этого нет, `81voltd` поднимает только ims PDN. Нужно снять обмен QMI под Android и написать замену. Недели или месяцы, без гарантии.
+- **Путь мимо модема, IMS в Linux.** SIM для AKA через QMI UIM, туннель strongSwan (в ALT 6.2.0, плагин EAP-AKA есть, доступа к USIM через QMI нет), сверху
+  SIP-клиент с IMS AKA и IPsec. Заготовки: ветка Asterisk от sysmocom (2025), `vowifi-go` (2026, AGPL; автор пишет, что на настоящем устройстве
+  не доказано), `wwand-ims` для OpenWrt (только VoLTE). Готового для телефона нет. Две регистрации IMS (модем и Linux) могут мешать друг другу.
+- Дешёвая первая проверка: построить туннель до ePDG и увидеть, пускает ли оператор. Это дни работы, запрос к SIM и сети, поэтому только с согласия пользователя.

@@ -1,0 +1,32 @@
+Subject: [PATCH] wifi: ath10k: skip vdev down on channel switch on WCN3990
+
+When the access point announces a channel switch, ath10k sends vdev down
+and then vdev restart. WCN3990 firmware takes the vdev down itself while
+handling the restart, and the extra command trips an assertion:
+
+  fatal error received: err_qdi.c:456:EF:wlan_process:1:
+  cmnos_thread.c:3921:Asserted in wlan_vdev.c:_wlan_vdev_down:3448
+
+The Wi-Fi firmware runs inside the modem, so calls and mobile data go down
+too. Seen four times on OnePlus 6T, each time one second after
+CTRL-EVENT-STARTED-CHANNEL-SWITCH.
+
+Qualcomm did the same for WCN3990 downstream (CRs-Fixed 2079703), and for
+ath11k in "ath11k: skip sending vdev down for channel switch".
+---
+--- a/drivers/net/wireless/ath/ath10k/mac.c	2026-12-23 22:26:46.095437792 +0000
++++ b/drivers/net/wireless/ath/ath10k/mac.c	2026-12-23 22:26:46.121438208 +0000
+@@ -8785,6 +8785,13 @@
+ 		if (WARN_ON(!arvif->is_up))
+ 			continue;
+ 
++		/* WCN3990 firmware takes the vdev down itself while handling the
++		 * restart below. An extra vdev down here trips an assertion in
++		 * _wlan_vdev_down() and brings the whole modem down with it.
++		 */
++		if (QCA_REV_WCN3990(ar))
++			continue;
++
+ 		ret = ath10k_wmi_vdev_down(ar, arvif->vdev_id);
+ 		if (ret) {
+ 			ath10k_warn(ar, "failed to down vdev %d: %d\n",

@@ -15,7 +15,7 @@ case "${1:-}" in
     systemctl daemon-reload
     udevadm control --reload
     systemctl restart systemd-journald
-    sysctl -q -p /etc/sysctl.d/90-op6t-crash.conf
+    /usr/lib/systemd/systemd-sysctl /etc/sysctl.d/90-op6t-crash.conf # понимает «-», sysctl -p в ALT нет
     systemctl enable systemd-pstore.service $U
     systemctl restart modem-crash-watch.service journal-pmsg.service ;;
 watchdog)
