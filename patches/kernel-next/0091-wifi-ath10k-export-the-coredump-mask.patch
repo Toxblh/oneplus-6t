@@ -1,0 +1,14 @@
+Subject: [PATCH] wifi: ath10k: export ath10k_coredump_mask
+
+crashlog/kernel/0083 reads it from ath10k_snoc.ko, but it lives in
+ath10k_core.ko: without the export modpost stops the whole build.
+---
+--- a/drivers/net/wireless/ath/ath10k/core.c
++++ b/drivers/net/wireless/ath/ath10k/core.c
+@@ -43,5 +43,6 @@
+ 
+ unsigned long ath10k_coredump_mask = BIT(ATH10K_FW_CRASH_DUMP_REGISTERS) |
+ 				     BIT(ATH10K_FW_CRASH_DUMP_CE_DATA);
++EXPORT_SYMBOL(ath10k_coredump_mask);
+ 
+ /* FIXME: most of these should be readonly */

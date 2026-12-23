@@ -1,0 +1,16 @@
+Subject: [PATCH] arm64: configs: the phone as a webcam and microphone for a PC
+
+UVC and UAC2 gadget functions, and the CH340/CH341 USB serial adapter,
+the codec driver of bt-headset/0003.
+---
+--- a/arch/arm64/configs/misc.config
++++ b/arch/arm64/configs/misc.config
+@@ -79,4 +79,8 @@
+ # USB
+ CONFIG_USB_CONFIGFS_F_HID=y
+ CONFIG_USB_F_HID=m
++CONFIG_USB_CONFIGFS_F_UVC=y
++CONFIG_USB_CONFIGFS_F_UAC2=y
++CONFIG_USB_SERIAL_CH341=m
++CONFIG_SND_SOC_WCN3990_SLIM=m
+ CONFIG_TYPEC=y
