@@ -3,8 +3,9 @@
 
 As OpPreventModeCtrl in OxygenOS: proximity is asked only while the lock screen is lit. Covered
 when it lights up: off at once; covered later: off after 2 s. OxygenOS covers the lock screen
-with a blocking picture instead. Never during a call, after an urgent notification (alarm),
-or when the screen was turned on with the power key. No answer from the sensor: nothing happens.
+with a blocking picture instead. Never during a call or after an urgent notification (alarm).
+Turned on with the power key while covered: stays on until it is uncovered and covered again, so a
+stuck sensor cannot lock anyone out. No answer from the sensor: nothing happens.
 
 pocketd | pocketd --selftest | pocketd --sensor (one reading and its delay)
 Knobs (environment of the unit): POCKET_COVER_S=2, POCKET_ALARM_S=300
@@ -40,7 +41,7 @@ class Logic:
         return bool(self.calls) or self.alarm
 
     def update(self):
-        want = self.lit and self.locked and not (self.power or self.aod or self.busy())
+        want = self.lit and self.locked and not (self.aod or self.busy())
         if want != self.sensing:
             self.sensing = want
             self.cancel()
@@ -59,7 +60,6 @@ class Logic:
 
     def on_power_key(self):
         self.power = True
-        self.update()
 
     def on_alarm(self):
         self.cancel_alarm()
@@ -75,7 +75,9 @@ class Logic:
         if not self.sensing:
             return
         self.cancel()
-        if near and self.first:
+        if near and self.first and self.power:
+            pass
+        elif near and self.first:
             self.blank("lit up in a pocket")
         elif near:
             self.cancel = self.io.after(COVER_S, lambda: self.blank("covered"))
@@ -275,9 +277,10 @@ def selftest():
     lg = fresh(); lg.on_screen(True); lg.on_near(False); lg.on_near(True); lg.on_near(False)
     assert not timers, "a hand passing by"
     lg.on_near(True); lg.set(locked=False); assert out[-1] == "sensor off" and not timers, "unlocked"
-    lg = fresh(); lg.on_power_key(); lg.on_screen(True); assert out == [], "power key"
-    lg.on_screen(False); lg.on_screen(True); assert out == ["sensor on"], "power key counts once"
-    lg.on_power_key(); lg.on_near(True); assert out[-1] == "sensor off", "power key while lit"
+    lg = fresh(); lg.on_power_key(); lg.on_screen(True); lg.on_near(True)
+    assert out == ["sensor on"] and not timers, "power key while covered"
+    lg.on_near(False); lg.on_near(True); expire(COVER_S); assert out[-1] == "dark", "power key, then a pocket"
+    lg.on_screen(False); lg.on_screen(True); lg.on_near(True); assert out[-1] == "dark", "power key counts once"
     lg = fresh(calls={1}); lg.on_screen(True); assert out == [], "call"
     lg.set(calls=set()); lg.on_near(True); assert out == ["sensor on"], "call over, still at the ear"
     expire(COVER_S); assert out[-1] == "dark", "call over, in a pocket"
