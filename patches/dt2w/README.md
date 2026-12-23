@@ -89,3 +89,5 @@ an F12 wakeup gesture. Add it when s2idle works and DT2W has to wake the SoC.
 `../kernel/0063-Input-rmi4-f12-wake-on-double-tap.patch` включает на время сна жест самого S3706: F12 control 20 (0x19), байт 2, бит 1;
 тип жеста в data 4 (0x0A), двойной тап = 0x03. Так же делает `synaptics_driver_s3320.c` OnePlus.
 Модули собраны на телефоне в `~/rmi4-gesture`, загружены вручную. До установки в initrd перезагрузка возвращает прежние.
+
+Первая проверка во сне (23.12, 05:47): жест не распознан, при засыпании пришли обычные касания с типом 0x00. Бит в control 20 сенсор принимает.

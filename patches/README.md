@@ -20,6 +20,8 @@
 | `sleep/` | сон (s2idle) и пробуждение от модема | звонок будит; обычный `systemctl suspend` держится секунды; `op6t-sleep` не проверен и отключён; глубокий сон SoC не достигается |
 | `modemmanager/` | падение ModemManager при засыпании с VoLTE | установлено, засыпание с VoLTE переживает |
 | `networkmanager/` | не отключать модем при засыпании | установлено, интернет и VoLTE сохраняются |
+| `kernel/0063` | двойной тап во сне самим сенсором | в работе: жест пока не распознаётся |
+| `kernel/0064` | вибрация не выше 2,09 В, как у OnePlus | модуль установлен в `updates/haptics`, собирать под каждое ядро |
 | `minor/` | постоянный MAC Wi-Fi и разбор мелочей | MAC проверен перезагрузкой |
 | `iio-sensor-proxy/`, `libssc/` | датчики через SSC, компас; `ssc.conf` → `/etc/systemd/system/iio-sensor-proxy.service.d/`, `81-*.rules` → `/etc/udev/rules.d/` | установлено |
 | `GPSTestLinux/`, `gallery-ppp/`, `luch-linux/` | правки приложений | установлено |
