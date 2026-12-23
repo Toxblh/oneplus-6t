@@ -1,0 +1,2 @@
+# OnePlus 6T: группа video управляет вспышкой камеры (после 72-feedbackd.rules)
+SUBSYSTEM=="leds", KERNEL=="white:flash|yellow:flash", RUN+="/bin/sh -c 'cd /sys$devpath && chgrp video flash_brightness flash_timeout flash_strobe && chmod g+w flash_brightness flash_timeout flash_strobe'"

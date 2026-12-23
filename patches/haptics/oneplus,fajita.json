@@ -1,0 +1,95 @@
+{
+  "name" : "$device",
+  "parent-name": "default",
+  "profiles" : [
+    {
+      "name" : "quiet",
+      "feedbacks" : [
+        {
+          "event-name" : "key-pressed",
+          "type"       : "VibraPattern",
+          "magnitudes" : [ 0.3 ],
+          "durations"  : [ 10 ]
+        },
+        {
+          "event-name" : "key-released",
+          "type"       : "VibraPattern",
+          "magnitudes" : [ 0.15 ],
+          "durations"  : [ 5 ]
+        },
+        {
+          "event-name" : "button-pressed",
+          "type"       : "VibraPattern",
+          "magnitudes" : [ 0.3 ],
+          "durations"  : [ 12 ]
+        },
+        {
+          "event-name" : "button-released",
+          "type"       : "VibraPattern",
+          "magnitudes" : [ 0.15 ],
+          "durations"  : [ 5 ]
+        },
+        {
+          "event-name" : "window-close",
+          "type"       : "VibraPattern",
+          "magnitudes" : [ 0.3 ],
+          "durations"  : [ 20 ]
+        },
+        {
+          "event-name" : "phone-incoming-call",
+          "type"       : "VibraPattern",
+          "magnitudes" : [ 0.3, 0.0, 0.3, 0.0, 0.3, 0.0 ],
+          "durations"  : [ 70, 80, 70, 180, 600, 1050 ]
+        },
+        {
+          "event-name" : "alarm-clock-elapsed",
+          "type"       : "VibraPattern",
+          "magnitudes" : [ 0.2, 0.0, 0.25, 0.0, 0.3, 0.0 ],
+          "durations"  : [ 400, 200, 400, 200, 400, 900 ]
+        },
+        {
+          "event-name" : "timeout-completed",
+          "type"       : "VibraPattern",
+          "magnitudes" : [ 0.3, 0.0, 0.3, 0.0, 0.3 ],
+          "durations"  : [ 120, 100, 120, 100, 120 ]
+        },
+        {
+          "event-name" : "message-new-sms",
+          "type"       : "VibraPattern",
+          "magnitudes" : [ 0.3, 0.0, 0.3 ],
+          "durations"  : [ 60, 110, 120 ]
+        },
+        {
+          "event-name" : "message-new-instant",
+          "type"       : "VibraPattern",
+          "magnitudes" : [ 0.3, 0.0, 0.3 ],
+          "durations"  : [ 40, 90, 40 ]
+        },
+        {
+          "event-name" : "message-new-email",
+          "type"       : "VibraPattern",
+          "magnitudes" : [ 0.3 ],
+          "durations"  : [ 120 ]
+        },
+        {
+          "event-name" : "message-sent-instant",
+          "type"       : "VibraPattern",
+          "magnitudes" : [ 0.3 ],
+          "durations"  : [ 20 ]
+        },
+        {
+          "event-name" : "notification-new-generic",
+          "type"       : "VibraPattern",
+          "magnitudes" : [ 0.3 ],
+          "durations"  : [ 60 ]
+        },
+        {
+          "event-name" : "bell-terminal",
+          "type"       : "VibraPattern",
+          "magnitudes" : [ 0.3 ],
+          "durations"  : [ 30 ]
+        }
+      ]
+    }
+  ]
+}

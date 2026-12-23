@@ -1,0 +1,132 @@
+Subject: [PATCH] Input: qcom-spmi-haptics - make the active brake work
+
+Two bugs switch the brake off, so the motor rings down on its own and
+short effects feel soft:
+
+- "qcom,brake-pattern" is made of 32-bit cells but is read as bytes, the
+  pattern becomes 0 0 0 3 (register 0xc05c holds 0xc0 on the OnePlus 6T);
+- the module is disabled right after STOP, before the brake is played.
+  The vendor driver disables it only for suspend. Do the same.
+
+Also initialise play_lock before use, and give the OnePlus 6/6T the brake
+pattern of the vendor device tree. Goes on top of 0064 (2088 mV cap).
+---
+--- a/arch/arm64/boot/dts/qcom/sdm845-oneplus-common.dtsi
++++ b/arch/arm64/boot/dts/qcom/sdm845-oneplus-common.dtsi
+@@ -960,6 +960,7 @@
+ 
+ &pmi8998_haptics {
+ 	qcom,wave-play-rate-us = <4255>;
++	qcom,brake-pattern = <0x3 0x3 0x3 0x3>;
+ 
+ 	status = "okay";
+ };
+--- a/drivers/input/misc/qcom-spmi-haptics.c
++++ b/drivers/input/misc/qcom-spmi-haptics.c
+@@ -676,29 +676,33 @@
+  * @enable: state to set
+  * Returns: 0 on success, < 0 on failure
+  */
+-static int spmi_haptics_disable(struct spmi_haptics *haptics)
++static int spmi_haptics_stop(struct spmi_haptics *haptics)
+ {
+ 	int ret;
+ 
+ 	mutex_lock(&haptics->play_lock);
+ 
++	/*
++	 * The module has to stay enabled: the brake pattern is played after
++	 * STOP, without it the motor rings down on its own.
++	 */
+ 	ret = spmi_haptics_write_play_control(haptics, HAP_STOP);
+-	if (ret < 0) {
++	if (ret < 0)
+ 		dev_err(haptics->dev, "Error disabling play, ret=%d\n", ret);
+-		goto out;
+-	}
+-
+-	ret = spmi_haptics_module_enable(haptics, false);
+-	if (ret < 0) {
+-		dev_err(haptics->dev, "Error disabling module, ret=%d\n", ret);
+-		goto out;
+-	}
+ 
+-out:
+ 	mutex_unlock(&haptics->play_lock);
+ 	return ret;
+ }
+ 
++static void spmi_haptics_disable(struct spmi_haptics *haptics)
++{
++	spmi_haptics_stop(haptics);
++
++	mutex_lock(&haptics->play_lock);
++	spmi_haptics_module_enable(haptics, false);
++	mutex_unlock(&haptics->play_lock);
++}
++
+ /*
+  * Threaded function to update the haptics state.
+  */
+@@ -715,7 +719,7 @@
+ 	if (enable)
+ 		ret = spmi_haptics_enable(haptics);
+ 	else
+-		ret = spmi_haptics_disable(haptics);
++		ret = spmi_haptics_stop(haptics);
+ 	if (ret < 0)
+ 		dev_err(haptics->dev, "Error setting haptics, ret=%d", ret);
+ }
+@@ -782,7 +786,7 @@
+ 	struct device_node *node;
+ 	struct input_dev *input_dev;
+ 	int ret;
+-	u32 val;
++	u32 val, brake[HAP_BRAKE_PAT_LEN];
+ 	int i;
+ 
+ 	haptics = devm_kzalloc(&pdev->dev, sizeof(*haptics), GFP_KERNEL);
+@@ -796,6 +800,8 @@
+ 	node = pdev->dev.of_node;
+ 
+ 	haptics->dev = &pdev->dev;
++	mutex_init(&haptics->play_lock);
++	INIT_WORK(&haptics->work, spmi_haptics_work);
+ 
+ 	ret = of_property_read_u32(node, "reg", &haptics->base);
+ 	if (ret < 0) {
+@@ -870,8 +876,12 @@
+ 	haptics->brake_pat[2] = 0x2;
+ 	haptics->brake_pat[3] = 0x1;
+ 
+-	ret = of_property_read_u8_array(node, "qcom,brake-pattern", haptics->brake_pat, 4);
+-	if (ret < 0 && ret != -EINVAL) {
++	/* The property is made of 32-bit cells, not of bytes */
++	ret = of_property_read_u32_array(node, "qcom,brake-pattern", brake, HAP_BRAKE_PAT_LEN);
++	if (!ret) {
++		for (i = 0; i < HAP_BRAKE_PAT_LEN; i++)
++			haptics->brake_pat[i] = brake[i];
++	} else if (ret != -EINVAL) {
+ 		dev_err(&pdev->dev, "qcom,brake-pattern is invalid, ret = %d\n", ret);
+ 		goto register_fail;
+ 	}
+@@ -894,7 +904,6 @@
+ 	if (!input_dev)
+ 		return -ENOMEM;
+ 
+-	INIT_WORK(&haptics->work, spmi_haptics_work);
+ 	haptics->haptics_input_dev = input_dev;
+ 
+ 	input_dev->name = "spmi_haptics";
+@@ -943,9 +952,10 @@
+ {
+ 	struct spmi_haptics *haptics = dev_get_drvdata(&pdev->dev);
+ 
++	input_unregister_device(haptics->haptics_input_dev);
+ 	cancel_work_sync(&haptics->work);
++	spmi_haptics_disable(haptics);
+ 	mutex_destroy(&haptics->play_lock);
+-	input_unregister_device(haptics->haptics_input_dev);
+ }
+ 
+ static void spmi_haptics_shutdown(struct platform_device *pdev)

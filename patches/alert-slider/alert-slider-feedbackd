@@ -1,13 +1,19 @@
 #!/usr/bin/python3 -I
-"""OnePlus Alert Slider -> feedbackd profile.
+"""OnePlus Alert Slider -> feedbackd profile, on-screen popup, haptic tick.
 
 Mainline driver reports EV_ABS/ABS_SND_PROFILE: 0=silent, 1=vibrate, 2=ring
 (dt-bindings SND_PROFILE_*). Slider top=silent, middle=vibrate, bottom=ring.
 """
-import fcntl, glob, os, struct, subprocess, sys
+import fcntl, glob, struct, sys
+from gi.repository import Gio, GLib
 
 EV_ABS, ABS_SND_PROFILE = 0x03, 0x22
-PROFILE = {0: "silent", 1: "quiet", 2: "full"}   # quiet = vibrate only
+# value: feedbackd profile, label, icon (the same icons as in the phosh top bar)
+MODE = {
+    0: ("silent", "Без звука", "notifications-disabled-symbolic"),
+    1: ("quiet", "Вибрация", "feedback-quiet-symbolic"),          # vibrate only
+    2: ("full", "Звонок", "preferences-system-notifications-symbolic"),
+}
 EVENT = struct.Struct("qqHHi")                   # 64-bit input_event
 EVIOCGABS = (2 << 30) | (24 << 16) | (ord("E") << 8) | (0x40 + ABS_SND_PROFILE)
 
@@ -19,25 +25,51 @@ def find_dev():
     sys.exit("Alert slider input device not found")
 
 
-def apply(value):
-    prof = PROFILE.get(value)
-    if prof:
-        print(f"slider={value} -> {prof}", flush=True)
-        subprocess.run(["gsettings", "set", "org.sigxcpu.feedbackd", "profile", prof])
+def call(bus, dest, path, iface, method, args):
+    """The switch must work even when the shell or feedbackd does not answer."""
+    try:
+        bus.call_sync(dest, path, iface, method, args, None,
+                      Gio.DBusCallFlags.NONE, 1000, None)
+    except GLib.Error as e:
+        print(f"{method}: {e.message}", flush=True)
+
+
+def show(bus, value):
+    _, label, icon = MODE[value]
+    call(bus, "org.gnome.Shell", "/org/gnome/Shell", "org.gnome.Shell", "ShowOSD",
+         GLib.Variant("(a{sv})", ({"icon": GLib.Variant("s", icon),
+                                   "label": GLib.Variant("s", label)},)))
+    if value:   # app id from the allow-important list of feedbackd
+        call(bus, "org.sigxcpu.Feedback", "/org/sigxcpu/Feedback",
+             "org.sigxcpu.Feedback", "TriggerFeedback",
+             GLib.Variant("(ssa{sv}i)", (
+                 "org.sigxcpu.FbdAlertSlider",
+                 "notification-new-generic" if value == 1 else "button-pressed",
+                 {"important": GLib.Variant("b", True),
+                  "profile": GLib.Variant("s", "quiet")}, -1)))
+
+
+def apply(settings, value):
+    print(f"slider={value} -> {MODE[value][0]}", flush=True)
+    settings.set_string("profile", MODE[value][0])
+    Gio.Settings.sync()
 
 
 def main():
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+    settings = Gio.Settings.new("org.sigxcpu.feedbackd")
     path = sys.argv[1] if len(sys.argv) > 1 else find_dev()
     with open(path, "rb", buffering=0) as f:
         buf = bytearray(24)
         fcntl.ioctl(f, EVIOCGABS, buf)
-        apply(struct.unpack("6i", buf)[0])
+        apply(settings, struct.unpack("6i", buf)[0])
         while True:
             _, _, typ, code, val = EVENT.unpack(f.read(EVENT.size))
-            if typ == EV_ABS and code == ABS_SND_PROFILE:
-                apply(val)
+            if typ == EV_ABS and code == ABS_SND_PROFILE and val in MODE:
+                apply(settings, val)
+                show(bus, val)
 
 
 if __name__ == "__main__":
-    assert EVENT.size == 24 and PROFILE[0] == "silent" and PROFILE[2] == "full"
+    assert EVENT.size == 24 and MODE[0][0] == "silent" and MODE[2][0] == "full"
     main()
