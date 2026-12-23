@@ -1,0 +1,10 @@
+arm64: dts: qcom: sdm845-oneplus: power the stabiliser of the main camera
+--- a/arch/arm64/boot/dts/qcom/sdm845-oneplus-common.dtsi
++++ b/arch/arm64/boot/dts/qcom/sdm845-oneplus-common.dtsi
+@@ -674,5 +674,6 @@
+ 		vana-supply = <&main_cam_vana>;
+ 		vcore-supply = <&main_cam_vdig>;
++		vois-supply = <&main_cam_ois>;
+ 		vio-supply = <&cam_vio_1p8>;
+ 
+ 		orientation = <1>; /* Rear camera */

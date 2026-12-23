@@ -1,0 +1,887 @@
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Wed, 23 Dec 2026 18:22:47 +0000
+Subject: [PATCH] media: i2c: imx519: take the C-PHY modes from the vendor's tables
+
+The C-PHY modes gave 10 fps at full size and 21 fps at 4K. The tables of the
+vendor's firmware give 4656x3496 at 30, 4656x2616 at 60, 2328x1746 at 60,
+1920x1080 at 240 and 1288x726 at 480 fps. Each has its own PLL setup, so the
+link frequency and the pixel rate now belong to the mode.
+
+Measured on a OnePlus 6T: every mode at its rate, no frame lost.
+
+Signed-off-by: Anton Palgunov <toxblh@gmail.com>
+---
+--- a/drivers/media/i2c/imx519.c	2026-12-23 18:22:19.120130224 +0000
++++ b/drivers/media/i2c/imx519.c	2026-12-23 18:22:19.124102730 +0000
+@@ -200,6 +200,8 @@
+ 	unsigned int width;
+ 	unsigned int height;
+ 	unsigned int line_length_pix;
++	s64 pixel_rate;			/* 0: that of the PHY configuration */
++	unsigned int link_freq_index;
+ 	struct v4l2_rect crop;
+ 	struct v4l2_fract timeperframe_min;
+ 	struct v4l2_fract timeperframe_default;
+@@ -209,7 +211,9 @@
+ /* PHY-specific configuration (link rate, PLL, signaling) */
+ struct imx519_phy_config {
+ 	u32 bus_type;
+-	s64 link_freq;
++	s64 link_freq;			/* what the device tree must say */
++	const s64 *link_freqs;
++	unsigned int num_link_freqs;
+ 	s64 pixel_rate;
+ 	s64 pixclk_hz;
+ 	unsigned int num_lanes;
+@@ -604,142 +608,443 @@
+ 	{ IMX519_REG_Y_OUTPUT_SIZE, 0x0da8 },
+ };
+ 
+-/* 16 mpix C-PHY: 4656x3496 @ 10fps, line_length=0x4200, frame_length=0x0df4 */
+-static const struct cci_reg_sequence mode_4656x3496_cphy_regs[] = {
+-	{ IMX519_REG_LINE_LENGTH_PCK, 0x4200 },
+-	{ IMX519_REG_FRAME_LENGTH, 0x0df4 },
+-	{ IMX519_REG_X_ADDR_START, 0x0000 },
+-	{ IMX519_REG_Y_ADDR_START, 0x0000 },
+-	{ IMX519_REG_X_ADDR_END, 0x122f },
+-	{ IMX519_REG_Y_ADDR_END, 0x0da7 },
+-	{ IMX519_REG_HDR_MODE, 0x00 },
+-	{ IMX519_REG_HDR_RESOLUTION, 0x11 },
+-	{ IMX519_REG_EXPOSURE_RATIO, 0x01 },
+-	{ IMX519_REG_BINNING_MODE, 0x00 },
+-	{ IMX519_REG_BINNING_TYPE, 0x11 },
+-	{ IMX519_REG_BINNING_WEIGHTING, 0x0a },
++/* 4656x3496 at 30 fps, 16 MP; vendor (CamX) table */
++static const struct cci_reg_sequence mode_4656x3496_30_regs[] = {
++	{ CCI_REG8(0x0111), 0x03 },
++	{ CCI_REG8(0x0112), 0x0a },
++	{ CCI_REG8(0x0113), 0x0a },
++	{ CCI_REG8(0x0114), 0x02 },
++	{ CCI_REG8(0x0342), 0x32 },
++	{ CCI_REG8(0x0343), 0x00 },
++	{ CCI_REG8(0x0340), 0x0e },
++	{ CCI_REG8(0x0341), 0x3d },
++	{ CCI_REG8(0x0344), 0x00 },
++	{ CCI_REG8(0x0345), 0x00 },
++	{ CCI_REG8(0x0346), 0x00 },
++	{ CCI_REG8(0x0347), 0x00 },
++	{ CCI_REG8(0x0348), 0x12 },
++	{ CCI_REG8(0x0349), 0x2f },
++	{ CCI_REG8(0x034a), 0x0d },
++	{ CCI_REG8(0x034b), 0xa7 },
++	{ CCI_REG8(0x0220), 0x01 },
++	{ CCI_REG8(0x0221), 0x11 },
++	{ CCI_REG8(0x0222), 0x01 },
++	{ CCI_REG8(0x0900), 0x00 },
++	{ CCI_REG8(0x0901), 0x11 },
++	{ CCI_REG8(0x0902), 0x0a },
+ 	{ CCI_REG8(0x3f4c), 0x01 },
+ 	{ CCI_REG8(0x3f4d), 0x01 },
+ 	{ CCI_REG8(0x4254), 0x7f },
+-	{ IMX519_REG_SCALING_MODE, 0x00 },
+-	{ IMX519_REG_SCALE_M, 0x0010 },
+-	{ IMX519_REG_DIGITAL_CROP_X_OFFSET, 0x0000 },
+-	{ IMX519_REG_DIGITAL_CROP_Y_OFFSET, 0x0000 },
+-	{ IMX519_REG_DIGITAL_CROP_WIDTH, 0x1230 },
+-	{ IMX519_REG_DIGITAL_CROP_HEIGHT, 0x0da8 },
+-	{ IMX519_REG_X_OUTPUT_SIZE, 0x1230 },
+-	{ IMX519_REG_Y_OUTPUT_SIZE, 0x0da8 },
+-};
+-
+-/* 4K C-PHY: 3840x2160 @ 21fps, line_length=0x3870, frame_length=0x08d4 */
+-static const struct cci_reg_sequence mode_3840x2160_cphy_regs[] = {
+-	{ IMX519_REG_LINE_LENGTH_PCK, 0x3870 },
+-	{ IMX519_REG_FRAME_LENGTH, 0x08d4 },
+-	{ IMX519_REG_X_ADDR_START, 0x0198 },
+-	{ IMX519_REG_Y_ADDR_START, 0x02a0 },
+-	{ IMX519_REG_X_ADDR_END, 0x1097 },
+-	{ IMX519_REG_Y_ADDR_END, 0x0b17 },
+-	{ IMX519_REG_HDR_MODE, 0x00 },
+-	{ IMX519_REG_HDR_RESOLUTION, 0x11 },
+-	{ IMX519_REG_EXPOSURE_RATIO, 0x01 },
+-	{ IMX519_REG_BINNING_MODE, 0x00 },
+-	{ IMX519_REG_BINNING_TYPE, 0x11 },
+-	{ IMX519_REG_BINNING_WEIGHTING, 0x0a },
++	{ CCI_REG8(0x0401), 0x00 },
++	{ CCI_REG8(0x0404), 0x00 },
++	{ CCI_REG8(0x0405), 0x10 },
++	{ CCI_REG8(0x0408), 0x00 },
++	{ CCI_REG8(0x0409), 0x00 },
++	{ CCI_REG8(0x040a), 0x00 },
++	{ CCI_REG8(0x040b), 0x00 },
++	{ CCI_REG8(0x040c), 0x12 },
++	{ CCI_REG8(0x040d), 0x30 },
++	{ CCI_REG8(0x040e), 0x0d },
++	{ CCI_REG8(0x040f), 0xa8 },
++	{ CCI_REG8(0x034c), 0x12 },
++	{ CCI_REG8(0x034d), 0x30 },
++	{ CCI_REG8(0x034e), 0x0d },
++	{ CCI_REG8(0x034f), 0xa8 },
++	{ CCI_REG8(0x0301), 0x06 },
++	{ CCI_REG8(0x0303), 0x02 },
++	{ CCI_REG8(0x0305), 0x04 },
++	{ CCI_REG8(0x0306), 0x01 },
++	{ CCI_REG8(0x0307), 0x5e },
++	{ CCI_REG8(0x0309), 0x0a },
++	{ CCI_REG8(0x030b), 0x02 },
++	{ CCI_REG8(0x030d), 0x04 },
++	{ CCI_REG8(0x030e), 0x01 },
++	{ CCI_REG8(0x030f), 0x45 },
++	{ CCI_REG8(0x0310), 0x01 },
++	{ CCI_REG8(0x0820), 0x0b },
++	{ CCI_REG8(0x0821), 0x6d },
++	{ CCI_REG8(0x0822), 0x00 },
++	{ CCI_REG8(0x0823), 0x00 },
++	{ CCI_REG8(0x0106), 0x00 },
++	{ CCI_REG8(0x0b00), 0x00 },
++	{ CCI_REG8(0x3230), 0x00 },
++	{ CCI_REG8(0x3f14), 0x00 },
++	{ CCI_REG8(0x3f3c), 0x03 },
++	{ CCI_REG8(0x3f0d), 0x0a },
++	{ CCI_REG8(0x3c06), 0x01 },
++	{ CCI_REG8(0x3c07), 0x7a },
++	{ CCI_REG8(0x3c0a), 0x00 },
++	{ CCI_REG8(0x3c0b), 0x00 },
++	{ CCI_REG8(0x3f78), 0x00 },
++	{ CCI_REG8(0x3f79), 0x00 },
++	{ CCI_REG8(0x3f7c), 0x00 },
++	{ CCI_REG8(0x3f7d), 0x00 },
++	{ CCI_REG8(0x3e20), 0x02 },
++	{ CCI_REG8(0x3e3b), 0x01 },
++	{ CCI_REG8(0x4434), 0x02 },
++	{ CCI_REG8(0x4435), 0x30 },
++	{ CCI_REG8(0xe186), 0x34 },
++	{ CCI_REG8(0xe1a6), 0x34 },
++};
++
++/* 4656x2616 at 60 fps, 16:9, the source of 4K60; vendor (CamX) table */
++static const struct cci_reg_sequence mode_4656x2616_60_regs[] = {
++	{ CCI_REG8(0x0111), 0x03 },
++	{ CCI_REG8(0x0112), 0x0a },
++	{ CCI_REG8(0x0113), 0x0a },
++	{ CCI_REG8(0x0114), 0x02 },
++	{ CCI_REG8(0x0342), 0x19 },
++	{ CCI_REG8(0x0343), 0x00 },
++	{ CCI_REG8(0x0340), 0x0a },
++	{ CCI_REG8(0x0341), 0x7f },
++	{ CCI_REG8(0x0344), 0x00 },
++	{ CCI_REG8(0x0345), 0x00 },
++	{ CCI_REG8(0x0346), 0x01 },
++	{ CCI_REG8(0x0347), 0xb0 },
++	{ CCI_REG8(0x0348), 0x12 },
++	{ CCI_REG8(0x0349), 0x2f },
++	{ CCI_REG8(0x034a), 0x0b },
++	{ CCI_REG8(0x034b), 0xe7 },
++	{ CCI_REG8(0x0220), 0x01 },
++	{ CCI_REG8(0x0221), 0x11 },
++	{ CCI_REG8(0x0222), 0x01 },
++	{ CCI_REG8(0x0900), 0x00 },
++	{ CCI_REG8(0x0901), 0x11 },
++	{ CCI_REG8(0x0902), 0x0a },
+ 	{ CCI_REG8(0x3f4c), 0x01 },
+ 	{ CCI_REG8(0x3f4d), 0x01 },
+ 	{ CCI_REG8(0x4254), 0x7f },
+-	{ IMX519_REG_SCALING_MODE, 0x00 },
+-	{ IMX519_REG_SCALE_M, 0x0010 },
+-	{ IMX519_REG_DIGITAL_CROP_X_OFFSET, 0x0000 },
+-	{ IMX519_REG_DIGITAL_CROP_Y_OFFSET, 0x0000 },
+-	{ IMX519_REG_DIGITAL_CROP_WIDTH, 0x0f00 },
+-	{ IMX519_REG_DIGITAL_CROP_HEIGHT, 0x0870 },
+-	{ IMX519_REG_X_OUTPUT_SIZE, 0x0f00 },
+-	{ IMX519_REG_Y_OUTPUT_SIZE, 0x0870 },
+-};
+-
+-/* 2x2 binned C-PHY: 2328x1748 @ 30fps, line_length=0x2412, frame_length=0x09ac */
+-static const struct cci_reg_sequence mode_2328x1748_cphy_regs[] = {
+-	{ IMX519_REG_LINE_LENGTH_PCK, 0x2412 },
+-	{ IMX519_REG_FRAME_LENGTH, 0x09ac },
+-	{ IMX519_REG_X_ADDR_START, 0x0000 },
+-	{ IMX519_REG_Y_ADDR_START, 0x0000 },
+-	{ IMX519_REG_X_ADDR_END, 0x122f },
+-	{ IMX519_REG_Y_ADDR_END, 0x0da7 },
+-	{ IMX519_REG_HDR_MODE, 0x00 },
+-	{ IMX519_REG_HDR_RESOLUTION, 0x11 },
+-	{ IMX519_REG_EXPOSURE_RATIO, 0x01 },
+-	{ IMX519_REG_BINNING_MODE, 0x01 },
+-	{ IMX519_REG_BINNING_TYPE, 0x22 },
+-	{ IMX519_REG_BINNING_WEIGHTING, 0x0a },
+-	{ CCI_REG8(0x3f4c), 0x01 },
+-	{ CCI_REG8(0x3f4d), 0x01 },
++	{ CCI_REG8(0x0401), 0x00 },
++	{ CCI_REG8(0x0404), 0x00 },
++	{ CCI_REG8(0x0405), 0x10 },
++	{ CCI_REG8(0x0408), 0x00 },
++	{ CCI_REG8(0x0409), 0x00 },
++	{ CCI_REG8(0x040a), 0x00 },
++	{ CCI_REG8(0x040b), 0x00 },
++	{ CCI_REG8(0x040c), 0x12 },
++	{ CCI_REG8(0x040d), 0x30 },
++	{ CCI_REG8(0x040e), 0x0a },
++	{ CCI_REG8(0x040f), 0x38 },
++	{ CCI_REG8(0x034c), 0x12 },
++	{ CCI_REG8(0x034d), 0x30 },
++	{ CCI_REG8(0x034e), 0x0a },
++	{ CCI_REG8(0x034f), 0x38 },
++	{ CCI_REG8(0x0301), 0x06 },
++	{ CCI_REG8(0x0303), 0x02 },
++	{ CCI_REG8(0x0305), 0x04 },
++	{ CCI_REG8(0x0306), 0x01 },
++	{ CCI_REG8(0x0307), 0x02 },
++	{ CCI_REG8(0x0309), 0x0a },
++	{ CCI_REG8(0x030b), 0x01 },
++	{ CCI_REG8(0x030d), 0x03 },
++	{ CCI_REG8(0x030e), 0x00 },
++	{ CCI_REG8(0x030f), 0x9d },
++	{ CCI_REG8(0x0310), 0x01 },
++	{ CCI_REG8(0x0820), 0x0e },
++	{ CCI_REG8(0x0821), 0xb8 },
++	{ CCI_REG8(0x0822), 0x00 },
++	{ CCI_REG8(0x0823), 0x00 },
++	{ CCI_REG8(0x3e20), 0x01 },
++	{ CCI_REG8(0x3e37), 0x01 },
++	{ CCI_REG8(0x38a3), 0x02 },
++	{ CCI_REG8(0x38b4), 0x06 },
++	{ CCI_REG8(0x38b5), 0x17 },
++	{ CCI_REG8(0x38b6), 0x03 },
++	{ CCI_REG8(0x38b7), 0x6c },
++	{ CCI_REG8(0x38b8), 0x0c },
++	{ CCI_REG8(0x38b9), 0x18 },
++	{ CCI_REG8(0x38ba), 0x06 },
++	{ CCI_REG8(0x38bb), 0xcb },
++	{ CCI_REG8(0x38ac), 0x01 },
++	{ CCI_REG8(0x38ad), 0x00 },
++	{ CCI_REG8(0x38ae), 0x00 },
++	{ CCI_REG8(0x38af), 0x00 },
++	{ CCI_REG8(0x38b0), 0x00 },
++	{ CCI_REG8(0x38b1), 0x00 },
++	{ CCI_REG8(0x38b2), 0x00 },
++	{ CCI_REG8(0x38b3), 0x00 },
++	{ CCI_REG8(0x38a4), 0x00 },
++	{ CCI_REG8(0x38a5), 0x5a },
++	{ CCI_REG8(0x38a6), 0x00 },
++	{ CCI_REG8(0x38a7), 0x50 },
++	{ CCI_REG8(0x38a8), 0x02 },
++	{ CCI_REG8(0x38a9), 0x30 },
++	{ CCI_REG8(0x38aa), 0x02 },
++	{ CCI_REG8(0x38ab), 0x28 },
++	{ CCI_REG8(0x3e3b), 0x00 },
++	{ CCI_REG8(0x0106), 0x00 },
++	{ CCI_REG8(0x0b00), 0x00 },
++	{ CCI_REG8(0x3230), 0x00 },
++	{ CCI_REG8(0x3f14), 0x00 },
++	{ CCI_REG8(0x3f3c), 0x03 },
++	{ CCI_REG8(0x3f0d), 0x0a },
++	{ CCI_REG8(0x3fbc), 0x00 },
++	{ CCI_REG8(0x3c06), 0x00 },
++	{ CCI_REG8(0x3c07), 0x80 },
++	{ CCI_REG8(0x3c0a), 0x00 },
++	{ CCI_REG8(0x3c0b), 0x00 },
++	{ CCI_REG8(0x3f78), 0x01 },
++	{ CCI_REG8(0x3f79), 0x54 },
++	{ CCI_REG8(0x3f7c), 0x00 },
++	{ CCI_REG8(0x3f7d), 0x00 },
++};
++
++/* 2328x1746 at 60 fps, 2x2 binned; vendor (CamX) table */
++static const struct cci_reg_sequence mode_2328x1746_60_regs[] = {
++	{ CCI_REG8(0x0111), 0x03 },
++	{ CCI_REG8(0x0112), 0x0a },
++	{ CCI_REG8(0x0113), 0x0a },
++	{ CCI_REG8(0x0114), 0x02 },
++	{ CCI_REG8(0x0342), 0x17 },
++	{ CCI_REG8(0x0343), 0x20 },
++	{ CCI_REG8(0x0340), 0x07 },
++	{ CCI_REG8(0x0341), 0x09 },
++	{ CCI_REG8(0x0344), 0x00 },
++	{ CCI_REG8(0x0345), 0x00 },
++	{ CCI_REG8(0x0346), 0x00 },
++	{ CCI_REG8(0x0347), 0x02 },
++	{ CCI_REG8(0x0348), 0x12 },
++	{ CCI_REG8(0x0349), 0x2f },
++	{ CCI_REG8(0x034a), 0x0d },
++	{ CCI_REG8(0x034b), 0xa5 },
++	{ CCI_REG8(0x0220), 0x00 },
++	{ CCI_REG8(0x0221), 0x11 },
++	{ CCI_REG8(0x0222), 0x01 },
++	{ CCI_REG8(0x0900), 0x01 },
++	{ CCI_REG8(0x0901), 0x22 },
++	{ CCI_REG8(0x0902), 0x0a },
++	{ CCI_REG8(0x3f4c), 0x05 },
++	{ CCI_REG8(0x3f4d), 0x03 },
+ 	{ CCI_REG8(0x4254), 0x7f },
+-	{ IMX519_REG_SCALING_MODE, 0x00 },
+-	{ IMX519_REG_SCALE_M, 0x0010 },
+-	{ IMX519_REG_DIGITAL_CROP_X_OFFSET, 0x0000 },
+-	{ IMX519_REG_DIGITAL_CROP_Y_OFFSET, 0x0000 },
+-	{ IMX519_REG_DIGITAL_CROP_WIDTH, 0x0918 },
+-	{ IMX519_REG_DIGITAL_CROP_HEIGHT, 0x06d4 },
+-	{ IMX519_REG_X_OUTPUT_SIZE, 0x0918 },
+-	{ IMX519_REG_Y_OUTPUT_SIZE, 0x06d4 },
+-};
+-
+-/* 1080p C-PHY: 1920x1080 @ 60fps, line_length=0x25d9, frame_length=0x049c */
+-static const struct cci_reg_sequence mode_1920x1080_cphy_regs[] = {
+-	{ IMX519_REG_LINE_LENGTH_PCK, 0x25d9 },
+-	{ IMX519_REG_FRAME_LENGTH, 0x049c },
+-	{ IMX519_REG_X_ADDR_START, 0x0198 },
+-	{ IMX519_REG_Y_ADDR_START, 0x02a2 },
+-	{ IMX519_REG_X_ADDR_END, 0x1097 },
+-	{ IMX519_REG_Y_ADDR_END, 0x0b15 },
+-	{ IMX519_REG_HDR_MODE, 0x00 },
+-	{ IMX519_REG_HDR_RESOLUTION, 0x11 },
+-	{ IMX519_REG_EXPOSURE_RATIO, 0x01 },
+-	{ IMX519_REG_BINNING_MODE, 0x01 },
+-	{ IMX519_REG_BINNING_TYPE, 0x22 },
+-	{ IMX519_REG_BINNING_WEIGHTING, 0x0a },
++	{ CCI_REG8(0x0401), 0x00 },
++	{ CCI_REG8(0x0404), 0x00 },
++	{ CCI_REG8(0x0405), 0x10 },
++	{ CCI_REG8(0x0408), 0x00 },
++	{ CCI_REG8(0x0409), 0x00 },
++	{ CCI_REG8(0x040a), 0x00 },
++	{ CCI_REG8(0x040b), 0x00 },
++	{ CCI_REG8(0x040c), 0x09 },
++	{ CCI_REG8(0x040d), 0x18 },
++	{ CCI_REG8(0x040e), 0x06 },
++	{ CCI_REG8(0x040f), 0xd2 },
++	{ CCI_REG8(0x034c), 0x09 },
++	{ CCI_REG8(0x034d), 0x18 },
++	{ CCI_REG8(0x034e), 0x06 },
++	{ CCI_REG8(0x034f), 0xd2 },
++	{ CCI_REG8(0x0301), 0x06 },
++	{ CCI_REG8(0x0303), 0x04 },
++	{ CCI_REG8(0x0305), 0x04 },
++	{ CCI_REG8(0x0306), 0x01 },
++	{ CCI_REG8(0x0307), 0x40 },
++	{ CCI_REG8(0x0309), 0x0a },
++	{ CCI_REG8(0x030b), 0x02 },
++	{ CCI_REG8(0x030d), 0x04 },
++	{ CCI_REG8(0x030e), 0x01 },
++	{ CCI_REG8(0x030f), 0x12 },
++	{ CCI_REG8(0x0310), 0x01 },
++	{ CCI_REG8(0x0820), 0x09 },
++	{ CCI_REG8(0x0821), 0xa2 },
++	{ CCI_REG8(0x0822), 0x00 },
++	{ CCI_REG8(0x0823), 0x00 },
++	{ CCI_REG8(0x3e20), 0x01 },
++	{ CCI_REG8(0x3e37), 0x01 },
++	{ CCI_REG8(0x3e3b), 0x00 },
++	{ CCI_REG8(0x0106), 0x00 },
++	{ CCI_REG8(0x0b00), 0x00 },
++	{ CCI_REG8(0x3230), 0x00 },
++	{ CCI_REG8(0x3f14), 0x00 },
++	{ CCI_REG8(0x3f3c), 0x03 },
++	{ CCI_REG8(0x3f0d), 0x0a },
++	{ CCI_REG8(0x3fbc), 0x00 },
++	{ CCI_REG8(0x3c06), 0x00 },
++	{ CCI_REG8(0x3c07), 0x00 },
++	{ CCI_REG8(0x3c0a), 0x00 },
++	{ CCI_REG8(0x3c0b), 0xf0 },
++	{ CCI_REG8(0x3f78), 0x01 },
++	{ CCI_REG8(0x3f79), 0x38 },
++	{ CCI_REG8(0x3f7c), 0x00 },
++	{ CCI_REG8(0x3f7d), 0x00 },
++	{ CCI_REG8(0x38a3), 0x02 },
++	{ CCI_REG8(0x38b4), 0x03 },
++	{ CCI_REG8(0x38b5), 0x0b },
++	{ CCI_REG8(0x38b6), 0x02 },
++	{ CCI_REG8(0x38b7), 0x48 },
++	{ CCI_REG8(0x38b8), 0x06 },
++	{ CCI_REG8(0x38b9), 0x0c },
++	{ CCI_REG8(0x38ba), 0x04 },
++	{ CCI_REG8(0x38bb), 0x89 },
++	{ CCI_REG8(0x38ac), 0x01 },
++	{ CCI_REG8(0x38ad), 0x00 },
++	{ CCI_REG8(0x38ae), 0x00 },
++	{ CCI_REG8(0x38af), 0x00 },
++	{ CCI_REG8(0x38b0), 0x00 },
++	{ CCI_REG8(0x38b1), 0x00 },
++	{ CCI_REG8(0x38b2), 0x00 },
++	{ CCI_REG8(0x38b3), 0x00 },
++	{ CCI_REG8(0x38a4), 0x00 },
++	{ CCI_REG8(0x38a5), 0x5a },
++	{ CCI_REG8(0x38a6), 0x00 },
++	{ CCI_REG8(0x38a7), 0x50 },
++	{ CCI_REG8(0x38a8), 0x02 },
++	{ CCI_REG8(0x38a9), 0x30 },
++	{ CCI_REG8(0x38aa), 0x02 },
++	{ CCI_REG8(0x38ab), 0x28 },
++};
++
++/* 1920x1080 at 240 fps, 2x2 binned 16:9; vendor (CamX) table */
++static const struct cci_reg_sequence mode_1920x1080_240_regs[] = {
++	{ CCI_REG8(0x0111), 0x03 },
++	{ CCI_REG8(0x0112), 0x0a },
++	{ CCI_REG8(0x0113), 0x0a },
++	{ CCI_REG8(0x0114), 0x02 },
++	{ CCI_REG8(0x0342), 0x09 },
++	{ CCI_REG8(0x0343), 0xb0 },
++	{ CCI_REG8(0x0340), 0x04 },
++	{ CCI_REG8(0x0341), 0x98 },
++	{ CCI_REG8(0x0344), 0x00 },
++	{ CCI_REG8(0x0345), 0xd8 },
++	{ CCI_REG8(0x0346), 0x02 },
++	{ CCI_REG8(0x0347), 0x90 },
++	{ CCI_REG8(0x0348), 0x11 },
++	{ CCI_REG8(0x0349), 0x57 },
++	{ CCI_REG8(0x034a), 0x0b },
++	{ CCI_REG8(0x034b), 0x17 },
++	{ CCI_REG8(0x0220), 0x00 },
++	{ CCI_REG8(0x0221), 0x11 },
++	{ CCI_REG8(0x0222), 0x01 },
++	{ CCI_REG8(0x0900), 0x01 },
++	{ CCI_REG8(0x0901), 0x22 },
++	{ CCI_REG8(0x0902), 0x08 },
+ 	{ CCI_REG8(0x3f4c), 0x01 },
+ 	{ CCI_REG8(0x3f4d), 0x01 },
+ 	{ CCI_REG8(0x4254), 0x7f },
+-	{ IMX519_REG_SCALING_MODE, 0x00 },
+-	{ IMX519_REG_SCALE_M, 0x0010 },
+-	{ IMX519_REG_DIGITAL_CROP_X_OFFSET, 0x0000 },
+-	{ IMX519_REG_DIGITAL_CROP_Y_OFFSET, 0x0000 },
+-	{ IMX519_REG_DIGITAL_CROP_WIDTH, 0x0780 },
+-	{ IMX519_REG_DIGITAL_CROP_HEIGHT, 0x0438 },
+-	{ IMX519_REG_X_OUTPUT_SIZE, 0x0780 },
+-	{ IMX519_REG_Y_OUTPUT_SIZE, 0x0438 },
+-};
+-
+-/* 720p C-PHY: 1280x720 @ 120fps, line_length=0x1b3b, frame_length=0x0334 */
+-static const struct cci_reg_sequence mode_1280x720_cphy_regs[] = {
+-	{ IMX519_REG_LINE_LENGTH_PCK, 0x1b3b },
+-	{ IMX519_REG_FRAME_LENGTH, 0x0334 },
+-	{ IMX519_REG_X_ADDR_START, 0x0418 },
+-	{ IMX519_REG_Y_ADDR_START, 0x0412 },
+-	{ IMX519_REG_X_ADDR_END, 0x0e17 },
+-	{ IMX519_REG_Y_ADDR_END, 0x09b6 },
+-	{ IMX519_REG_HDR_MODE, 0x00 },
+-	{ IMX519_REG_HDR_RESOLUTION, 0x11 },
+-	{ IMX519_REG_EXPOSURE_RATIO, 0x01 },
+-	{ IMX519_REG_BINNING_MODE, 0x01 },
+-	{ IMX519_REG_BINNING_TYPE, 0x22 },
+-	{ IMX519_REG_BINNING_WEIGHTING, 0x0a },
++	{ CCI_REG8(0x0401), 0x00 },
++	{ CCI_REG8(0x0404), 0x00 },
++	{ CCI_REG8(0x0405), 0x10 },
++	{ CCI_REG8(0x0408), 0x00 },
++	{ CCI_REG8(0x0409), 0x60 },
++	{ CCI_REG8(0x040a), 0x00 },
++	{ CCI_REG8(0x040b), 0x06 },
++	{ CCI_REG8(0x040c), 0x07 },
++	{ CCI_REG8(0x040d), 0x80 },
++	{ CCI_REG8(0x040e), 0x04 },
++	{ CCI_REG8(0x040f), 0x38 },
++	{ CCI_REG8(0x034c), 0x07 },
++	{ CCI_REG8(0x034d), 0x80 },
++	{ CCI_REG8(0x034e), 0x04 },
++	{ CCI_REG8(0x034f), 0x38 },
++	{ CCI_REG8(0x0301), 0x06 },
++	{ CCI_REG8(0x0303), 0x04 },
++	{ CCI_REG8(0x0305), 0x04 },
++	{ CCI_REG8(0x0306), 0x01 },
++	{ CCI_REG8(0x0307), 0x5e },
++	{ CCI_REG8(0x0309), 0x0a },
++	{ CCI_REG8(0x030b), 0x02 },
++	{ CCI_REG8(0x030d), 0x04 },
++	{ CCI_REG8(0x030e), 0x01 },
++	{ CCI_REG8(0x030f), 0x54 },
++	{ CCI_REG8(0x0310), 0x01 },
++	{ CCI_REG8(0x0820), 0x0b },
++	{ CCI_REG8(0x0821), 0xf4 },
++	{ CCI_REG8(0x0822), 0x00 },
++	{ CCI_REG8(0x0823), 0x00 },
++	{ CCI_REG8(0x3e20), 0x01 },
++	{ CCI_REG8(0x3e37), 0x00 },
++	{ CCI_REG8(0x3e3b), 0x00 },
++	{ CCI_REG8(0x0106), 0x00 },
++	{ CCI_REG8(0x0b00), 0x00 },
++	{ CCI_REG8(0x3230), 0x00 },
++	{ CCI_REG8(0x3f14), 0x01 },
++	{ CCI_REG8(0x3f3c), 0x02 },
++	{ CCI_REG8(0x3f0d), 0x0a },
++	{ CCI_REG8(0x3fbc), 0x00 },
++	{ CCI_REG8(0x3c06), 0x00 },
++	{ CCI_REG8(0x3c07), 0x00 },
++	{ CCI_REG8(0x3c0a), 0x00 },
++	{ CCI_REG8(0x3c0b), 0x02 },
++	{ CCI_REG8(0x3f78), 0x00 },
++	{ CCI_REG8(0x3f79), 0x00 },
++	{ CCI_REG8(0x3f7c), 0x00 },
++	{ CCI_REG8(0x3f7d), 0x00 },
++};
++
++/* 1288x726 at 480 fps, binned and scaled; vendor (CamX) table */
++static const struct cci_reg_sequence mode_1288x726_480_regs[] = {
++	{ CCI_REG8(0x0111), 0x03 },
++	{ CCI_REG8(0x0112), 0x0a },
++	{ CCI_REG8(0x0113), 0x0a },
++	{ CCI_REG8(0x0114), 0x02 },
++	{ CCI_REG8(0x0342), 0x09 },
++	{ CCI_REG8(0x0343), 0xb0 },
++	{ CCI_REG8(0x0340), 0x04 },
++	{ CCI_REG8(0x0341), 0x98 },
++	{ CCI_REG8(0x0344), 0x00 },
++	{ CCI_REG8(0x0345), 0xd8 },
++	{ CCI_REG8(0x0346), 0x02 },
++	{ CCI_REG8(0x0347), 0x90 },
++	{ CCI_REG8(0x0348), 0x11 },
++	{ CCI_REG8(0x0349), 0x57 },
++	{ CCI_REG8(0x034a), 0x0b },
++	{ CCI_REG8(0x034b), 0x17 },
++	{ CCI_REG8(0x0220), 0x00 },
++	{ CCI_REG8(0x0221), 0x11 },
++	{ CCI_REG8(0x0222), 0x01 },
++	{ CCI_REG8(0x0900), 0x01 },
++	{ CCI_REG8(0x0901), 0x22 },
++	{ CCI_REG8(0x0902), 0x08 },
+ 	{ CCI_REG8(0x3f4c), 0x01 },
+ 	{ CCI_REG8(0x3f4d), 0x01 },
+ 	{ CCI_REG8(0x4254), 0x7f },
+-	{ IMX519_REG_SCALING_MODE, 0x00 },
+-	{ IMX519_REG_SCALE_M, 0x0010 },
+-	{ IMX519_REG_DIGITAL_CROP_X_OFFSET, 0x0000 },
+-	{ IMX519_REG_DIGITAL_CROP_Y_OFFSET, 0x0000 },
+-	{ IMX519_REG_DIGITAL_CROP_WIDTH, 0x0500 },
+-	{ IMX519_REG_DIGITAL_CROP_HEIGHT, 0x02d0 },
+-	{ IMX519_REG_X_OUTPUT_SIZE, 0x0500 },
+-	{ IMX519_REG_Y_OUTPUT_SIZE, 0x02d0 },
++	{ CCI_REG8(0x0401), 0x00 },
++	{ CCI_REG8(0x0404), 0x00 },
++	{ CCI_REG8(0x0405), 0x10 },
++	{ CCI_REG8(0x0408), 0x01 },
++	{ CCI_REG8(0x0409), 0x9c },
++	{ CCI_REG8(0x040a), 0x00 },
++	{ CCI_REG8(0x040b), 0xb6 },
++	{ CCI_REG8(0x040c), 0x05 },
++	{ CCI_REG8(0x040d), 0x08 },
++	{ CCI_REG8(0x040e), 0x02 },
++	{ CCI_REG8(0x040f), 0xd6 },
++	{ CCI_REG8(0x034c), 0x05 },
++	{ CCI_REG8(0x034d), 0x08 },
++	{ CCI_REG8(0x034e), 0x02 },
++	{ CCI_REG8(0x034f), 0xd6 },
++	{ CCI_REG8(0x0301), 0x06 },
++	{ CCI_REG8(0x0303), 0x02 },
++	{ CCI_REG8(0x0305), 0x04 },
++	{ CCI_REG8(0x0306), 0x01 },
++	{ CCI_REG8(0x0307), 0x5e },
++	{ CCI_REG8(0x0309), 0x0a },
++	{ CCI_REG8(0x030b), 0x01 },
++	{ CCI_REG8(0x030d), 0x04 },
++	{ CCI_REG8(0x030e), 0x01 },
++	{ CCI_REG8(0x030f), 0x05 },
++	{ CCI_REG8(0x0310), 0x01 },
++	{ CCI_REG8(0x0820), 0x12 },
++	{ CCI_REG8(0x0821), 0x5a },
++	{ CCI_REG8(0x0822), 0x00 },
++	{ CCI_REG8(0x0823), 0x00 },
++	{ CCI_REG8(0x3e20), 0x01 },
++	{ CCI_REG8(0x3e37), 0x00 },
++	{ CCI_REG8(0x3e3b), 0x00 },
++	{ CCI_REG8(0x0106), 0x00 },
++	{ CCI_REG8(0x0b00), 0x00 },
++	{ CCI_REG8(0x3230), 0x00 },
++	{ CCI_REG8(0x3f14), 0x01 },
++	{ CCI_REG8(0x3f3c), 0x02 },
++	{ CCI_REG8(0x3f0d), 0x0a },
++	{ CCI_REG8(0x3fbc), 0x00 },
++	{ CCI_REG8(0x3c06), 0x00 },
++	{ CCI_REG8(0x3c07), 0x00 },
++	{ CCI_REG8(0x3c0a), 0x00 },
++	{ CCI_REG8(0x3c0b), 0x02 },
++	{ CCI_REG8(0x3f78), 0x00 },
++	{ CCI_REG8(0x3f79), 0x00 },
++	{ CCI_REG8(0x3f7c), 0x00 },
++	{ CCI_REG8(0x3f7d), 0x00 },
+ };
+ 
+-/* D-PHY mode table - only full resolution for now */
+ static const struct imx519_mode imx519_modes_dphy[] = {
+ 	{
+ 		.width = 4656,
+@@ -766,134 +1071,128 @@
+ 	},
+ };
+ 
+-/* C-PHY mode table - full set of resolutions */
++/* C-PHY: the first entry is the one the device tree names */
++static const s64 imx519_link_freqs_cphy[] = {
++	IMX519_LINK_FREQ_CPHY,
++	975000000LL,	/* 4656x3496 */
++	628000000LL,	/* 4656x2616 */
++	822000000LL,	/* 2328x1746 */
++	1020000000LL,	/* 1920x1080 */
++	783000000LL,	/* 1288x726 */
++};
++
++/* C-PHY mode table: every mode of the vendor's firmware but the duplicates */
+ static const struct imx519_mode imx519_modes_cphy[] = {
+ 	{
+-		/* 16 mpix 10fps */
++		/* 30 fps, 16 MP */
+ 		.width = 4656,
+ 		.height = 3496,
+-		.line_length_pix = 0x4200,
++		.line_length_pix = 12800,
++		.pixel_rate = 1400000000LL,
++		.link_freq_index = 1,
+ 		.crop = {
+-			.left = IMX519_PIXEL_ARRAY_LEFT,
+-			.top = IMX519_PIXEL_ARRAY_TOP,
++			.left = IMX519_PIXEL_ARRAY_LEFT + 0,
++			.top = IMX519_PIXEL_ARRAY_TOP + 0,
+ 			.width = 4656,
+ 			.height = 3496,
+ 		},
+-		.timeperframe_min = {
+-			.numerator = 100,
+-			.denominator = 1000
+-		},
+-		.timeperframe_default = {
+-			.numerator = 100,
+-			.denominator = 1000
+-		},
++		.timeperframe_min = { .numerator = 100, .denominator = 3000 },
++		.timeperframe_default = { .numerator = 100, .denominator = 3000 },
+ 		.reg_list = {
+-			.num_of_regs = ARRAY_SIZE(mode_4656x3496_cphy_regs),
+-			.regs = mode_4656x3496_cphy_regs,
+-		}
++			.num_of_regs = ARRAY_SIZE(mode_4656x3496_30_regs),
++			.regs = mode_4656x3496_30_regs,
++		},
+ 	},
+ 	{
+-		/* 4K 21fps */
+-		.width = 3840,
+-		.height = 2160,
+-		.line_length_pix = 0x3870,
++		/* 60 fps, 16:9, the source of 4K60 */
++		.width = 4656,
++		.height = 2616,
++		.line_length_pix = 6400,
++		.pixel_rate = 1032000000LL,
++		.link_freq_index = 2,
+ 		.crop = {
+-			.left = IMX519_PIXEL_ARRAY_LEFT + 408,
+-			.top = IMX519_PIXEL_ARRAY_TOP + 672,
+-			.width = 3840,
+-			.height = 2160,
+-		},
+-		.timeperframe_min = {
+-			.numerator = 100,
+-			.denominator = 2100
+-		},
+-		.timeperframe_default = {
+-			.numerator = 100,
+-			.denominator = 2100
++			.left = IMX519_PIXEL_ARRAY_LEFT + 0,
++			.top = IMX519_PIXEL_ARRAY_TOP + 432,
++			.width = 4656,
++			.height = 2616,
+ 		},
++		.timeperframe_min = { .numerator = 100, .denominator = 6000 },
++		.timeperframe_default = { .numerator = 100, .denominator = 6000 },
+ 		.reg_list = {
+-			.num_of_regs = ARRAY_SIZE(mode_3840x2160_cphy_regs),
+-			.regs = mode_3840x2160_cphy_regs,
+-		}
++			.num_of_regs = ARRAY_SIZE(mode_4656x2616_60_regs),
++			.regs = mode_4656x2616_60_regs,
++		},
+ 	},
+ 	{
+-		/* 2x2 binned 30fps */
++		/* 60 fps, 2x2 binned */
+ 		.width = 2328,
+-		.height = 1748,
+-		.line_length_pix = 0x2412,
++		.height = 1746,
++		.line_length_pix = 5920,
++		.pixel_rate = 640000000LL,
++		.link_freq_index = 3,
+ 		.crop = {
+-			.left = IMX519_PIXEL_ARRAY_LEFT,
+-			.top = IMX519_PIXEL_ARRAY_TOP,
++			.left = IMX519_PIXEL_ARRAY_LEFT + 0,
++			.top = IMX519_PIXEL_ARRAY_TOP + 2,
+ 			.width = 4656,
+-			.height = 3496,
+-		},
+-		.timeperframe_min = {
+-			.numerator = 100,
+-			.denominator = 3000
+-		},
+-		.timeperframe_default = {
+-			.numerator = 100,
+-			.denominator = 3000
++			.height = 3492,
+ 		},
++		.timeperframe_min = { .numerator = 100, .denominator = 6000 },
++		.timeperframe_default = { .numerator = 100, .denominator = 6000 },
+ 		.reg_list = {
+-			.num_of_regs = ARRAY_SIZE(mode_2328x1748_cphy_regs),
+-			.regs = mode_2328x1748_cphy_regs,
+-		}
++			.num_of_regs = ARRAY_SIZE(mode_2328x1746_60_regs),
++			.regs = mode_2328x1746_60_regs,
++		},
+ 	},
+ 	{
+-		/* 1080p 60fps */
++		/* 240 fps, 2x2 binned 16:9 */
+ 		.width = 1920,
+ 		.height = 1080,
+-		.line_length_pix = 0x25D9,
++		.line_length_pix = 2480,
++		.pixel_rate = 700000000LL,
++		.link_freq_index = 4,
+ 		.crop = {
+-			.left = IMX519_PIXEL_ARRAY_LEFT + 408,
+-			.top = IMX519_PIXEL_ARRAY_TOP + 674,
+-			.width = 3840,
+-			.height = 2160,
+-		},
+-		.timeperframe_min = {
+-			.numerator = 100,
+-			.denominator = 6000
+-		},
+-		.timeperframe_default = {
+-			.numerator = 100,
+-			.denominator = 6000
++			.left = IMX519_PIXEL_ARRAY_LEFT + 216,
++			.top = IMX519_PIXEL_ARRAY_TOP + 656,
++			.width = 4224,
++			.height = 2184,
+ 		},
++		.timeperframe_min = { .numerator = 100, .denominator = 24000 },
++		.timeperframe_default = { .numerator = 100, .denominator = 24000 },
+ 		.reg_list = {
+-			.num_of_regs = ARRAY_SIZE(mode_1920x1080_cphy_regs),
+-			.regs = mode_1920x1080_cphy_regs,
+-		}
++			.num_of_regs = ARRAY_SIZE(mode_1920x1080_240_regs),
++			.regs = mode_1920x1080_240_regs,
++		},
+ 	},
+ 	{
+-		/* 720p 120fps */
+-		.width = 1280,
+-		.height = 720,
+-		.line_length_pix = 0x1B3B,
++		/* 480 fps, binned and scaled */
++		.width = 1288,
++		.height = 726,
++		.line_length_pix = 2480,
++		.pixel_rate = 1400000000LL,
++		.link_freq_index = 5,
+ 		.crop = {
+-			.left = IMX519_PIXEL_ARRAY_LEFT + 1048,
+-			.top = IMX519_PIXEL_ARRAY_TOP + 1042,
+-			.width = 2560,
+-			.height = 1440,
+-		},
+-		.timeperframe_min = {
+-			.numerator = 100,
+-			.denominator = 12000
+-		},
+-		.timeperframe_default = {
+-			.numerator = 100,
+-			.denominator = 12000
++			.left = IMX519_PIXEL_ARRAY_LEFT + 216,
++			.top = IMX519_PIXEL_ARRAY_TOP + 656,
++			.width = 4224,
++			.height = 2184,
+ 		},
++		.timeperframe_min = { .numerator = 100, .denominator = 48000 },
++		.timeperframe_default = { .numerator = 100, .denominator = 48000 },
+ 		.reg_list = {
+-			.num_of_regs = ARRAY_SIZE(mode_1280x720_cphy_regs),
+-			.regs = mode_1280x720_cphy_regs,
+-		}
++			.num_of_regs = ARRAY_SIZE(mode_1288x726_480_regs),
++			.regs = mode_1288x726_480_regs,
++		},
+ 	},
+ };
+ 
++static const s64 imx519_link_freqs_dphy[] = { IMX519_LINK_FREQ_DPHY };
++
+ /* PHY configuration descriptors */
+ static const struct imx519_phy_config imx519_phy_dphy = {
+ 	.bus_type = V4L2_MBUS_CSI2_DPHY,
+ 	.link_freq = IMX519_LINK_FREQ_DPHY,
++	.link_freqs = imx519_link_freqs_dphy,
++	.num_link_freqs = ARRAY_SIZE(imx519_link_freqs_dphy),
+ 	.pixel_rate = IMX519_PIXEL_RATE_DPHY,
+ 	.pixclk_hz = IMX519_PIXCLK_DPHY,
+ 	.num_lanes = 4,
+@@ -908,6 +1207,8 @@
+ static const struct imx519_phy_config imx519_phy_cphy = {
+ 	.bus_type = V4L2_MBUS_CSI2_CPHY,
+ 	.link_freq = IMX519_LINK_FREQ_CPHY,
++	.link_freqs = imx519_link_freqs_cphy,
++	.num_link_freqs = ARRAY_SIZE(imx519_link_freqs_cphy),
+ 	.pixel_rate = IMX519_PIXEL_RATE_CPHY,
+ 	.pixclk_hz = IMX519_PIXCLK_CPHY,
+ 	.num_lanes = 3,
+@@ -986,6 +1287,7 @@
+ 	struct v4l2_ctrl_handler ctrl_handler;
+ 	/* V4L2 Controls */
+ 	struct v4l2_ctrl *pixel_rate;
++	struct v4l2_ctrl *link_freq;
+ 	struct v4l2_ctrl *exposure;
+ 	struct v4l2_ctrl *vflip;
+ 	struct v4l2_ctrl *hflip;
+@@ -1304,7 +1606,8 @@
+ {
+ 	u64 frame_length;
+ 
+-	frame_length = (u64)timeperframe->numerator * imx519->phy_cfg->pixclk_hz;
++	frame_length = (u64)timeperframe->numerator *
++		       (mode->pixel_rate ?: imx519->phy_cfg->pixclk_hz);
+ 	do_div(frame_length,
+ 	       (u64)timeperframe->denominator * mode->line_length_pix);
+ 
+@@ -1344,6 +1647,10 @@
+ 	 */
+ 	hblank = mode->line_length_pix - mode->width;
+ 	__v4l2_ctrl_modify_range(imx519->hblank, hblank, hblank, 1, hblank);
++
++	__v4l2_ctrl_s_ctrl(imx519->link_freq, mode->link_freq_index);
++	__v4l2_ctrl_s_ctrl_int64(imx519->pixel_rate,
++				 mode->pixel_rate ?: imx519->phy_cfg->pixel_rate);
+ }
+ 
+ static int imx519_set_pad_format(struct v4l2_subdev *sd,
+@@ -1708,7 +2015,6 @@
+ 	struct v4l2_ctrl_handler *ctrl_hdlr;
+ 	struct i2c_client *client = v4l2_get_subdevdata(&imx519->sd);
+ 	struct v4l2_fwnode_device_properties props;
+-	struct v4l2_ctrl *link_freq;
+ 	unsigned int i;
+ 	int ret;
+ 
+@@ -1723,17 +2029,17 @@
+ 	/* By default, PIXEL_RATE is read only */
+ 	imx519->pixel_rate = v4l2_ctrl_new_std(ctrl_hdlr, &imx519_ctrl_ops,
+ 					       V4L2_CID_PIXEL_RATE,
+-					       imx519->phy_cfg->pixel_rate,
+-					       imx519->phy_cfg->pixel_rate, 1,
++					       1, S64_MAX, 1,
+ 					       imx519->phy_cfg->pixel_rate);
+ 
+ 	/* LINK_FREQ is also read only */
+-	link_freq =
++	imx519->link_freq =
+ 		v4l2_ctrl_new_int_menu(ctrl_hdlr, &imx519_ctrl_ops,
+ 				       V4L2_CID_LINK_FREQ,
+-				       0, 0, &imx519->phy_cfg->link_freq);
+-	if (link_freq)
+-		link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++				       imx519->phy_cfg->num_link_freqs - 1, 0,
++				       imx519->phy_cfg->link_freqs);
++	if (imx519->link_freq)
++		imx519->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+ 
+ 	/*
+ 	 * Create the controls here, but mode specific limits are setup
