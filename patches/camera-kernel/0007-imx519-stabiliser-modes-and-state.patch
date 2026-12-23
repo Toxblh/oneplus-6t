@@ -1,0 +1,223 @@
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Wed, 23 Dec 2026 22:25:18 +0000
+Subject: [PATCH] media: i2c: imx519: choose the stabiliser mode, read its gyro and lens
+
+Add a menu for the mode of the stabiliser, still chosen by the aspect ratio by
+default, and centre the lens before changing it, as the GPL driver of Motorola
+does. Add a read-only control with the gyro values and the position of the
+lens, stamped with the clock of the frames.
+
+Signed-off-by: Anton Palgunov <toxblh@gmail.com>
+---
+diff --git a/drivers/media/i2c/imx519.c b/drivers/media/i2c/imx519.c
+index c385c05..5539fae 100644
+--- a/drivers/media/i2c/imx519.c
++++ b/drivers/media/i2c/imx519.c
+@@ -1334,8 +1334,10 @@ struct imx519 {
+ 	/* Optical stabiliser in the same module; vois is NULL without one */
+ 	struct regulator *vois;
+ 	struct v4l2_ctrl *ois;
++	struct v4l2_ctrl *ois_mode;
+ 	struct work_struct ois_work;
+ 	bool ois_ready;
++	u8 ois_running;		/* the mode the lens is moving in, 0: centred */
+ 
+ 	/* PHY configuration (C-PHY or D-PHY), set at probe */
+ 	const struct imx519_phy_config *phy_cfg;
+@@ -1460,6 +1462,13 @@ static int imx519_set_frame_length(struct imx519 *imx519, unsigned int val)
+ #define BU24218_MODE		0x6021
+ #define BU24218_MODE_FILM	0x61
+ #define BU24218_MODE_STILL	0x7b
++#define BU24218_MODE_EXPOSURE	0x03
++#define BU24218_GYRO		0x6040	/* 4 values of 16 bits */
++#define BU24218_LENS		0x6058	/* X and Y, 8 bits */
++
++/* Private controls, above the ranges given out in v4l2-controls.h */
++#define IMX519_CID_OIS_MODE	(V4L2_CID_USER_BASE + 0x1f00)
++#define IMX519_CID_OIS_STATE	(V4L2_CID_USER_BASE + 0x1f01)
+ #define BU24218_STATUS		0x6024
+ #define BU24218_START		0xf006
+ #define BU24218_SUM		0xf008
+@@ -1524,23 +1533,89 @@ static int bu24218_read(struct imx519 *imx519, u16 addr, u16 reg, u8 *data,
+ 	return 0;
+ }
+ 
+-/* Follow the control: hold the lens still, or move it against the hand. */
+-static int bu24218_apply(struct imx519 *imx519, bool on)
++static const char * const bu24218_modes[] = {
++	"Auto", "Preview", "Exposure", "Video",
++};
++
++/* Follow the controls: hold the lens still, or move it against the hand. */
++static int bu24218_apply(struct imx519 *imx519, bool on, u32 mode)
+ {
+-	const struct imx519_mode *mode = imx519->mode;
+-	bool film = mode->width * 9 >= mode->height * 15;
++	const struct imx519_mode *size = imx519->mode;
++	static const u8 modes[] = {
++		0, BU24218_MODE_STILL, BU24218_MODE_EXPOSURE, BU24218_MODE_FILM,
++	};
++	u8 val = 0;
+ 	int ret;
+ 
+-	if (!on)
+-		return bu24218_write8(imx519, BU24218_CTRL, BU24218_CTRL_CENTRE);
++	if (on)
++		val = modes[mode] ?: size->width * 9 >= size->height * 15 ?
++			BU24218_MODE_FILM : BU24218_MODE_STILL;
++	if (val == imx519->ois_running)
++		return 0;
+ 
+-	ret = bu24218_write8(imx519, BU24218_MODE,
+-			     film ? BU24218_MODE_FILM : BU24218_MODE_STILL);
++	/*
++	 * The mode is changed with the lens in the centre.
++	 * ponytail: the wait holds up exposure for 3 frames; use a delayed
++	 * work if the mode is ever changed while filming.
++	 */
++	if (imx519->ois_running) {
++		ret = bu24218_write8(imx519, BU24218_CTRL, BU24218_CTRL_CENTRE);
++		if (ret)
++			return ret;
++		imx519->ois_running = 0;
++		if (val)
++			msleep(100);
++	}
++	if (!val)
++		return 0;
++
++	ret = bu24218_write8(imx519, BU24218_MODE, val);
+ 	if (!ret)
+ 		ret = bu24218_write8(imx519, BU24218_CTRL, BU24218_CTRL_ON);
++	if (!ret)
++		imx519->ois_running = val;
+ 	return ret;
+ }
+ 
++/*
++ * CLOCK_MONOTONIC in ns, the clock of buffers and V4L2_EVENT_FRAME_SYNC; four
++ * gyroscope values; X and Y of the lens. All as the chip gives them.
++ */
++static int imx519_get_volatile_ctrl(struct v4l2_ctrl *ctrl)
++{
++	struct imx519 *imx519 =
++		container_of(ctrl->handler, struct imx519, ctrl_handler);
++	s64 *out = ctrl->p_new.p_s64;
++	u8 gyro[8], lens[2];
++	ktime_t start;
++	int ret, i;
++
++	if (ctrl->id != IMX519_CID_OIS_STATE)
++		return -EINVAL;
++	/* No error: this would fail the reading of all controls at once. */
++	memset(out, 0, 7 * sizeof(*out));
++	if (!imx519->ois_ready)
++		return 0;
++
++	start = ktime_get();
++	ret = bu24218_read(imx519, BU24218_ADDR, BU24218_GYRO, gyro,
++			   sizeof(gyro));
++	if (!ret)
++		ret = bu24218_read(imx519, BU24218_ADDR, BU24218_LENS, lens,
++				   sizeof(lens));
++	if (ret)
++		return ret;
++
++	/* the middle of the transfer */
++	out[0] = (ktime_to_ns(start) + ktime_get_ns()) / 2;
++	for (i = 0; i < 4; i++)
++		out[1 + i] = (s16)get_unaligned_be16(gyro + 2 * i);
++	out[5] = lens[0];
++	out[6] = lens[1];
++
++	return 0;
++}
++
+ /* 0.2 s of I2C: done beside the running stream rather than before it */
+ static void bu24218_start(struct work_struct *work)
+ {
+@@ -1627,7 +1702,9 @@ static void bu24218_start(struct work_struct *work)
+ 	/* From here on the control does it itself, see imx519_set_ctrl(). */
+ 	mutex_lock(&imx519->mutex);
+ 	imx519->ois_ready = true;
+-	ret = bu24218_apply(imx519, imx519->ois->val);
++	imx519->ois_running = 0;
++	ret = bu24218_apply(imx519, imx519->ois->cur.val,
++			    imx519->ois_mode->cur.val);
+ 	mutex_unlock(&imx519->mutex);
+ out:
+ 	release_firmware(fw);
+@@ -1721,7 +1798,8 @@ static int imx519_set_ctrl(struct v4l2_ctrl *ctrl)
+ 		break;
+ 	case V4L2_CID_IMAGE_STABILIZATION:
+ 		if (imx519->ois_ready)
+-			ret = bu24218_apply(imx519, ctrl->val);
++			ret = bu24218_apply(imx519, imx519->ois->val,
++					    imx519->ois_mode->val);
+ 		break;
+ 	case V4L2_CID_HBLANK:
+ 	case V4L2_CID_LINK_FREQ:
+@@ -1743,6 +1821,28 @@ static int imx519_set_ctrl(struct v4l2_ctrl *ctrl)
+ 
+ static const struct v4l2_ctrl_ops imx519_ctrl_ops = {
+ 	.s_ctrl = imx519_set_ctrl,
++	.g_volatile_ctrl = imx519_get_volatile_ctrl,
++};
++
++static const struct v4l2_ctrl_config imx519_ois_mode = {
++	.ops = &imx519_ctrl_ops,
++	.id = IMX519_CID_OIS_MODE,
++	.name = "Stabilizer Mode",
++	.type = V4L2_CTRL_TYPE_MENU,
++	.max = ARRAY_SIZE(bu24218_modes) - 1,
++	.qmenu = bu24218_modes,
++};
++
++static const struct v4l2_ctrl_config imx519_ois_state = {
++	.ops = &imx519_ctrl_ops,
++	.id = IMX519_CID_OIS_STATE,
++	.name = "Stabilizer State",
++	.type = V4L2_CTRL_TYPE_INTEGER64,
++	.flags = V4L2_CTRL_FLAG_READ_ONLY | V4L2_CTRL_FLAG_VOLATILE,
++	.min = S64_MIN,
++	.max = S64_MAX,
++	.step = 1,
++	.dims = { 7 },
+ };
+ 
+ static int imx519_enum_mbus_code(struct v4l2_subdev *sd,
+@@ -2114,6 +2214,9 @@ static void imx519_stop_streaming(struct imx519 *imx519)
+ 	struct i2c_client *client = v4l2_get_subdevdata(&imx519->sd);
+ 	int ret;
+ 
++	/* The next start loads the stabiliser again, do not touch it by then. */
++	imx519->ois_ready = false;
++
+ 	/* set stream off register */
+ 	ret = cci_write(imx519->regmap, IMX519_REG_MODE_SELECT,
+ 			IMX519_MODE_STANDBY, NULL);
+@@ -2376,10 +2479,14 @@ static int imx519_init_controls(struct imx519 *imx519)
+ 	if (imx519->hblank)
+ 		imx519->hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+ 
+-	if (imx519->vois)
++	if (imx519->vois) {
+ 		imx519->ois = v4l2_ctrl_new_std(ctrl_hdlr, &imx519_ctrl_ops,
+ 						V4L2_CID_IMAGE_STABILIZATION,
+ 						0, 1, 1, 1);
++		imx519->ois_mode = v4l2_ctrl_new_custom(ctrl_hdlr,
++							&imx519_ois_mode, NULL);
++		v4l2_ctrl_new_custom(ctrl_hdlr, &imx519_ois_state, NULL);
++	}
+ 
+ 	imx519->exposure = v4l2_ctrl_new_std(ctrl_hdlr, &imx519_ctrl_ops,
+ 					     V4L2_CID_EXPOSURE,
+@@ -2440,6 +2547,8 @@ static int imx519_init_controls(struct imx519 *imx519)
+ 	}
+ 
+ 	v4l2_ctrl_cluster(3, &imx519->exposure);
++	if (imx519->vois)
++		v4l2_ctrl_cluster(2, &imx519->ois);
+ 
+ 	ret = v4l2_fwnode_device_parse(&client->dev, &props);
+ 	if (ret)

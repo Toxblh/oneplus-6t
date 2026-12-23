@@ -1,0 +1,258 @@
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Wed, 23 Dec 2026 22:25:18 +0000
+Subject: [PATCH] media: i2c: imx519: describe phase data, set exposure and gains together
+
+Report the embedded data and the phase detection data of the mode in
+.get_frame_desc. Count the phase statistics over the fixed 16x12 grid, whose
+layout is known from libcamera, unless pdaf_grid is off.
+
+Write exposure and both gains under the grouped parameter hold, so that a
+change takes effect in one frame. Do the same for VBLANK: it changes the long
+exposure factor, by which the exposure register is divided, but the register
+was not written again, and the exposure came out wrong by a power of two.
+
+Signed-off-by: Anton Palgunov <toxblh@gmail.com>
+---
+diff --git a/drivers/media/i2c/imx519.c b/drivers/media/i2c/imx519.c
+index e959f2f..726bfbb 100644
+--- a/drivers/media/i2c/imx519.c
++++ b/drivers/media/i2c/imx519.c
+@@ -16,6 +16,7 @@
+ #include <linux/of_device.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regulator/consumer.h>
++#include <media/mipi-csi2.h>
+ #include <media/v4l2-cci.h>
+ #include <media/v4l2-ctrls.h>
+ #include <media/v4l2-device.h>
+@@ -129,6 +130,9 @@
+ #define IMX519_LONG_EXP_SHIFT_MAX	7
+ #define IMX519_LONG_EXP_SHIFT_REG	CCI_REG8(0x3100)
+ 
++/* Registers written while it is set take effect together, in one frame */
++#define IMX519_REG_GROUP_HOLD		CCI_REG8(0x0104)
++
+ /* Exposure control */
+ #define IMX519_REG_EXPOSURE		CCI_REG16(0x0202)
+ #define IMX519_EXPOSURE_OFFSET		32
+@@ -191,6 +195,21 @@ enum pad_types {
+ #define IMX519_PIXEL_ARRAY_WIDTH	4656U
+ #define IMX519_PIXEL_ARRAY_HEIGHT	3496U
+ 
++/*
++ * Phase detection data, sent in virtual channel 0 after the image: either the
++ * phase pixels themselves (560x832, RAW10), or one line of statistics counted
++ * by the sensor.
++ */
++#define IMX519_DT_PD_PIXELS		0x34
++#define IMX519_DT_PD_STATS		0x36
++
++/* Areas of the statistics: 0 is the fixed grid of 16x12, 2 is windows */
++#define IMX519_REG_PD_AREAS		CCI_REG8(0x38a3)
++
++static bool pdaf_grid = true;
++module_param(pdaf_grid, bool, 0644);
++MODULE_PARM_DESC(pdaf_grid, "phase statistics over a 16x12 grid, not the vendor's window (default: on)");
++
+ struct imx519_reg_list {
+ 	unsigned int num_of_regs;
+ 	const struct cci_reg_sequence *regs;
+@@ -207,6 +226,7 @@ struct imx519_mode {
+ 	struct v4l2_fract timeperframe_min;
+ 	struct v4l2_fract timeperframe_default;
+ 	struct imx519_reg_list reg_list;
++	u8 pdaf_dt;			/* 0: no phase detection data */
+ };
+ 
+ /* PHY-specific configuration (link rate, PLL, signaling) */
+@@ -1103,6 +1123,7 @@ static const struct imx519_mode imx519_modes_cphy[] = {
+ 			.num_of_regs = ARRAY_SIZE(mode_4656x3496_30_regs),
+ 			.regs = mode_4656x3496_30_regs,
+ 		},
++		.pdaf_dt = IMX519_DT_PD_PIXELS,
+ 	},
+ 	{
+ 		/* 60 fps, 16:9, the source of 4K60 */
+@@ -1123,6 +1144,7 @@ static const struct imx519_mode imx519_modes_cphy[] = {
+ 			.num_of_regs = ARRAY_SIZE(mode_4656x2616_60_regs),
+ 			.regs = mode_4656x2616_60_regs,
+ 		},
++		.pdaf_dt = IMX519_DT_PD_STATS,
+ 	},
+ 	{
+ 		/* 60 fps, 2x2 binned */
+@@ -1143,6 +1165,7 @@ static const struct imx519_mode imx519_modes_cphy[] = {
+ 			.num_of_regs = ARRAY_SIZE(mode_2328x1746_60_regs),
+ 			.regs = mode_2328x1746_60_regs,
+ 		},
++		.pdaf_dt = IMX519_DT_PD_STATS,
+ 	},
+ 	{
+ 		/* 240 fps, 2x2 binned 16:9 */
+@@ -1289,7 +1312,10 @@ struct imx519 {
+ 	/* V4L2 Controls */
+ 	struct v4l2_ctrl *pixel_rate;
+ 	struct v4l2_ctrl *link_freq;
++	/* a cluster, written as one group */
+ 	struct v4l2_ctrl *exposure;
++	struct v4l2_ctrl *again;
++	struct v4l2_ctrl *dgain;
+ 	struct v4l2_ctrl *vflip;
+ 	struct v4l2_ctrl *hflip;
+ 	struct v4l2_ctrl *vblank;
+@@ -1599,6 +1625,27 @@ out:
+ 		dev_warn(&client->dev, "stabiliser did not start: %d\n", ret);
+ }
+ 
++/* Exposure and gains; frame_length is 0 when it stays. All or nothing. */
++static int imx519_set_group(struct imx519 *imx519, unsigned int frame_length,
++			    u32 exposure, u32 again, u32 dgain)
++{
++	int ret = 0, err;
++
++	cci_write(imx519->regmap, IMX519_REG_GROUP_HOLD, 1, &ret);
++	/* It sets the long exposure factor, which divides the exposure. */
++	if (!ret && frame_length)
++		ret = imx519_set_frame_length(imx519, frame_length);
++	cci_write(imx519->regmap, IMX519_REG_EXPOSURE,
++		  exposure >> imx519->long_exp_shift, &ret);
++	cci_write(imx519->regmap, IMX519_REG_ANALOG_GAIN, again, &ret);
++	cci_write(imx519->regmap, IMX519_REG_DIGITAL_GAIN, dgain, &ret);
++
++	/* Release it even after an error */
++	err = cci_write(imx519->regmap, IMX519_REG_GROUP_HOLD, 0, NULL);
++
++	return ret ?: err;
++}
++
+ static int imx519_set_ctrl(struct v4l2_ctrl *ctrl)
+ {
+ 	struct imx519 *imx519 =
+@@ -1621,17 +1668,10 @@ static int imx519_set_ctrl(struct v4l2_ctrl *ctrl)
+ 		return 0;
+ 
+ 	switch (ctrl->id) {
+-	case V4L2_CID_ANALOGUE_GAIN:
+-		cci_write(imx519->regmap, IMX519_REG_ANALOG_GAIN,
+-			  ctrl->val, &ret);
+-		break;
+ 	case V4L2_CID_EXPOSURE:
+-		cci_write(imx519->regmap, IMX519_REG_EXPOSURE,
+-			  ctrl->val >> imx519->long_exp_shift, &ret);
+-		break;
+-	case V4L2_CID_DIGITAL_GAIN:
+-		cci_write(imx519->regmap, IMX519_REG_DIGITAL_GAIN,
+-			  ctrl->val, &ret);
++		/* the gains are in its cluster */
++		ret = imx519_set_group(imx519, 0, imx519->exposure->val,
++				       imx519->again->val, imx519->dgain->val);
+ 		break;
+ 	case V4L2_CID_TEST_PATTERN:
+ 		cci_write(imx519->regmap, IMX519_REG_TEST_PATTERN,
+@@ -1659,8 +1699,15 @@ static int imx519_set_ctrl(struct v4l2_ctrl *ctrl)
+ 			  imx519->hflip->val | imx519->vflip->val << 1, &ret);
+ 		break;
+ 	case V4L2_CID_VBLANK:
+-		ret = imx519_set_frame_length(imx519,
+-					      imx519->mode->height + ctrl->val);
++		/*
++		 * The exposure register holds the exposure divided by the
++		 * factor of the frame length: rewrite both.
++		 */
++		ret = imx519_set_group(imx519,
++				       imx519->mode->height + ctrl->val,
++				       imx519->exposure->cur.val,
++				       imx519->again->cur.val,
++				       imx519->dgain->cur.val);
+ 		break;
+ 	case V4L2_CID_IMAGE_STABILIZATION:
+ 		if (imx519->ois_ready)
+@@ -1909,6 +1956,33 @@ static int imx519_set_pad_format(struct v4l2_subdev *sd,
+ 	return 0;
+ }
+ 
++static int imx519_get_frame_desc(struct v4l2_subdev *sd, unsigned int pad,
++				 struct v4l2_mbus_frame_desc *fd)
++{
++	struct imx519 *imx519 = to_imx519(sd);
++
++	if (pad != IMAGE_PAD)
++		return -EINVAL;
++
++	mutex_lock(&imx519->mutex);
++
++	fd->type = V4L2_MBUS_FRAME_DESC_TYPE_CSI2;
++	fd->entry[0].pixelcode = imx519_get_format_code(imx519);
++	fd->entry[0].bus.csi2.dt = MIPI_CSI2_DT_RAW10;
++	fd->entry[1].pixelcode = MEDIA_BUS_FMT_META_8;
++	fd->entry[1].bus.csi2.dt = MIPI_CSI2_DT_EMBEDDED_8B;
++	fd->num_entries = 2;
++	if (imx519->mode->pdaf_dt) {
++		fd->entry[2].pixelcode = MEDIA_BUS_FMT_META_10;
++		fd->entry[2].bus.csi2.dt = imx519->mode->pdaf_dt;
++		fd->num_entries = 3;
++	}
++
++	mutex_unlock(&imx519->mutex);
++
++	return 0;
++}
++
+ static const struct v4l2_rect *
+ __imx519_get_pad_crop(struct imx519 *imx519, struct v4l2_subdev_state *sd_state,
+ 		      unsigned int pad, enum v4l2_subdev_format_whence which)
+@@ -1996,6 +2070,11 @@ static int imx519_start_streaming(struct imx519 *imx519)
+ 		dev_err(&client->dev, "%s failed to set mode\n", __func__);
+ 		return ret;
+ 	}
++	if (imx519->mode->pdaf_dt == IMX519_DT_PD_STATS && pdaf_grid) {
++		ret = cci_write(imx519->regmap, IMX519_REG_PD_AREAS, 0, NULL);
++		if (ret)
++			return ret;
++	}
+ 
+ 	/* Apply customized values from user */
+ 	ret =  __v4l2_ctrl_handler_setup(imx519->sd.ctrl_handler);
+@@ -2220,6 +2299,7 @@ static const struct v4l2_subdev_pad_ops imx519_pad_ops = {
+ 	.set_fmt = imx519_set_pad_format,
+ 	.get_selection = imx519_get_selection,
+ 	.enum_frame_size = imx519_enum_frame_size,
++	.get_frame_desc = imx519_get_frame_desc,
+ };
+ 
+ static const struct v4l2_subdev_ops imx519_subdev_ops = {
+@@ -2289,13 +2369,19 @@ static int imx519_init_controls(struct imx519 *imx519)
+ 					     IMX519_EXPOSURE_STEP,
+ 					     IMX519_EXPOSURE_DEFAULT);
+ 
+-	v4l2_ctrl_new_std(ctrl_hdlr, &imx519_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,
+-			  IMX519_ANA_GAIN_MIN, IMX519_ANA_GAIN_MAX,
+-			  IMX519_ANA_GAIN_STEP, IMX519_ANA_GAIN_DEFAULT);
++	imx519->again = v4l2_ctrl_new_std(ctrl_hdlr, &imx519_ctrl_ops,
++					  V4L2_CID_ANALOGUE_GAIN,
++					  IMX519_ANA_GAIN_MIN,
++					  IMX519_ANA_GAIN_MAX,
++					  IMX519_ANA_GAIN_STEP,
++					  IMX519_ANA_GAIN_DEFAULT);
+ 
+-	v4l2_ctrl_new_std(ctrl_hdlr, &imx519_ctrl_ops, V4L2_CID_DIGITAL_GAIN,
+-			  IMX519_DGTL_GAIN_MIN, IMX519_DGTL_GAIN_MAX,
+-			  IMX519_DGTL_GAIN_STEP, IMX519_DGTL_GAIN_DEFAULT);
++	imx519->dgain = v4l2_ctrl_new_std(ctrl_hdlr, &imx519_ctrl_ops,
++					  V4L2_CID_DIGITAL_GAIN,
++					  IMX519_DGTL_GAIN_MIN,
++					  IMX519_DGTL_GAIN_MAX,
++					  IMX519_DGTL_GAIN_STEP,
++					  IMX519_DGTL_GAIN_DEFAULT);
+ 
+ 	imx519->hflip = v4l2_ctrl_new_std(ctrl_hdlr, &imx519_ctrl_ops,
+ 					  V4L2_CID_HFLIP, 0, 1, 1, 0);
+@@ -2334,6 +2420,8 @@ static int imx519_init_controls(struct imx519 *imx519)
+ 		goto error;
+ 	}
+ 
++	v4l2_ctrl_cluster(3, &imx519->exposure);
++
+ 	ret = v4l2_fwnode_device_parse(&client->dev, &props);
+ 	if (ret)
+ 		goto error;

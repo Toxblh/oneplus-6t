@@ -1,0 +1,273 @@
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Wed, 23 Dec 2026 22:25:18 +0000
+Subject: [PATCH] media: qcom: camss: receive metadata on RDI and report frame starts
+
+A sensor may send embedded data and phase detection data in virtual channel 0
+next to the image, told apart by the CSI-2 data type only. When a source pad of
+a gen2 CSID has the format META_8 or META_10, take the data type from
+.get_frame_desc of the sensor and leave virtual channel 0 to that RDI. The
+parameter meta_dt overrides the data type.
+
+Also send V4L2_EVENT_FRAME_SYNC from the CSID, so that the user space can set
+exposure per frame, align two cameras and time a flash.
+
+Signed-off-by: Anton Palgunov <toxblh@gmail.com>
+---
+diff --git a/drivers/media/platform/qcom/camss/camss-csid-gen2.c b/drivers/media/platform/qcom/camss/camss-csid-gen2.c
+index 6803808..97167fe 100644
+--- a/drivers/media/platform/qcom/camss/camss-csid-gen2.c
++++ b/drivers/media/platform/qcom/camss/camss-csid-gen2.c
+@@ -11,6 +11,7 @@
+ #include <linux/io.h>
+ #include <linux/kernel.h>
+ #include <linux/of.h>
++#include <media/v4l2-event.h>
+ 
+ #include "camss-csid.h"
+ #include "camss-csid-gen2.h"
+@@ -36,6 +37,7 @@
+ #define		IPP_IRQ_FIFO_OVERFLOW		BIT(2)
+ #define		IPP_IRQ_INPUT_EOF		BIT(9)
+ #define		IPP_IRQ_INPUT_SOF		BIT(12)
++#define		RDI_IRQ_INPUT_SOF		BIT(12)
+ 
+ #define CSID_IPP_CFG0				0x200
+ #define		IPP_CFG0_FORMAT_MEASURE_EN	BIT(0)
+@@ -296,6 +298,45 @@ static void __csid_configure_testgen(struct csid_device *csid, u8 enable, u8 por
+ 	writel_relaxed(val, csid->base + CSID_TPG_CTRL);
+ }
+ 
++static int meta_dt = -1;
++module_param(meta_dt, int, 0644);
++MODULE_PARM_DESC(meta_dt, "CSI-2 data type for metadata pads (default: ask the sensor)");
++
++/* The data type which the sensor uses for a metadata format */
++static u8 csid_metadata_dt(struct csid_device *csid,
++			   const struct csid_format_info *format)
++{
++	struct v4l2_mbus_frame_desc fd = { };
++	struct media_pad *pad;
++	unsigned int i;
++
++	if (meta_dt >= 0)
++		return meta_dt & 0x3f;
++
++	pad = camss_find_sensor_pad(&csid->subdev.entity);
++	if (pad && !v4l2_subdev_call(media_entity_to_v4l2_subdev(pad->entity),
++				     pad, get_frame_desc, pad->index, &fd) &&
++	    fd.type == V4L2_MBUS_FRAME_DESC_TYPE_CSI2)
++		for (i = 0; i < fd.num_entries; i++)
++			if (fd.entry[i].pixelcode == format->code)
++				return fd.entry[i].bus.csi2.dt;
++
++	dev_warn(csid->camss->dev,
++		 "CSID%d: the sensor does not send metadata 0x%x in this mode\n",
++		 csid->id, format->code);
++	return format->data_type;
++}
++
++static void csid_frame_sync(struct csid_device *csid)
++{
++	struct v4l2_event ev = {
++		.type = V4L2_EVENT_FRAME_SYNC,
++		.u.frame_sync.frame_sequence = csid->frame_sequence++,
++	};
++
++	v4l2_event_queue(csid->subdev.devnode, &ev);
++}
++
+ static void __csid_configure_rdi_stream(struct csid_device *csid, u8 enable, u8 vc)
+ {
+ 	/* Source pads matching RDI channels on hardware. Pad 1 -> RDI0, Pad 2 -> RDI1, etc. */
+@@ -318,51 +359,64 @@ static void __csid_configure_rdi_stream(struct csid_device *csid, u8 enable, u8
+ 	 * CID   : VC 3:0 << 2 | DT_ID 1:0
+ 	 */
+ 	u8 dt_id = vc & 0x03;
++	u8 data_type = format->data_type;
++	u8 rdi = vc;
++
++	/*
++	 * Metadata comes in virtual channel 0 along with the image, and is
++	 * told from it by the data type. dt_id is still that of the RDI, so
++	 * the CIDs differ.
++	 */
++	if (format->code == MEDIA_BUS_FMT_META_8 ||
++	    format->code == MEDIA_BUS_FMT_META_10) {
++		data_type = csid_metadata_dt(csid, format);
++		vc = 0;
++	}
+ 
+ 	val = 1 << RDI_CFG0_BYTE_CNTR_EN;
+ 	val |= 1 << RDI_CFG0_FORMAT_MEASURE_EN;
+ 	val |= 1 << RDI_CFG0_TIMESTAMP_EN;
+ 	/* note: for non-RDI path, this should be format->decode_format */
+ 	val |= DECODE_FORMAT_PAYLOAD_ONLY << RDI_CFG0_DECODE_FORMAT;
+-	val |= format->data_type << RDI_CFG0_DATA_TYPE;
++	val |= data_type << RDI_CFG0_DATA_TYPE;
+ 	val |= vc << RDI_CFG0_VIRTUAL_CHANNEL;
+ 	val |= dt_id << RDI_CFG0_DT_ID;
+-	writel_relaxed(val, csid->base + CSID_RDI_CFG0(vc));
++	writel_relaxed(val, csid->base + CSID_RDI_CFG0(rdi));
+ 
+ 	/* CSID_TIMESTAMP_STB_POST_IRQ */
+ 	val = 2 << RDI_CFG1_TIMESTAMP_STB_SEL;
+-	writel_relaxed(val, csid->base + CSID_RDI_CFG1(vc));
++	writel_relaxed(val, csid->base + CSID_RDI_CFG1(rdi));
+ 
+ 	val = 1;
+-	writel_relaxed(val, csid->base + CSID_RDI_FRM_DROP_PERIOD(vc));
++	writel_relaxed(val, csid->base + CSID_RDI_FRM_DROP_PERIOD(rdi));
+ 
+ 	val = 0;
+-	writel_relaxed(val, csid->base + CSID_RDI_FRM_DROP_PATTERN(vc));
++	writel_relaxed(val, csid->base + CSID_RDI_FRM_DROP_PATTERN(rdi));
+ 
+ 	val = 1;
+-	writel_relaxed(val, csid->base + CSID_RDI_IRQ_SUBSAMPLE_PERIOD(vc));
++	writel_relaxed(val, csid->base + CSID_RDI_IRQ_SUBSAMPLE_PERIOD(rdi));
+ 
+ 	val = 0;
+-	writel_relaxed(val, csid->base + CSID_RDI_IRQ_SUBSAMPLE_PATTERN(vc));
++	writel_relaxed(val, csid->base + CSID_RDI_IRQ_SUBSAMPLE_PATTERN(rdi));
+ 
+ 	val = 1;
+-	writel_relaxed(val, csid->base + CSID_RDI_RPP_PIX_DROP_PERIOD(vc));
++	writel_relaxed(val, csid->base + CSID_RDI_RPP_PIX_DROP_PERIOD(rdi));
+ 
+ 	val = 0;
+-	writel_relaxed(val, csid->base + CSID_RDI_RPP_PIX_DROP_PATTERN(vc));
++	writel_relaxed(val, csid->base + CSID_RDI_RPP_PIX_DROP_PATTERN(rdi));
+ 
+ 	val = 1;
+-	writel_relaxed(val, csid->base + CSID_RDI_RPP_LINE_DROP_PERIOD(vc));
++	writel_relaxed(val, csid->base + CSID_RDI_RPP_LINE_DROP_PERIOD(rdi));
+ 
+ 	val = 0;
+-	writel_relaxed(val, csid->base + CSID_RDI_RPP_LINE_DROP_PATTERN(vc));
++	writel_relaxed(val, csid->base + CSID_RDI_RPP_LINE_DROP_PATTERN(rdi));
+ 
+ 	val = 0;
+-	writel_relaxed(val, csid->base + CSID_RDI_CTRL(vc));
++	writel_relaxed(val, csid->base + CSID_RDI_CTRL(rdi));
+ 
+-	val = readl_relaxed(csid->base + CSID_RDI_CFG0(vc));
++	val = readl_relaxed(csid->base + CSID_RDI_CFG0(rdi));
+ 	val |=  enable << RDI_CFG0_ENABLE;
+-	writel_relaxed(val, csid->base + CSID_RDI_CFG0(vc));
++	writel_relaxed(val, csid->base + CSID_RDI_CFG0(rdi));
+ }
+ 
+ /*
+@@ -447,6 +501,10 @@ static void csid_isr_ipp(struct csid_device *csid)
+ 	if (val & IPP_IRQ_INPUT_SOF)
+ 		csid->ipp.sof++;
+ 
++	/* RDI0 receives the same frames */
++	if (val & IPP_IRQ_INPUT_SOF && !(csid->phy.en_vc & BIT(VFE_LINE_RDI0)))
++		csid_frame_sync(csid);
++
+ 	if (val & IPP_IRQ_INPUT_EOF) {
+ 		csid->ipp.eof++;
+ 		csid->ipp.measure = readl_relaxed(csid->base +
+@@ -470,6 +528,9 @@ static void csid_configure_stream(struct csid_device *csid, u8 enable)
+ {
+ 	struct csid_testgen_config *tg = &csid->testgen;
+ 	u8 i;
++
++	csid->frame_sequence = 0;
++
+ 	/* Loop through all enabled VCs and configure stream for each */
+ 	for (i = 0; i < MSM_CSID_MAX_SRC_STREAMS; i++)
+ 		if (csid->phy.en_vc & BIT(i)) {
+@@ -482,6 +543,9 @@ static void csid_configure_stream(struct csid_device *csid, u8 enable)
+ 				continue;
+ 			}
+ 
++			if (i == VFE_LINE_RDI0)
++				writel_relaxed(enable ? RDI_IRQ_INPUT_SOF : 0,
++					       csid->base + CSID_CSI2_RDIN_IRQ_MASK(i));
+ 			__csid_configure_rdi_stream(csid, enable, i);
+ 			__csid_configure_rx(csid, &csid->phy, i);
+ 			__csid_ctrl_rdi(csid, enable, i);
+@@ -525,6 +589,8 @@ static irqreturn_t csid_isr(int irq, void *dev)
+ 		} else if (csid->phy.en_vc & BIT(i)) {
+ 			val = readl_relaxed(csid->base + CSID_CSI2_RDIN_IRQ_STATUS(i));
+ 			writel_relaxed(val, csid->base + CSID_CSI2_RDIN_IRQ_CLEAR(i));
++			if (i == VFE_LINE_RDI0 && val & RDI_IRQ_INPUT_SOF)
++				csid_frame_sync(csid);
+ 		}
+ 
+ 	val = 1 << IRQ_CMD_CLEAR;
+diff --git a/drivers/media/platform/qcom/camss/camss-csid.c b/drivers/media/platform/qcom/camss/camss-csid.c
+index fdce08e..30627d2 100644
+--- a/drivers/media/platform/qcom/camss/camss-csid.c
++++ b/drivers/media/platform/qcom/camss/camss-csid.c
+@@ -478,6 +478,21 @@ static const struct csid_format_info formats_gen2[] = {
+ 		14,
+ 		1,
+ 	},
++	/* The sensor tells the real data type, see csid_metadata_dt() */
++	{
++		MEDIA_BUS_FMT_META_8,
++		MIPI_CSI2_DT_EMBEDDED_8B,
++		DECODE_FORMAT_UNCOMPRESSED_8_BIT,
++		8,
++		1,
++	},
++	{
++		MEDIA_BUS_FMT_META_10,
++		MIPI_CSI2_DT_EMBEDDED_8B,
++		DECODE_FORMAT_UNCOMPRESSED_10_BIT,
++		10,
++		1,
++	},
+ };
+ 
+ const struct csid_formats csid_formats_4_1 = {
+@@ -1310,9 +1325,18 @@ static int csid_link_setup(struct media_entity *entity,
+ 	return 0;
+ }
+ 
++static int csid_subscribe_event(struct v4l2_subdev *sd, struct v4l2_fh *fh,
++				struct v4l2_event_subscription *sub)
++{
++	if (sub->type == V4L2_EVENT_FRAME_SYNC)
++		return v4l2_event_subscribe(fh, sub, 4, NULL);
++
++	return v4l2_ctrl_subdev_subscribe_event(sd, fh, sub);
++}
++
+ static const struct v4l2_subdev_core_ops csid_core_ops = {
+ 	.s_power = csid_set_power,
+-	.subscribe_event = v4l2_ctrl_subdev_subscribe_event,
++	.subscribe_event = csid_subscribe_event,
+ 	.unsubscribe_event = v4l2_event_subdev_unsubscribe,
+ };
+ 
+diff --git a/drivers/media/platform/qcom/camss/camss-csid.h b/drivers/media/platform/qcom/camss/camss-csid.h
+index d25738b..21253d2 100644
+--- a/drivers/media/platform/qcom/camss/camss-csid.h
++++ b/drivers/media/platform/qcom/camss/camss-csid.h
+@@ -174,6 +174,7 @@ struct csid_device {
+ 	struct v4l2_ctrl_handler ctrls;
+ 	struct v4l2_ctrl *testgen_mode;
+ 	const struct csid_subdev_resources *res;
++	u32 frame_sequence;	/* of V4L2_EVENT_FRAME_SYNC */
+ 	struct {
+ 		bool on;
+ 		u32 sof;
+diff --git a/drivers/media/platform/qcom/camss/camss-vfe.c b/drivers/media/platform/qcom/camss/camss-vfe.c
+index 8576891..83ddc02 100644
+--- a/drivers/media/platform/qcom/camss/camss-vfe.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe.c
+@@ -172,6 +172,10 @@ static const struct camss_format_info formats_rdi_845[] = {
+ 	  PER_PLANE_DATA(0, 1, 1, 1, 1, 10) },
+ 	{ MEDIA_BUS_FMT_Y10_2X8_PADHI_LE, 16, V4L2_PIX_FMT_Y10, 1,
+ 	  PER_PLANE_DATA(0, 1, 1, 1, 1, 16) },
++	{ MEDIA_BUS_FMT_META_8, 8, V4L2_PIX_FMT_GREY, 1,
++	  PER_PLANE_DATA(0, 1, 1, 1, 1, 8) },
++	{ MEDIA_BUS_FMT_META_10, 10, V4L2_PIX_FMT_Y10P, 1,
++	  PER_PLANE_DATA(0, 1, 1, 1, 1, 10) },
+ };
+ 
+ /* Bayer in, NV12 out. The last entry describes the source pad. */

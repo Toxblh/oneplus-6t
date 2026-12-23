@@ -1,0 +1,260 @@
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Wed, 23 Dec 2026 22:25:18 +0000
+Subject: [PATCH] media: i2c: imx376: add the 5184x3880 mode
+
+24 fps at 1.8 Gbps per lane, raw 4-cell mosaic. Registers are from the GPL
+drivers of MediaTek phones with this sensor.
+
+Signed-off-by: Anton Palgunov <toxblh@gmail.com>
+---
+diff --git a/drivers/media/i2c/imx376.c b/drivers/media/i2c/imx376.c
+index bd9c336..eb92588 100644
+--- a/drivers/media/i2c/imx376.c
++++ b/drivers/media/i2c/imx376.c
+@@ -125,7 +125,7 @@ struct imx376_reg_list {
+ };
+ 
+ struct imx376_link_cfg {
+-	unsigned int lf_to_pix_rate_factor;
++	u32 pixel_rate;	/* VT pixel clock */
+ 	struct imx376_reg_list reg_list;
+ };
+ 
+@@ -555,6 +555,137 @@ static const struct cci_reg_sequence mode_2592x1940_regs[] = {
+ 	{CCI_REG8(0x020F), 0x00},
+ };
+ 
++/*
++ * All 20 MP at 24 fps, 1.8 Gbps per lane. The sensor is a 4-cell (quad Bayer)
++ * one: this is a mosaic of 2x2 blocks of one colour, which needs a remosaic,
++ * and the 2592x1940 mode sums the blocks into a usual Bayer mosaic.
++ * Values from the GPL drivers of MediaTek phones with this sensor.
++ */
++static const struct cci_reg_sequence mode_5184x3880_regs[] = {
++	{CCI_REG8(0x0112), 0x0A},
++	{CCI_REG8(0x0113), 0x0A},
++	{CCI_REG8(0x0114), 0x03},
++	{CCI_REG8(0x0342), 0x18},
++	{CCI_REG8(0x0343), 0x40},
++	{CCI_REG8(0x0340), 0x15},
++	{CCI_REG8(0x0341), 0x04},
++	{CCI_REG8(0x0344), 0x00},
++	{CCI_REG8(0x0345), 0x00},
++	{CCI_REG8(0x0346), 0x00},
++	{CCI_REG8(0x0347), 0x00},
++	{CCI_REG8(0x0348), 0x14},
++	{CCI_REG8(0x0349), 0x3F},
++	{CCI_REG8(0x034A), 0x0F},
++	{CCI_REG8(0x034B), 0x27},
++	{CCI_REG8(0x0381), 0x01},
++	{CCI_REG8(0x0383), 0x01},
++	{CCI_REG8(0x0385), 0x01},
++	{CCI_REG8(0x0387), 0x01},
++	{CCI_REG8(0x0900), 0x00},
++	{CCI_REG8(0x0901), 0x11},
++	{CCI_REG8(0x0902), 0x0A},
++	{CCI_REG8(0x3F4D), 0x01},
++	{CCI_REG8(0x3F4C), 0x01},
++	{CCI_REG8(0x4254), 0x7F},
++	{CCI_REG8(0x0401), 0x00},
++	{CCI_REG8(0x0404), 0x00},
++	{CCI_REG8(0x0405), 0x10},
++	{CCI_REG8(0x0408), 0x00},
++	{CCI_REG8(0x0409), 0x00},
++	{CCI_REG8(0x040A), 0x00},
++	{CCI_REG8(0x040B), 0x00},
++	{CCI_REG8(0x040C), 0x14},
++	{CCI_REG8(0x040D), 0x40},
++	{CCI_REG8(0x040E), 0x0F},
++	{CCI_REG8(0x040F), 0x28},
++	{CCI_REG8(0x034C), 0x14},
++	{CCI_REG8(0x034D), 0x40},
++	{CCI_REG8(0x034E), 0x0F},
++	{CCI_REG8(0x034F), 0x28},
++	{CCI_REG8(0x0301), 0x05},
++	{CCI_REG8(0x0303), 0x02},
++	{CCI_REG8(0x0305), 0x04},
++	{CCI_REG8(0x0306), 0x01},
++	{CCI_REG8(0x0307), 0x4E},
++	{CCI_REG8(0x030B), 0x01},
++	{CCI_REG8(0x030D), 0x0C},
++	{CCI_REG8(0x030E), 0x03},
++	{CCI_REG8(0x030F), 0x84},
++	{CCI_REG8(0x0310), 0x01},
++	{CCI_REG8(0x0820), 0x1C},
++	{CCI_REG8(0x0821), 0x20},
++	{CCI_REG8(0x0822), 0x00},
++	{CCI_REG8(0x0823), 0x00},
++	{CCI_REG8(0xBC41), 0x01},
++	{CCI_REG8(0x0106), 0x00},
++	{CCI_REG8(0x0B00), 0x00},
++	{CCI_REG8(0x0B05), 0x00},
++	{CCI_REG8(0x0B06), 0x00},
++	{CCI_REG8(0x3230), 0x00},
++	{CCI_REG8(0x3602), 0x00},
++	{CCI_REG8(0x3C00), 0x5B},
++	{CCI_REG8(0x3C01), 0x4A},
++	{CCI_REG8(0x3C02), 0x73},
++	{CCI_REG8(0x3C03), 0x64},
++	{CCI_REG8(0x3C04), 0x34},
++	{CCI_REG8(0x3C05), 0x88},
++	{CCI_REG8(0x3C06), 0xD2},
++	{CCI_REG8(0x3C07), 0x00},
++	{CCI_REG8(0x3C08), 0x00},
++	{CCI_REG8(0x3C09), 0x01},
++	{CCI_REG8(0x3C0A), 0x14},
++	{CCI_REG8(0x3C0B), 0x01},
++	{CCI_REG8(0x3C0C), 0x01},
++	{CCI_REG8(0x3F14), 0x01},
++	{CCI_REG8(0x3F17), 0x00},
++	{CCI_REG8(0x3F3C), 0x01},
++	{CCI_REG8(0x3F78), 0x01},
++	{CCI_REG8(0x3F79), 0xF4},
++	{CCI_REG8(0x3F7A), 0x02},
++	{CCI_REG8(0x3F7B), 0xDA},
++	{CCI_REG8(0x562B), 0x32},
++	{CCI_REG8(0x562D), 0x34},
++	{CCI_REG8(0x5617), 0x32},
++	{CCI_REG8(0x9104), 0x04},
++	{CCI_REG8(0x0202), 0x14},
++	{CCI_REG8(0x0203), 0xF0},
++	{CCI_REG8(0x0204), 0x00},
++	{CCI_REG8(0x0205), 0x00},
++	{CCI_REG8(0x020E), 0x01},
++	{CCI_REG8(0x020F), 0x00},
++	{CCI_REG8(0x3614), 0x00},
++	{CCI_REG8(0x3616), 0x0D},
++	{CCI_REG8(0x3617), 0x56},
++	{CCI_REG8(0xB612), 0x2C},
++	{CCI_REG8(0xB613), 0x2C},
++	{CCI_REG8(0xB614), 0x1C},
++	{CCI_REG8(0xB615), 0x1C},
++	{CCI_REG8(0xB616), 0x06},
++	{CCI_REG8(0xB617), 0x06},
++	{CCI_REG8(0xB618), 0x20},
++	{CCI_REG8(0xB619), 0x20},
++	{CCI_REG8(0xB61A), 0x0C},
++	{CCI_REG8(0xB61B), 0x0C},
++	{CCI_REG8(0xB61C), 0x06},
++	{CCI_REG8(0xB61D), 0x06},
++	{CCI_REG8(0xB666), 0x39},
++	{CCI_REG8(0xB667), 0x39},
++	{CCI_REG8(0xB668), 0x39},
++	{CCI_REG8(0xB669), 0x39},
++	{CCI_REG8(0xB66A), 0x13},
++	{CCI_REG8(0xB66B), 0x13},
++	{CCI_REG8(0xB66C), 0x20},
++	{CCI_REG8(0xB66D), 0x20},
++	{CCI_REG8(0xB66E), 0x20},
++	{CCI_REG8(0xB66F), 0x20},
++	{CCI_REG8(0xB670), 0x10},
++	{CCI_REG8(0xB671), 0x10},
++	{CCI_REG8(0x3900), 0x00},
++	{CCI_REG8(0x3901), 0x00},
++	{CCI_REG8(0x3237), 0x00},
++	{CCI_REG8(0x30AC), 0x00},
++};
++
+ /*
+  * The supported formats.
+  * This table MUST contain 4 entries per format, to cover the various flip
+@@ -592,18 +723,12 @@ static const char * const imx376_supply_name[] = {
+ 
+ enum {
+ 	IMX376_LINK_FREQ_1000MBPS,
++	IMX376_LINK_FREQ_1800MBPS,
+ };
+ 
+-static u64 link_freq_to_pixel_rate(u64 f, const struct imx376_link_cfg *link_cfg)
+-{
+-	f *= 2 * link_cfg->lf_to_pix_rate_factor;
+-	do_div(f, 10);
+-
+-	return f;
+-}
+-
+ static const s64 link_freq_menu_items_24[] = {
+ 	500000000ULL,
++	900000000ULL,
+ };
+ 
+ #define REGS(_list) { .num_of_regs = ARRAY_SIZE(_list), .regs = _list, }
+@@ -616,10 +741,19 @@ static const struct imx376_link_freq_config link_freq_configs_24[] = {
+ 				/*
+ 				 * VT pixel clock: 24 MHz / 3 * 250 / 5 / 2 * 4
+ 				 * = 800 MHz (matches 5624 x 4736 @ 30.04 fps in
+-				 * the OnePlus CamX module and the measured rate);
+-				 * 500 MHz * 2 * 8 / 10 = 800 MHz.
++				 * the OnePlus CamX module and the measured rate)
+ 				 */
+-				.lf_to_pix_rate_factor = 8,
++				.pixel_rate = 800000000,
++				.reg_list = REGS(mipi_1000mbps_24mhz_4l),
++			},
++		}
++	},
++	[IMX376_LINK_FREQ_1800MBPS] = {
++		.pixels_per_line = 6208,
++		.link_cfg = {
++			[IMX376_4_LANE_MODE] = {
++				/* 24 MHz / 4 * 334 / 5 / 2 * 4, PLLs are in the mode */
++				.pixel_rate = 801600000,
+ 				.reg_list = REGS(mipi_1000mbps_24mhz_4l),
+ 			},
+ 		}
+@@ -645,6 +779,23 @@ static const struct imx376_mode supported_modes[] = {
+ 			.height = IMX376_PIXEL_ARRAY_HEIGHT,
+ 		},
+ 	},
++	{
++		.width = 5184,
++		.height = 3880,
++		.vts_def = 5380,
++		.vts_min = 5380,
++		.reg_list = {
++			.num_of_regs = ARRAY_SIZE(mode_5184x3880_regs),
++			.regs = mode_5184x3880_regs,
++		},
++		.link_freq_index = IMX376_LINK_FREQ_1800MBPS,
++		.crop = {
++			.left = IMX376_PIXEL_ARRAY_LEFT,
++			.top = IMX376_PIXEL_ARRAY_TOP,
++			.width = IMX376_PIXEL_ARRAY_WIDTH,
++			.height = IMX376_PIXEL_ARRAY_HEIGHT,
++		},
++	},
+ };
+ 
+ struct imx376 {
+@@ -915,7 +1066,6 @@ static int imx376_set_pad_format(struct v4l2_subdev *sd,
+ 	s32 vblank_min;
+ 	s64 h_blank;
+ 	s64 pixel_rate;
+-	s64 link_freq;
+ 
+ 	mutex_lock(&imx376->mutex);
+ 
+@@ -932,12 +1082,11 @@ static int imx376_set_pad_format(struct v4l2_subdev *sd,
+ 		imx376->cur_mode = mode;
+ 		__v4l2_ctrl_s_ctrl(imx376->link_freq, mode->link_freq_index);
+ 
+-		link_freq = imx376->link_freq_menu_items[mode->link_freq_index];
+ 		link_freq_cfgs =
+ 			&imx376->link_freq_configs[mode->link_freq_index];
+ 
+ 		link_cfg = &link_freq_cfgs->link_cfg[imx376->lane_mode_idx];
+-		pixel_rate = link_freq_to_pixel_rate(link_freq, link_cfg);
++		pixel_rate = link_cfg->pixel_rate;
+ 		__v4l2_ctrl_modify_range(imx376->pixel_rate, pixel_rate,
+ 					 pixel_rate, 1, pixel_rate);
+ 		/* Update limits and set FPS to default */
+@@ -1259,8 +1408,7 @@ static int imx376_init_controls(struct imx376 *imx376)
+ 
+ 	link_freq_cfgs = &imx376->link_freq_configs[0];
+ 	link_cfg = link_freq_cfgs[imx376->lane_mode_idx].link_cfg;
+-	pixel_rate = link_freq_to_pixel_rate(imx376->link_freq_menu_items[0],
+-					     link_cfg);
++	pixel_rate = link_cfg->pixel_rate;
+ 	dev_dbg(&client->dev, "pixel_rate: %lld\n", pixel_rate);
+ 
+ 	/* By default, PIXEL_RATE is read only */

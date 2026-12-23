@@ -1,0 +1,81 @@
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Wed, 23 Dec 2026 22:25:18 +0000
+Subject: [PATCH] media: i2c: imx371: add 2304x1296 at 60 fps
+
+The binned mode cropped to 16:9, with the VT clock raised from 266.4 to 288 MHz.
+The timing is computed.
+
+Signed-off-by: Anton Palgunov <toxblh@gmail.com>
+---
+diff --git a/drivers/media/i2c/imx371.c b/drivers/media/i2c/imx371.c
+index ce977ea..86019c5 100644
+--- a/drivers/media/i2c/imx371.c
++++ b/drivers/media/i2c/imx371.c
+@@ -161,6 +161,8 @@ struct imx371_mode {
+ 	u32 link_freq_index;
+ 	/* Default register values */
+ 	struct imx371_reg_list reg_list;
++	/* What differs from it, written after it. Optional. */
++	struct imx371_reg_list delta;
+ 
+ 	/* Analog crop rectangle */
+ 	struct v4l2_rect crop;
+@@ -426,6 +428,21 @@ static const struct cci_reg_sequence mode_2304x1728_regs[] = {
+ 	{CCI_REG8(0x020F), 0x00},
+ };
+ 
++/*
++ * 2304x1296@60 for video, over the binned mode: the middle 2592 lines of the
++ * array and a VT clock of 24 MHz / 4 * 240 / 5 / 4 * 4 = 288 MHz. A line takes
++ * 12.1 us, longer than the 9.4 us of the full mode. Computed, not the vendor's.
++ */
++static const struct cci_reg_sequence mode_2304x1296_60_delta[] = {
++	{IMX371_REG_PLL_IVT_MPY, 240},
++	{IMX371_REG_FRM_LENGTH_LINES, 1376},
++	{IMX371_REG_Y_ADD_STA, 448},
++	{IMX371_REG_Y_ADD_END, 448 + 2592 - 1},
++	{IMX371_REG_DIG_CROP_Y_OFFSET, 0},
++	{IMX371_REG_DIG_CROP_IMAGE_HEIGHT, 1296},
++	{IMX371_REG_Y_OUT_SIZE, 1296},
++};
++
+ static const struct cci_reg_sequence mode_4656x3496_regs[] = {
+ 	{CCI_REG8(0x0112), 0x0A},
+ 	{CCI_REG8(0x0113), 0x0A},
+@@ -608,6 +625,23 @@ static const struct imx371_mode supported_modes[] = {
+ 			.height = IMX371_PIXEL_ARRAY_HEIGHT,
+ 		},
+ 	},
++	{
++		.width = 2304,
++		.height = 1296,
++		.vts_def = 1376,
++		.vts_min = 1376,
++		.ppl = 3488,
++		.pixel_rate = 288000000,
++		.reg_list = REGS(mode_2304x1728_regs),
++		.delta = REGS(mode_2304x1296_60_delta),
++		.link_freq_index = IMX371_LINK_FREQ_1308MBPS,
++		.crop = {
++			.left = IMX371_PIXEL_ARRAY_LEFT,
++			.top = IMX371_PIXEL_ARRAY_TOP + 448,
++			.width = IMX371_PIXEL_ARRAY_WIDTH,
++			.height = 2592,
++		},
++	},
+ 	{
+ 		/*
+ 		 * Full resolution, raw 4-cell (quad Bayer) mosaic: needs a
+@@ -1034,6 +1068,12 @@ static int imx371_start_streaming(struct imx371 *imx371)
+ 		dev_err(&client->dev, "%s failed to set mode\n", __func__);
+ 		return ret;
+ 	}
++	reg_list = &imx371->cur_mode->delta;
++	ret = cci_multi_reg_write(imx371->regmap, reg_list->regs, reg_list->num_of_regs, NULL);
++	if (ret) {
++		dev_err(&client->dev, "%s failed to set mode\n", __func__);
++		return ret;
++	}
+ 
+ 	/* Apply customized values from user */
+ 	ret =  __v4l2_ctrl_handler_setup(imx371->sd.ctrl_handler);

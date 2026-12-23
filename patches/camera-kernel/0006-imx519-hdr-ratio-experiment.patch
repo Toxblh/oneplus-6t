@@ -1,0 +1,53 @@
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Wed, 23 Dec 2026 22:25:18 +0000
+Subject: [PATCH] media: i2c: imx519: try exposure ratios in the full-size modes
+
+An experiment, off by default: hdr_ratio sets the ratio of the long exposure to
+the short one in the modes which already run with HDR on.
+
+Signed-off-by: Anton Palgunov <toxblh@gmail.com>
+---
+diff --git a/drivers/media/i2c/imx519.c b/drivers/media/i2c/imx519.c
+index 726bfbb..c385c05 100644
+--- a/drivers/media/i2c/imx519.c
++++ b/drivers/media/i2c/imx519.c
+@@ -12,6 +12,7 @@
+ #include <linux/gpio/consumer.h>
+ #include <linux/firmware.h>
+ #include <linux/i2c.h>
++#include <linux/log2.h>
+ #include <linux/module.h>
+ #include <linux/of_device.h>
+ #include <linux/pm_runtime.h>
+@@ -210,6 +211,15 @@ static bool pdaf_grid = true;
+ module_param(pdaf_grid, bool, 0644);
+ MODULE_PARM_DESC(pdaf_grid, "phase statistics over a 16x12 grid, not the vendor's window (default: on)");
+ 
++/*
++ * An experiment. The full-size modes run with HDR on (0x0220 is 1) and equal
++ * exposures; with another ratio a part of the lines gets a shorter one. Which
++ * lines is not documented openly: look at the RAW.
++ */
++static unsigned int hdr_ratio = 1;
++module_param(hdr_ratio, uint, 0644);
++MODULE_PARM_DESC(hdr_ratio, "long to short exposure in full-size modes: 1, 2, 4, 8 or 16 (default: 1, no HDR)");
++
+ struct imx519_reg_list {
+ 	unsigned int num_of_regs;
+ 	const struct cci_reg_sequence *regs;
+@@ -2076,6 +2086,15 @@ static int imx519_start_streaming(struct imx519 *imx519)
+ 			return ret;
+ 	}
+ 
++	/* The modes with HDR on are the ones which are not binned */
++	if (hdr_ratio > 1 && hdr_ratio <= 16 && is_power_of_2(hdr_ratio) &&
++	    imx519->mode->width == IMX519_PIXEL_ARRAY_WIDTH) {
++		ret = cci_write(imx519->regmap, IMX519_REG_EXPOSURE_RATIO,
++				hdr_ratio, NULL);
++		if (ret)
++			return ret;
++	}
++
+ 	/* Apply customized values from user */
+ 	ret =  __v4l2_ctrl_handler_setup(imx519->sd.ctrl_handler);
+ 	if (ret)
