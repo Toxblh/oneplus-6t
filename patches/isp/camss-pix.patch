@@ -1,6 +1,6 @@
 diff -ru a/drivers/media/platform/qcom/camss/camss.c b/drivers/media/platform/qcom/camss/camss.c
 --- a/drivers/media/platform/qcom/camss/camss.c	2026-12-23 21:30:42.540152219 +0000
-+++ b/drivers/media/platform/qcom/camss/camss.c	2026-12-23 21:30:42.532201229 +0000
++++ b/drivers/media/platform/qcom/camss/camss.c	2026-12-23 21:43:20.208192316 +0000
 @@ -1468,7 +1468,7 @@
  			.has_pd = true,
  			.hw_ops = &vfe_ops_170,
@@ -52,7 +52,7 @@ diff -ru a/drivers/media/platform/qcom/camss/camss.c b/drivers/media/platform/qc
  	camss_unregister_entities(camss);
 diff -ru a/drivers/media/platform/qcom/camss/camss-csid.c b/drivers/media/platform/qcom/camss/camss-csid.c
 --- a/drivers/media/platform/qcom/camss/camss-csid.c	2026-12-23 21:30:42.571655067 +0000
-+++ b/drivers/media/platform/qcom/camss/camss-csid.c	2026-12-23 21:30:42.532433090 +0000
++++ b/drivers/media/platform/qcom/camss/camss-csid.c	2026-12-23 21:43:20.208455379 +0000
 @@ -541,6 +541,7 @@
  	s64 link_freq;
  	int i, j;
@@ -94,7 +94,7 @@ diff -ru a/drivers/media/platform/qcom/camss/camss-csid.c b/drivers/media/platfo
  
 diff -ru a/drivers/media/platform/qcom/camss/camss-csid-gen2.c b/drivers/media/platform/qcom/camss/camss-csid-gen2.c
 --- a/drivers/media/platform/qcom/camss/camss-csid-gen2.c	2026-12-23 21:30:42.584077360 +0000
-+++ b/drivers/media/platform/qcom/camss/camss-csid-gen2.c	2026-12-23 21:30:42.532470244 +0000
++++ b/drivers/media/platform/qcom/camss/camss-csid-gen2.c	2026-12-23 21:43:20.208532918 +0000
 @@ -29,6 +29,33 @@
  #define	CSID_CSI2_RX_IRQ_MASK	0x24
  #define CSID_CSI2_RX_IRQ_CLEAR	0x28
@@ -316,7 +316,7 @@ diff -ru a/drivers/media/platform/qcom/camss/camss-csid-gen2.c b/drivers/media/p
  };
 diff -ru a/drivers/media/platform/qcom/camss/camss-csid.h b/drivers/media/platform/qcom/camss/camss-csid.h
 --- a/drivers/media/platform/qcom/camss/camss-csid.h	2026-12-23 21:30:42.609342549 +0000
-+++ b/drivers/media/platform/qcom/camss/camss-csid.h	2026-12-23 21:30:42.533108503 +0000
++++ b/drivers/media/platform/qcom/camss/camss-csid.h	2026-12-23 21:43:20.208673740 +0000
 @@ -138,6 +138,13 @@
  	 * @is_clear: Indicate if it is clearing reg update or setting reg update
  	 */
@@ -347,7 +347,7 @@ diff -ru a/drivers/media/platform/qcom/camss/camss-csid.h b/drivers/media/platfo
  struct camss_subdev_resources;
 diff -ru a/drivers/media/platform/qcom/camss/camss.h b/drivers/media/platform/qcom/camss/camss.h
 --- a/drivers/media/platform/qcom/camss/camss.h	2026-12-23 21:30:42.651484283 +0000
-+++ b/drivers/media/platform/qcom/camss/camss.h	2026-12-23 21:30:42.533172589 +0000
++++ b/drivers/media/platform/qcom/camss/camss.h	2026-12-23 21:43:20.208963234 +0000
 @@ -10,6 +10,7 @@
  #ifndef QC_MSM_CAMSS_H
  #define QC_MSM_CAMSS_H
@@ -366,8 +366,8 @@ diff -ru a/drivers/media/platform/qcom/camss/camss.h b/drivers/media/platform/qc
  	struct device *genpd;
 diff -ru a/drivers/media/platform/qcom/camss/camss-vfe-17x.c b/drivers/media/platform/qcom/camss/camss-vfe-17x.c
 --- a/drivers/media/platform/qcom/camss/camss-vfe-17x.c	2026-12-23 21:30:42.667262143 +0000
-+++ b/drivers/media/platform/qcom/camss/camss-vfe-17x.c	2026-12-23 21:30:42.533326594 +0000
-@@ -7,9 +7,15 @@
++++ b/drivers/media/platform/qcom/camss/camss-vfe-17x.c	2026-12-23 21:43:20.209107839 +0000
+@@ -7,9 +7,16 @@
   * Copyright (C) 2020-2021 Linaro Ltd.
   */
  
@@ -376,6 +376,7 @@ diff -ru a/drivers/media/platform/qcom/camss/camss-vfe-17x.c b/drivers/media/pla
  #include <linux/interrupt.h>
  #include <linux/io.h>
  #include <linux/iopoll.h>
++#include <linux/kref.h>
 +#include <linux/pm_runtime.h>
 +#include <linux/seq_file.h>
 +#include <linux/slab.h>
@@ -383,7 +384,7 @@ diff -ru a/drivers/media/platform/qcom/camss/camss-vfe-17x.c b/drivers/media/pla
  
  #include "camss.h"
  #include "camss-vfe.h"
-@@ -32,7 +38,20 @@
+@@ -32,7 +39,20 @@
  #define		GLOBAL_RESET_CMD_VFE_DOMAIN	BIT(30)
  #define		GLOBAL_RESET_CMD_RESET_BYPASS	BIT(31)
  
@@ -404,7 +405,7 @@ diff -ru a/drivers/media/platform/qcom/camss/camss-vfe-17x.c b/drivers/media/pla
  #define		CFG_PIXEL_PATTERN_YCBYCR	(0x4)
  #define		CFG_PIXEL_PATTERN_YCRYCB	(0x5)
  #define		CFG_PIXEL_PATTERN_CBYCRY	(0x6)
-@@ -62,6 +81,11 @@
+@@ -62,6 +82,11 @@
  
  #define VFE_IRQ_STATUS_0				(0x06c)
  #define		STATUS_0_CAMIF_SOF			BIT(0)
@@ -416,7 +417,7 @@ diff -ru a/drivers/media/platform/qcom/camss/camss-vfe-17x.c b/drivers/media/pla
  #define		STATUS_0_RDI_REG_UPDATE(n)		BIT((n) + 5)
  #define		STATUS_0_IMAGE_MASTER_PING_PONG(n)	BIT((n) + 8)
  #define		STATUS_0_IMAGE_COMPOSITE_DONE(n)	BIT((n) + 25)
-@@ -69,6 +93,7 @@
+@@ -69,6 +94,7 @@
  
  #define VFE_IRQ_STATUS_1				(0x070)
  #define		STATUS_1_VIOLATION			BIT(7)
@@ -424,7 +425,7 @@ diff -ru a/drivers/media/platform/qcom/camss/camss-vfe-17x.c b/drivers/media/pla
  #define		STATUS_1_BUS_BDG_HALT_ACK		BIT(8)
  #define		STATUS_1_RDI_SOF(n)			BIT((n) + 27)
  
-@@ -92,9 +117,31 @@
+@@ -92,9 +118,31 @@
  #define		CFG_FRAME_BASED_EN		BIT(10)
  #define		CFG_RAW_CROP_EN			BIT(22)
  
@@ -456,7 +457,7 @@ diff -ru a/drivers/media/platform/qcom/camss/camss-vfe-17x.c b/drivers/media/pla
  #define VFE_BUS_IRQ_MASK(n)		(0x2044 + (n) * 4)
  #define VFE_BUS_IRQ_CLEAR(n)		(0x2050 + (n) * 4)
  #define VFE_BUS_IRQ_STATUS(n)		(0x205c + (n) * 4)
-@@ -115,6 +162,7 @@
+@@ -115,6 +163,7 @@
  #define		STATUS0_COMP_OVERWRITE		BIT(12)
  #define		STATUS0_OVERFLOW		BIT(13)
  #define		STATUS0_VIOLATION		BIT(14)
@@ -464,7 +465,7 @@ diff -ru a/drivers/media/platform/qcom/camss/camss-vfe-17x.c b/drivers/media/pla
  /* WM_CLIENT_BUF_DONE defined for buffers 0:19 */
  #define		STATUS1_WM_CLIENT_BUF_DONE(n)		BIT(n)
  #define		STATUS1_EARLY_DONE			BIT(24)
-@@ -130,6 +178,10 @@
+@@ -130,6 +179,10 @@
  
  #define VFE_BUS_IRQ_CLEAR_GLOBAL		(0x2068)
  
@@ -475,7 +476,7 @@ diff -ru a/drivers/media/platform/qcom/camss/camss-vfe-17x.c b/drivers/media/pla
  #define VFE_BUS_WM_DEBUG_STATUS_CFG		(0x226c)
  #define		DEBUG_STATUS_CFG_STATUS0(n)	BIT(n)
  #define		DEBUG_STATUS_CFG_STATUS1(n)	BIT(8 + (n))
-@@ -163,10 +215,13 @@
+@@ -163,10 +216,13 @@
  
  #define VFE_BUS_WM_BUFFER_HEIGHT_CFG(n)		(0x2220 + (n) * 0x100)
  #define VFE_BUS_WM_PACKER_CFG(n)		(0x2224 + (n) * 0x100)
@@ -489,7 +490,7 @@ diff -ru a/drivers/media/platform/qcom/camss/camss-vfe-17x.c b/drivers/media/pla
  #define VFE_BUS_WM_IRQ_SUBSAMPLE_PERIOD(n)	(0x2248 + (n) * 0x100)
  #define VFE_BUS_WM_IRQ_SUBSAMPLE_PATTERN(n)	(0x224c + (n) * 0x100)
  #define VFE_BUS_WM_FRAMEDROP_PERIOD(n)		(0x2250 + (n) * 0x100)
-@@ -174,6 +229,28 @@
+@@ -174,6 +230,28 @@
  #define VFE_BUS_WM_FRAME_INC(n)			(0x2258 + (n) * 0x100)
  #define VFE_BUS_WM_BURST_LIMIT(n)		(0x225c + (n) * 0x100)
  
@@ -518,7 +519,7 @@ diff -ru a/drivers/media/platform/qcom/camss/camss-vfe-17x.c b/drivers/media/pla
  static inline void vfe_reg_set(struct vfe_device *vfe, u32 reg, u32 set_bits)
  {
  	u32 bits = readl_relaxed(vfe->base + reg);
-@@ -204,7 +281,7 @@
+@@ -204,7 +282,7 @@
  	writel_relaxed(reset_bits, vfe->base + VFE_GLOBAL_RESET_CMD);
  }
  
@@ -527,7 +528,7 @@ diff -ru a/drivers/media/platform/qcom/camss/camss-vfe-17x.c b/drivers/media/pla
  {
  	u32 val;
  
-@@ -225,6 +302,13 @@
+@@ -225,6 +303,13 @@
  	/* if addr_no_sync has default value then config the addr no sync reg */
  	val = WM_ADDR_NO_SYNC_DEFAULT_VAL;
  	writel_relaxed(val, vfe->base + VFE_BUS_WM_ADDR_SYNC_NO_SYNC);
@@ -541,7 +542,7 @@ diff -ru a/drivers/media/platform/qcom/camss/camss-vfe-17x.c b/drivers/media/pla
  
  	writel_relaxed(0xf, vfe->base + VFE_BUS_WM_BURST_LIMIT(wm));
  
-@@ -264,9 +348,17 @@
+@@ -264,9 +349,17 @@
  	writel_relaxed(stride * pix->height, vfe->base + VFE_BUS_WM_FRAME_INC(wm));
  }
  
@@ -560,7 +561,7 @@ diff -ru a/drivers/media/platform/qcom/camss/camss-vfe-17x.c b/drivers/media/pla
  
  	/* Enforce ordering between previous reg writes and reg update */
  	wmb();
-@@ -280,7 +372,7 @@
+@@ -280,7 +373,7 @@
  static inline void vfe_reg_update_clear(struct vfe_device *vfe,
  					enum vfe_line_id line_id)
  {
@@ -569,7 +570,7 @@ diff -ru a/drivers/media/platform/qcom/camss/camss-vfe-17x.c b/drivers/media/pla
  }
  
  static void vfe_enable_irq_common(struct vfe_device *vfe)
-@@ -318,6 +410,895 @@
+@@ -318,6 +411,979 @@
  	pr_err_ratelimited("VFE: violation = 0x%08x\n", violation);
  }
  
@@ -587,8 +588,11 @@ diff -ru a/drivers/media/platform/qcom/camss/camss-vfe-17x.c b/drivers/media/pla
 + * returned to the user.
 + */
 +
++struct vfe_pix_blob;
++
 +struct vfe_pix_dmi {
-+	u32 *data;
++	struct vfe_pix_blob *blob;
++	const u32 *data;
 +	u32 count;		/* in words */
 +	bool wide;		/* pairs of words {low, high} */
 +};
@@ -968,6 +972,15 @@ diff -ru a/drivers/media/platform/qcom/camss/camss-vfe-17x.c b/drivers/media/pla
 +	}
 +}
 +
++/* CSID already runs for an RDI line: it is not started again, switch its IPP here */
++static void vfe_pix_update_csid(struct vfe_device *vfe)
++{
++	struct csid_device *csid = &vfe->camss->csid[vfe->id];
++
++	if (!csid->phy.need_vc_update && csid->res->hw_ops->update_pix)
++		csid->res->hw_ops->update_pix(csid);
++}
++
 +/*
 + * vfe_pix_enable - Enable streaming on the PIX line
 + * @line: VFE line
@@ -1091,6 +1104,9 @@ diff -ru a/drivers/media/platform/qcom/camss/camss-vfe-17x.c b/drivers/media/pla
 +	spin_unlock_irqrestore(&vfe->output_lock, flags);
 +	mutex_unlock(&vfe->stream_lock);
 +
++	if (!ret)
++		vfe_pix_update_csid(vfe);
++
 +	return ret;
 +}
 +
@@ -1172,6 +1188,9 @@ diff -ru a/drivers/media/platform/qcom/camss/camss-vfe-17x.c b/drivers/media/pla
 +	vfe->stream_count--;
 +	mutex_unlock(&vfe->stream_lock);
 +
++	if (line->id == VFE_LINE_PIX)
++		vfe_pix_update_csid(vfe);
++
 +	return 0;
 +}
 +
@@ -1198,34 +1217,30 @@ diff -ru a/drivers/media/platform/qcom/camss/camss-vfe-17x.c b/drivers/media/pla
 + */
 +
 +/* u32 pairs {offset, value}; the offset ~0 forgets everything stored before */
-+static ssize_t vfe_isp_regs_write(struct file *file, const char __user *ubuf,
-+				  size_t len, loff_t *ppos)
++static int vfe_pix_check_regs(struct vfe_device *vfe, const u32 *buf, size_t len)
 +{
-+	struct vfe_device *vfe = file->private_data;
-+	struct vfe_pix *pix = vfe->pix;
-+	size_t i, n = len / sizeof(u32);
-+	unsigned long flags;
-+	u32 *buf;
++	size_t i;
 +
-+	if (!len || len % (2 * sizeof(u32)) || len > SZ_64K)
++	if (len % (2 * sizeof(u32)))
 +		return -EINVAL;
 +
-+	buf = memdup_user(ubuf, len);
-+	if (IS_ERR(buf))
-+		return PTR_ERR(buf);
-+
-+	for (i = 0; i < n; i += 2) {
++	for (i = 0; i < len / sizeof(u32); i += 2) {
 +		if (buf[i] == ~0u || vfe_pix_reg_allowed(buf[i]))
 +			continue;
 +
 +		dev_err_ratelimited(vfe->camss->dev,
-+				    "isp_regs: offset 0x%x is not allowed\n", buf[i]);
-+		kfree(buf);
++				    "ISP register 0x%x is not allowed\n", buf[i]);
 +		return -EPERM;
 +	}
 +
-+	spin_lock_irqsave(&vfe->output_lock, flags);
-+	for (i = 0; i < n; i += 2) {
++	return 0;
++}
++
++static void vfe_pix_store_regs(struct vfe_pix *pix, const u32 *buf, size_t len)
++{
++	size_t i;
++
++	for (i = 0; i < len / sizeof(u32); i += 2) {
 +		if (buf[i] == ~0u) {
 +			bitmap_zero(pix->regs_valid, VFE_PIX_NUM_REGS);
 +			bitmap_zero(pix->regs_dirty, VFE_PIX_NUM_REGS);
@@ -1235,12 +1250,140 @@ diff -ru a/drivers/media/platform/qcom/camss/camss-vfe-17x.c b/drivers/media/pla
 +		__set_bit(buf[i] / 4, pix->regs_valid);
 +		__set_bit(buf[i] / 4, pix->regs_dirty);
 +	}
++}
++
++/*
++ * One or more tables: {bank, count} and count words. With bit 31 of the bank
++ * the words are pairs {low, high} of a 64 bit table. The count of 0 forgets
++ * the table.
++ */
++static int vfe_pix_check_dmi(const u32 *buf, size_t len)
++{
++	size_t pos, n = len / sizeof(u32);
++
++	if (len % sizeof(u32))
++		return -EINVAL;
++
++	for (pos = 0; pos < n; pos += 2 + buf[pos + 1]) {
++		if (n - pos < 2 || buf[pos + 1] > VFE_PIX_MAX_DMI_WORDS ||
++		    buf[pos + 1] > n - pos - 2 ||
++		    (buf[pos] & ~VFE_PIX_DMI_WIDE) >= VFE_PIX_NUM_DMI ||
++		    (buf[pos] & VFE_PIX_DMI_WIDE && buf[pos + 1] % 2))
++			return -EINVAL;
++	}
++
++	return 0;
++}
++
++/* The tables point into the loaded blob, which lives as long as one of them */
++struct vfe_pix_blob {
++	struct kref ref;
++	u32 data[];
++};
++
++static void vfe_pix_blob_free(struct kref *ref)
++{
++	kfree(container_of(ref, struct vfe_pix_blob, ref));
++}
++
++static void vfe_pix_store_dmi(struct vfe_pix *pix, struct vfe_pix_blob *blob,
++			      size_t len)
++{
++	const u32 *buf = blob->data;
++	size_t pos;
++
++	for (pos = 0; pos < len / sizeof(u32); pos += 2 + buf[pos + 1]) {
++		u32 bank = buf[pos] & ~VFE_PIX_DMI_WIDE;
++		struct vfe_pix_dmi *dmi = &pix->dmi[bank];
++		u32 count = buf[pos + 1];
++
++		if (dmi->blob)
++			kref_put(&dmi->blob->ref, vfe_pix_blob_free);
++
++		dmi->blob = count ? blob : NULL;
++		dmi->data = count ? &buf[pos + 2] : NULL;
++		dmi->count = count;
++		dmi->wide = buf[pos] & VFE_PIX_DMI_WIDE;
++		__assign_bit(bank, pix->dmi_dirty, count);
++		if (count)
++			kref_get(&blob->ref);
++	}
++}
++
++static int vfe_pix_load(struct vfe_device *vfe, const void __user *regs,
++			size_t regs_len, const void __user *dmi, size_t dmi_len)
++{
++	struct vfe_pix *pix = vfe->pix;
++	struct vfe_pix_blob *blob = NULL;
++	unsigned long flags;
++	u32 *rbuf = NULL;
++	int ret;
++
++	if (regs_len > SZ_64K || dmi_len > SZ_64K || !(regs_len || dmi_len))
++		return -EINVAL;
++
++	if (regs_len) {
++		rbuf = memdup_user(regs, regs_len);
++		if (IS_ERR(rbuf))
++			return PTR_ERR(rbuf);
++
++		ret = vfe_pix_check_regs(vfe, rbuf, regs_len);
++		if (ret)
++			goto out_free;
++	}
++
++	if (dmi_len) {
++		blob = kmalloc(sizeof(*blob) + dmi_len, GFP_KERNEL);
++		if (!blob) {
++			ret = -ENOMEM;
++			goto out_free;
++		}
++		kref_init(&blob->ref);
++
++		if (copy_from_user(blob->data, dmi, dmi_len)) {
++			ret = -EFAULT;
++			goto out_free;
++		}
++
++		ret = vfe_pix_check_dmi(blob->data, dmi_len);
++		if (ret)
++			goto out_free;
++	}
++
++	spin_lock_irqsave(&vfe->output_lock, flags);
++	if (blob)
++		vfe_pix_store_dmi(pix, blob, dmi_len);
++	if (rbuf)
++		vfe_pix_store_regs(pix, rbuf, regs_len);
 +	pix->dirty = true;
 +	spin_unlock_irqrestore(&vfe->output_lock, flags);
 +
-+	kfree(buf);
++	ret = 0;
 +
-+	return len;
++out_free:
++	if (blob)
++		kref_put(&blob->ref, vfe_pix_blob_free);
++	kfree(rbuf);
++
++	return ret;
++}
++
++static int vfe_isp_load(struct camss_video *vid, const struct camss_isp_load *load)
++{
++	struct vfe_line *line = container_of(vid, struct vfe_line, video_out);
++	struct vfe_device *vfe = to_vfe(line);
++
++	if (!vfe_is_pix_line(vfe, line->id))
++		return -ENOTTY;
++
++	return vfe_pix_load(vfe, u64_to_user_ptr(load->regs), load->regs_len,
++			    u64_to_user_ptr(load->dmi), load->dmi_len);
++}
++
++static ssize_t vfe_isp_regs_write(struct file *file, const char __user *ubuf,
++				  size_t len, loff_t *ppos)
++{
++	return vfe_pix_load(file->private_data, ubuf, len, NULL, 0) ?: len;
 +}
 +
 +static const struct file_operations vfe_isp_regs_fops = {
@@ -1249,68 +1392,10 @@ diff -ru a/drivers/media/platform/qcom/camss/camss-vfe-17x.c b/drivers/media/pla
 +	.write = vfe_isp_regs_write,
 +};
 +
-+/*
-+ * One or more tables: {bank, count} and count words. With bit 31 of the bank
-+ * the words are pairs {low, high} of a 64 bit table. The count of 0 forgets
-+ * the table.
-+ */
 +static ssize_t vfe_isp_dmi_write(struct file *file, const char __user *ubuf,
 +				 size_t len, loff_t *ppos)
 +{
-+	struct vfe_device *vfe = file->private_data;
-+	struct vfe_pix *pix = vfe->pix;
-+	size_t pos, n = len / sizeof(u32);
-+	ssize_t ret = -EINVAL;
-+	unsigned long flags;
-+	u32 *buf;
-+
-+	if (!len || len % sizeof(u32) || len > SZ_64K)
-+		return -EINVAL;
-+
-+	buf = memdup_user(ubuf, len);
-+	if (IS_ERR(buf))
-+		return PTR_ERR(buf);
-+
-+	/* check everything before any change */
-+	for (pos = 0; pos < n; pos += 2 + buf[pos + 1]) {
-+		if (n - pos < 2 || buf[pos + 1] > VFE_PIX_MAX_DMI_WORDS ||
-+		    buf[pos + 1] > n - pos - 2 ||
-+		    (buf[pos] & ~VFE_PIX_DMI_WIDE) >= VFE_PIX_NUM_DMI ||
-+		    (buf[pos] & VFE_PIX_DMI_WIDE && buf[pos + 1] % 2))
-+			goto out_free;
-+	}
-+
-+	for (pos = 0; pos < n; pos += 2 + buf[pos + 1]) {
-+		u32 bank = buf[pos] & ~VFE_PIX_DMI_WIDE;
-+		u32 count = buf[pos + 1];
-+		u32 *data = NULL;
-+
-+		if (count) {
-+			data = kmemdup_array(&buf[pos + 2], count, sizeof(u32),
-+					     GFP_KERNEL);
-+			if (!data) {
-+				ret = -ENOMEM;
-+				goto out_free;
-+			}
-+		}
-+
-+		spin_lock_irqsave(&vfe->output_lock, flags);
-+		swap(pix->dmi[bank].data, data);
-+		pix->dmi[bank].count = count;
-+		pix->dmi[bank].wide = buf[pos] & VFE_PIX_DMI_WIDE;
-+		__assign_bit(bank, pix->dmi_dirty, count);
-+		pix->dirty = true;
-+		spin_unlock_irqrestore(&vfe->output_lock, flags);
-+
-+		kfree(data);
-+	}
-+
-+	ret = len;
-+
-+out_free:
-+	kfree(buf);
-+
-+	return ret;
++	return vfe_pix_load(file->private_data, NULL, 0, ubuf, len) ?: len;
 +}
 +
 +static const struct file_operations vfe_isp_dmi_fops = {
@@ -1465,7 +1550,7 @@ diff -ru a/drivers/media/platform/qcom/camss/camss-vfe-17x.c b/drivers/media/pla
  /*
   * vfe_isr - VFE module interrupt handler
   * @irq: Interrupt line
-@@ -329,6 +1310,8 @@
+@@ -329,6 +1395,8 @@
  {
  	struct vfe_device *vfe = dev;
  	u32 status0, status1, vfe_bus_status[VFE_LINE_NUM_MAX];
@@ -1474,7 +1559,7 @@ diff -ru a/drivers/media/platform/qcom/camss/camss-vfe-17x.c b/drivers/media/pla
  	int i, wm;
  
  	status0 = readl_relaxed(vfe->base + VFE_IRQ_STATUS_0);
-@@ -351,15 +1334,26 @@
+@@ -351,15 +1419,26 @@
  	if (status0 & STATUS_0_RESET_ACK)
  		vfe->isr_ops.reset_ack(vfe);
  
@@ -1504,7 +1589,7 @@ diff -ru a/drivers/media/platform/qcom/camss/camss-vfe-17x.c b/drivers/media/pla
  		if (vfe_bus_status[0] & STATUS0_COMP_BUF_DONE(i))
  			vfe->isr_ops.comp_done(vfe, i);
  
-@@ -433,6 +1427,14 @@
+@@ -433,6 +1512,14 @@
  	struct vfe_device *vfe = to_vfe(line);
  	int ret;
  
@@ -1519,16 +1604,17 @@ diff -ru a/drivers/media/platform/qcom/camss/camss-vfe-17x.c b/drivers/media/pla
  	mutex_lock(&vfe->stream_lock);
  
  	if (!vfe->stream_count)
-@@ -565,7 +1567,7 @@
+@@ -565,7 +1652,8 @@
  };
  
  static const struct camss_video_ops vfe_video_ops_170 = {
 -	.queue_buffer = vfe_queue_buffer_v2,
++	.isp_load = vfe_isp_load,
 +	.queue_buffer = vfe_queue_buffer_170,
  	.flush_buffers = vfe_flush_buffers,
  };
  
-@@ -573,9 +1575,11 @@
+@@ -573,9 +1661,11 @@
  {
  	vfe->isr_ops = vfe_isr_ops_170;
  	vfe->video_ops = vfe_video_ops_170;
@@ -1540,7 +1626,7 @@ diff -ru a/drivers/media/platform/qcom/camss/camss-vfe-17x.c b/drivers/media/pla
  	.global_reset = vfe_global_reset,
  	.hw_version = vfe_hw_version,
  	.isr_read = vfe_isr_read,
-@@ -585,7 +1589,7 @@
+@@ -585,7 +1675,7 @@
  	.reg_update_clear = vfe_reg_update_clear,
  	.reg_update = vfe_reg_update,
  	.subdev_init = vfe_subdev_init,
@@ -1551,7 +1637,7 @@ diff -ru a/drivers/media/platform/qcom/camss/camss-vfe-17x.c b/drivers/media/pla
  	.violation_read = vfe_violation_read,
 diff -ru a/drivers/media/platform/qcom/camss/camss-vfe.c b/drivers/media/platform/qcom/camss/camss-vfe.c
 --- a/drivers/media/platform/qcom/camss/camss-vfe.c	2026-12-23 21:30:42.706878622 +0000
-+++ b/drivers/media/platform/qcom/camss/camss-vfe.c	2026-12-23 21:30:42.532898670 +0000
++++ b/drivers/media/platform/qcom/camss/camss-vfe.c	2026-12-23 21:43:20.209464403 +0000
 @@ -174,6 +174,20 @@
  	  PER_PLANE_DATA(0, 1, 1, 1, 1, 16) },
  };
@@ -1718,7 +1804,7 @@ diff -ru a/drivers/media/platform/qcom/camss/camss-vfe.c b/drivers/media/platfor
  			 MSM_VFE_NAME, vfe->id, "video", i);
 diff -ru a/drivers/media/platform/qcom/camss/camss-vfe.h b/drivers/media/platform/qcom/camss/camss-vfe.h
 --- a/drivers/media/platform/qcom/camss/camss-vfe.h	2026-12-23 21:30:42.732216247 +0000
-+++ b/drivers/media/platform/qcom/camss/camss-vfe.h	2026-12-23 21:30:42.533228267 +0000
++++ b/drivers/media/platform/qcom/camss/camss-vfe.h	2026-12-23 21:43:20.209626130 +0000
 @@ -99,6 +99,7 @@
  struct vfe_device;
  
@@ -1753,3 +1839,120 @@ diff -ru a/drivers/media/platform/qcom/camss/camss-vfe.h b/drivers/media/platfor
  
  extern const struct vfe_hw_ops vfe_ops_4_1;
  extern const struct vfe_hw_ops vfe_ops_4_7;
+diff -ru a/drivers/media/platform/qcom/camss/camss-video.c b/drivers/media/platform/qcom/camss/camss-video.c
+--- a/drivers/media/platform/qcom/camss/camss-video.c	2026-12-23 21:30:42.750551413 +0000
++++ b/drivers/media/platform/qcom/camss/camss-video.c	2026-12-23 21:43:20.209708444 +0000
+@@ -247,6 +247,7 @@
+ 	struct media_entity *entity;
+ 	struct media_pad *pad;
+ 	struct v4l2_subdev *subdev;
++	bool shared;
+ 	int ret;
+ 
+ 	ret = video_device_pipeline_alloc_start(vdev);
+@@ -259,6 +260,12 @@
+ 	if (ret < 0)
+ 		goto error;
+ 
++	/*
++	 * CSID, CSIPHY and the sensor may already run for another video node of
++	 * the same pipeline. Then only the VFE line of this node is switched.
++	 */
++	shared = video_device_pipeline(vdev)->start_count > 1;
++
+ 	entity = &vdev->entity;
+ 	while (1) {
+ 		pad = &entity->pads[0];
+@@ -275,6 +282,9 @@
+ 		ret = v4l2_subdev_call(subdev, video, s_stream, 1);
+ 		if (ret < 0 && ret != -ENOIOCTLCMD)
+ 			goto error;
++
++		if (shared)
++			break;
+ 	}
+ 
+ 	return 0;
+@@ -295,8 +305,15 @@
+ 	struct media_entity *entity;
+ 	struct media_pad *pad;
+ 	struct v4l2_subdev *subdev;
++	bool shared;
+ 	int ret;
+ 
++	/*
++	 * CSID, CSIPHY and the sensor may still run for another video node of
++	 * the same pipeline. Then only the VFE line of this node is switched.
++	 */
++	shared = video_device_pipeline(vdev)->start_count > 1;
++
+ 	entity = &vdev->entity;
+ 	while (1) {
+ 		pad = &entity->pads[0];
+@@ -316,6 +333,9 @@
+ 			dev_err(video->camss->dev, "Video pipeline stop failed: %d\n", ret);
+ 			return;
+ 		}
++
++		if (shared)
++			break;
+ 	}
+ 
+ 	video_device_pipeline_stop(vdev);
+@@ -579,6 +599,17 @@
+ 	return input == 0 ? 0 : -EINVAL;
+ }
+ 
++static long video_default(struct file *file, void *fh, bool valid_prio,
++			  unsigned int cmd, void *arg)
++{
++	struct camss_video *video = video_drvdata(file);
++
++	if (cmd != VIDIOC_CAMSS_ISP_LOAD || !video->ops->isp_load)
++		return -ENOTTY;
++
++	return video->ops->isp_load(video, arg);
++}
++
+ static const struct v4l2_ioctl_ops msm_vid_ioctl_ops = {
+ 	.vidioc_querycap		= video_querycap,
+ 	.vidioc_enum_fmt_vid_cap	= video_enum_fmt,
+@@ -598,6 +629,7 @@
+ 	.vidioc_enum_input		= video_enum_input,
+ 	.vidioc_g_input			= video_g_input,
+ 	.vidioc_s_input			= video_s_input,
++	.vidioc_default			= video_default,
+ };
+ 
+ /* -----------------------------------------------------------------------------
+diff -ru a/drivers/media/platform/qcom/camss/camss-video.h b/drivers/media/platform/qcom/camss/camss-video.h
+--- a/drivers/media/platform/qcom/camss/camss-video.h	2026-12-23 21:30:42.756335267 +0000
++++ b/drivers/media/platform/qcom/camss/camss-video.h	2026-12-23 21:43:20.209744333 +0000
+@@ -27,7 +27,27 @@
+ 
+ struct camss_video;
+ 
++/*
++ * struct camss_isp_load - Settings of the ISP behind a PIX video node
++ * @regs: user pointer to u32 pairs {offset, value}
++ * @dmi: user pointer to tables: {bank, count} and count words
++ * @regs_len: bytes at @regs, may be 0
++ * @dmi_len: bytes at @dmi, may be 0
++ *
++ * Both are applied together, at the start of the next frame.
++ */
++struct camss_isp_load {
++	__u64 regs;
++	__u64 dmi;
++	__u32 regs_len;
++	__u32 dmi_len;
++};
++
++#define VIDIOC_CAMSS_ISP_LOAD	_IOW('V', BASE_VIDIOC_PRIVATE, struct camss_isp_load)
++
+ struct camss_video_ops {
++	/* optional */
++	int (*isp_load)(struct camss_video *vid, const struct camss_isp_load *load);
+ 	int (*queue_buffer)(struct camss_video *vid, struct camss_buffer *buf);
+ 	int (*flush_buffers)(struct camss_video *vid,
+ 			     enum vb2_buffer_state state);

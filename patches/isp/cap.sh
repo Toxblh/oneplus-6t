@@ -10,6 +10,8 @@ $M -V "\"msm_vfe0_pix\":0[compose:(0,0)/${OW}x$OH]" ; $M -V "\"msm_vfe0_pix\":1[
 V=$($M -e msm_vfe0_video3); v4l2-ctl -d $SENS -c exposure=${EXP:-3000} -c analogue_gain=${AG:-900} 2>&1 | head -3
 [ -n "$REGS" ] || ./ispgen r.bin d.bin w=$W h=$H ow=$OW oh=$OH "$@" || exit 1
 printf '\xff\xff\xff\xff\0\0\0\0' | sudo tee $D/isp_regs >/dev/null; sudo cp r.bin $D/isp_regs; sudo cp d.bin $D/isp_dmi
+[ -n "$FPS" ] && v4l2-ctl -d $SENS -c vertical_blanking=$(python3 -c "import re,subprocess as s;q=s.run(['v4l2-ctl','-d','$SENS','-C','horizontal_blanking,pixel_rate'],capture_output=True,text=True).stdout;d=dict(re.findall(r'(\w+): (\d+)',q));print(max(32,round(int(d['pixel_rate'])/($W+int(d['horizontal_blanking']))/$FPS)-$H))")
+[ -n "$SETUP" ] && { echo $V; exit; }
 v4l2-ctl -d $V --set-fmt-video=width=$OW,height=$OH,pixelformat=NV12 --get-fmt-video | grep -E "Width|Pixel|Bytes|Size"
 ( sleep 2; sudo cat $D/regs > regs.txt; sudo cat $D/status > st.txt ) & 
 timeout ${T:-6} v4l2-ctl -d $V --stream-mmap=6 --stream-count=$N --stream-skip=${SKIP:-60} --stream-to=$name.all 2>&1 | tail -2; wait
