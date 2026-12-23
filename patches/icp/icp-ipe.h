@@ -89,17 +89,21 @@ static inline __u32 ipe_ica_float(double x)
 
 /*
  * One band of the table. @m: homography, row by row, from pixels of the result (@ow x @oh) to
- * pixels of the camera frame (@w x @h), pixel centres at whole numbers. Crop, shift, turn and zoom
- * are all in it: a 16:9 crop of a 4:3 frame is {s,0,0, 0,s,(h-s*oh)/2, 0,0,1} with s = w/ow.
+ * pixels of the camera frame (@iw x @ih), pixel centres at whole numbers. Crop, shift, turn and zoom
+ * are all in it: a 16:9 crop of a 4:3 frame is {s,0,0, 0,s,(h-s*oh)/2, 0,0,1} with s = iw/ow.
  * The hardware blends the matrices of neighbouring bands, so there are no seams: band i of n is exact
  * in the middle of its strip, line (i + .5) * oh / n.
- * The warp itself makes a frame of the camera's size, then a scaler brings it to @ow x @oh.
+ * The warp comes first, then a scaler reduces to @ow x @oh.
+ * @ow, @oh: the size in the recipe (1080), not that of a buffer with spare lines (1088).
  */
-static inline void ipe_ica_band(__u32 t[8], const double m[9], int w, int h, int ow, int oh)
+static inline void ipe_ica_band(__u32 t[8], const double m[9], int iw, int ih, int ow, int oh)
 {
-	double sx = (double)ow / w, sy = (double)oh / h, ox = sx / 2 - .5, oy = sy / 2 - .5;
-	double cx = w / 2., cy = h / 2.;	/* the block counts from the middle of the frame */
-	double ux = 8192. / w, uy = 6144. / h, k[9];
+	/* the origin is the middle of the top left part of the input with the proportions of the output */
+	double w = (double)iw * oh > (double)ih * ow ? (double)ih * ow / oh : iw;
+	double h = (double)iw * oh > (double)ih * ow ? ih : (double)iw * oh / ow;
+	double sx = ow / w, sy = oh / h, ox = sx / 2 - .5, oy = sy / 2 - .5;
+	double cx = w / 2, cy = h / 2;
+	double ux = 8192. / iw, uy = 6144. / ih, k[9];
 	int i;
 
 	for (i = 0; i < 9; i += 3) {

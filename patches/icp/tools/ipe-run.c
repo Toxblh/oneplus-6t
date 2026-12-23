@@ -4,9 +4,10 @@
  *   cc -O2 -I.. ipe-run.c -o ipe-run
  *   ipe-run DEVICE RECIPE WxH[:WxH] IN.nv12 OUT.nv12 [FRAMES [FPS]]
  * IN may hold several frames, they repeat; "-" makes a moving test picture, "noise6" a still scene
- * with fresh Gaussian noise of sigma 6 in every frame. OUT gets the last frame. FPS paces the run.
- * "shake" moves the scene by whole pixels and gives the driver the matrix that brings it back: the
- * output is compared with the still scene. The second size is that of the output.
+ * with fresh Gaussian noise of sigma 6 in every frame, "move6" the moving one with noise. OUT gets the last frame. FPS paces the run.
+ * "shake" or "shake6" (with noise) moves the scene by whole pixels and gives the driver the matrix that
+ * brings it back: the output is compared with the still scene. The second size is that of the output.
+ * DMABUF=1 in the environment takes the buffers from /dev/dma_heap/system and imports them.
  * Prints the time and how far the last output is from its input (PSNR of luma and chroma, and the
  * largest difference): a recipe without processing should give a high number. With noise the input
  * and the output are both compared with the clean scene.
@@ -22,6 +23,8 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <time.h>
+#include <linux/dma-buf.h>
+#include <linux/dma-heap.h>
 #include <unistd.h>
 #include "../icp-ipe.h"
 
@@ -29,6 +32,13 @@ static int fd;
 static void die(const char *what) { fprintf(stderr, "%s: %s\n", what, strerror(errno)); exit(1); }
 static void io(unsigned long rq, void *arg, const char *what) { if (ioctl(fd, rq, arg) < 0) die(what); }
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
+
+static void sync_cpu(int *dma, int start)
+{
+	for (int i = 0; i < 2; i++)
+		if (dma[i] >= 0)
+			ioctl(dma[i], DMA_BUF_IOCTL_SYNC, &(struct dma_buf_sync){ DMA_BUF_SYNC_RW | (start ? DMA_BUF_SYNC_START : DMA_BUF_SYNC_END) });
+}
 
 static void picture(unsigned char *p, int w, int h, int t)
 {
@@ -94,8 +104,9 @@ int main(int c, char **v)
 {
 	static const int type[2] = { V4L2_BUF_TYPE_VIDEO_OUTPUT, V4L2_BUF_TYPE_VIDEO_CAPTURE };
 	static char recipe[IPE_RECIPE_MAX];
+	int dma[2] = { -1, -1 }, mem = getenv("DMABUF") ? V4L2_MEMORY_DMABUF : V4L2_MEMORY_MMAP;
 	unsigned char *map[2], *in = NULL, *clean = NULL;
-	int w, h, ow, oh, shake, dx = 0, dy = 0, frames = c > 6 ? atoi(v[6]) : 1, have = 0, i, f;
+	int w, h, ow, oh, shake, move, dx = 0, dy = 0, frames = c > 6 ? atoi(v[6]) : 1, have = 0, i, f;
 	size_t size, n, stride[2];
 	double total = 0, worst = 0, fps = c > 7 ? atof(v[7]) : 0, sigma = 0, start;
 	FILE *o;
@@ -107,7 +118,7 @@ int main(int c, char **v)
 		ow = w;
 		oh = h;
 	}
-	shake = !strcmp(v[4], "shake");
+	shake = !strncmp(v[4], "shake", 5);
 	size = (size_t)w * h * 3 / 2;
 	in = malloc(size);
 	o = fopen(v[2], "rb");
@@ -127,14 +138,29 @@ int main(int c, char **v)
 		if ((int)s.fmt.pix.width != (i ? ow : w) || (int)s.fmt.pix.height != (i ? oh : h))
 			return fprintf(stderr, "size not supported\n"), 1;
 		stride[i] = s.fmt.pix.bytesperline;
-		io(VIDIOC_REQBUFS, &(struct v4l2_requestbuffers){ .count = 1, .type = type[i], .memory = V4L2_MEMORY_MMAP }, "buffers");
+		io(VIDIOC_REQBUFS, &(struct v4l2_requestbuffers){ .count = 1, .type = type[i], .memory = mem }, "buffers");
+		if (mem == V4L2_MEMORY_DMABUF) {
+			struct dma_heap_allocation_data a = { .len = s.fmt.pix.sizeimage, .fd_flags = O_RDWR | O_CLOEXEC };
+			int heap = open("/dev/dma_heap/system", O_RDONLY);
+
+			if (heap < 0 || ioctl(heap, DMA_HEAP_IOCTL_ALLOC, &a))
+				die("dma heap");
+			close(heap);
+			dma[i] = a.fd;
+			map[i] = mmap(NULL, a.len, PROT_READ | PROT_WRITE, MAP_SHARED, a.fd, 0);
+			if (map[i] == MAP_FAILED)
+				die("mmap");
+			continue;
+		}
 		io(VIDIOC_QUERYBUF, &b, "buffer");
 		map[i] = mmap(NULL, b.length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, b.m.offset);
 		if (map[i] == MAP_FAILED)
 			die("mmap");
 	}
 	o = NULL;
-	if (sscanf(v[4], "noise%lf", &sigma) == 1) {
+	sscanf(v[4], "shake%lf", &sigma);
+	move = sscanf(v[4], "move%lf", &sigma) == 1;
+	if (move || sscanf(v[4], "noise%lf", &sigma) == 1) {
 		clean = malloc(size);
 		picture(clean, w, h, 0);
 	} else if (!shake && strcmp(v[4], "-") && !(o = fopen(v[4], "rb"))) {
@@ -153,6 +179,10 @@ int main(int c, char **v)
 			;	/* the same picture again: the processor must not weigh on a power measurement */
 		} else if (shake) {
 			struct ipe_ica ica = { .index = 0 };
+			/* the size of the picture, not of the buffer, which may have spare lines for the encoder */
+			__u32 *out = (__u32 *)(recipe + ((__u32 *)recipe)[3] + 8 * 0x54 + 4);
+			int pw = out[0], ph = out[1];
+			double z = fmin((double)w / pw, (double)h / ph);
 
 			if (!clean) {
 				clean = malloc(size);
@@ -168,9 +198,14 @@ int main(int c, char **v)
 				for (int x = 0; x < w; x++)
 					in[(h + y) * w + x] = clean[(h + (y - dy / 2 + h / 2) % (h / 2)) * w + (x - dx + w) % w];
 			for (int k = 0; k < IPE_ICA_BANDS; k++)
-				ipe_ica_band(ica.table + 8 * k, (double[9]){ 1, 0, dx, 0, 1, dy, 0, 0, 1 }, w, h, w, h);
+				ipe_ica_band(ica.table + 8 * k, (double[9]){ z, 0, (w - 1 - z * (pw - 1)) / 2 + dx,
+					0, z, (h - 1 - z * (ph - 1)) / 2 + dy, 0, 0, 1 }, w, h, pw, ph);
 			io(VIDIOC_IPE_ICA, &ica, "matrix");
+			if (sigma)
+				add_noise(in, in, size, w, sigma);
 		} else if (clean) {
+			if (move)
+				picture(clean, w, h, f);
 			add_noise(in, clean, size, w, sigma);
 		} else if (!o) {
 			picture(in, w, h, f);
@@ -181,18 +216,20 @@ int main(int c, char **v)
 		}
 		have = 1;
 		if (!fps || !f) {
+			sync_cpu(dma, 1);
 			for (i = 0; i < h * 3 / 2; i++)
 				memcpy(map[0] + i * stride[0], in + (size_t)i * w, w);
 			memset(map[1], 0x55, stride[1] * oh * 3 / 2);	/* a frame that was not written shows */
+			sync_cpu(dma, 0);
 		}
 		t = now();
 		for (i = 0; i < 2; i++)
-			io(VIDIOC_QBUF, &(struct v4l2_buffer){ .type = type[i], .memory = V4L2_MEMORY_MMAP,
+			io(VIDIOC_QBUF, &(struct v4l2_buffer){ .type = type[i], .memory = mem, .m.fd = dma[i],
 				.bytesused = i ? 0 : stride[0] * h * 3 / 2 }, "queue");
 		if (poll(&(struct pollfd){ .fd = fd, .events = POLLIN }, 1, 3000) != 1)
 			return fprintf(stderr, "no answer\n"), 1;
 		for (i = 1; i >= 0; i--) {
-			struct v4l2_buffer b = { .type = type[i], .memory = V4L2_MEMORY_MMAP };
+			struct v4l2_buffer b = { .type = type[i], .memory = mem };
 
 			io(VIDIOC_DQBUF, &b, "dequeue");
 			if (b.flags & V4L2_BUF_FLAG_ERROR)
@@ -208,12 +245,14 @@ int main(int c, char **v)
 	{
 		unsigned char *out = malloc((size_t)ow * oh * 3 / 2);
 
+		sync_cpu(dma, 1);
 		for (i = 0; i < oh * 3 / 2; i++)
 			memcpy(out + (size_t)i * ow, map[1] + i * stride[1], ow);
 		printf("%d frames, %.2f ms each, worst %.2f ms\n", frames, total / frames, worst);
 		if (shake) {
 			printf("last shift %d %d\n", dx, dy);
-			compare_inner(clean, out, w, h);
+			if (ow == w && oh == h)
+				compare_inner(clean, out, w, h);
 			in = clean;
 		} else if (clean) {
 			compare("luma before", clean, in, (size_t)w * h);
