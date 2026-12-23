@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""Wi-Fi board data of the OnePlus 6T: give ath10k the file OxygenOS uses on this board.
+
+  op6t-bdf show          board and RF revision, the file for them, what is loaded now
+  op6t-bdf build FILE    write a board-2.bin (nothing is installed)
+  op6t-bdf trial         install; after the next boot `check` keeps or reverts it
+  op6t-bdf check         run by op6t-bdf-check.service
+  op6t-bdf remove        back to the distribution's file (after a reboot)
+  op6t-bdf selftest
+"""
+import ctypes, lzma, mmap, os, re, struct, subprocess, sys, tempfile, time
+
+STOCK = '/lib/firmware/ath10k/WCN3990/hw1.0/board-2.bin'
+OURS = '/lib/firmware/updates/ath10k/WCN3990/hw1.0/board-2.bin'
+MARK = '/var/lib/op6t-bdf-trial'
+NAME = b'bus=snoc,qmi-board-id=ff,qmi-chip-id=30214,variant=oneplus_sdm845'
+SMEM, SMEM_SIZE = 0x86000000, 0x200000
+
+
+def bdf_name(hw, rf):
+    """The choice OxygenOS' cnss-daemon makes when the chip reports board id 0xff"""
+    if hw < 15:
+        return 'bdwlan.bin'
+    if hw == 25:
+        return 'bdwlan.qor'
+    if not 31 <= hw <= 54:
+        return 'bdwlan.cxo'
+    return 'bdwlan.t%d%s' % (hw == 35, 'a' if rf == 13 else 'b')
+
+
+def smem_item(rd, want):
+    """One item of the global SMEM partition; reads only what the kernel's qcom_smem reads"""
+    toc = SMEM_SIZE - 4096
+    if rd(toc, 4) != b'$TOC':
+        raise SystemExit('SMEM: no partition table')
+    for i in range(min(struct.unpack('<I', rd(toc + 8, 4))[0], 40)):
+        off, size, _, h0, h1 = struct.unpack('<IIIHH', rd(toc + 32 + 48 * i, 16))
+        if h0 == h1 == 0xfffe and 0 < off < off + size <= toc and rd(off, 4) == b'$PRT':
+            break
+    else:
+        raise SystemExit('SMEM: no global partition')
+    end = off + min(struct.unpack('<I', rd(off + 12, 4))[0], size)
+    p = off + 32
+    while p + 16 <= end:
+        canary, item, ln, pad, hpad = struct.unpack('<HHIHH', rd(p, 12))
+        if canary != 0xa5a5 or p + 16 + hpad + ln > end:
+            break
+        if item == want:
+            return rd(p + 16 + hpad, ln - pad)
+        p += 16 + hpad + ln
+    raise SystemExit('SMEM: no item %d' % want)
+
+
+def board():
+    fd = os.open('/dev/mem', os.O_RDONLY | os.O_SYNC)
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.mmap.restype = ctypes.c_void_p
+    libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t] + [ctypes.c_int] * 3 + [ctypes.c_long]
+    va = libc.mmap(None, SMEM_SIZE, mmap.PROT_READ, mmap.MAP_SHARED, fd, SMEM)
+    if va in (None, ctypes.c_void_p(-1).value):
+        raise SystemExit('mmap /dev/mem: ' + os.strerror(ctypes.get_errno()))
+
+    def rd(off, ln):  # device memory: aligned 32-bit loads only
+        a = off & ~3
+        w = [ctypes.c_uint32.from_address(va + x).value for x in range(a, off + ln, 4)]
+        return struct.pack('<%dI' % len(w), *w)[off - a:off - a + ln]
+    prj, hw, rf = struct.unpack('<8sII', smem_item(rd, 136)[:16])
+    prj = prj.rstrip(b'\0').decode('ascii', 'replace')
+    if prj not in ('17819', '18801'):
+        raise SystemExit('not a OnePlus 6/6T: project %r' % prj)
+    return prj, hw, rf
+
+
+def replace_entry(d, name, data):
+    """board-2.bin with the data of entry `name` replaced by data of the same size"""
+    i = d.index(name)
+    if struct.unpack_from('<II', d, i - 8) != (0, len(name)):
+        raise SystemExit('board-2.bin: entry name not found whole')
+    j = i + (len(name) + 3 & ~3)
+    if struct.unpack_from('<II', d, j) != (1, len(data)):
+        raise SystemExit('board-2.bin: the entry has another size')
+    return d[:j + 8] + data + d[j + 8 + len(data):]
+
+
+def build():
+    prj, hw, rf = board()
+    name = bdf_name(hw, rf)
+    print('project %s, hw %d, rf %d: %s' % (prj, hw, rf, name))
+    with tempfile.TemporaryDirectory() as t:
+        subprocess.run(['mount', '-o', 'ro,noexec', '/dev/disk/by-partlabel/modem_a', t], check=True)
+        try:
+            with open(t + '/image/' + name, 'rb') as f:
+                data = f.read()
+        finally:
+            subprocess.run(['umount', t], check=True)
+    with (lzma.open(STOCK + '.xz') if os.path.exists(STOCK + '.xz') else open(STOCK, 'rb')) as f:
+        return replace_entry(f.read(), NAME, data)
+
+
+def write(path, data):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path + '.new', 'wb') as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.rename(path + '.new', path)
+
+
+def online():
+    r = subprocess.run(['ip', '-4', 'route', 'show', 'default', 'dev', 'wlan0'], capture_output=True, text=True)
+    m = re.search(r'via (\S+)', r.stdout)
+    return bool(m) and subprocess.run(['ping', '-c5', '-W2', '-q', m[1]], stdout=subprocess.DEVNULL).returncode == 0
+
+
+def check(ok=online, minutes=4, reboot=('systemctl', 'reboot')):
+    if not os.path.exists(MARK):
+        return True
+    end = time.monotonic() + minutes * 60
+    while not (good := ok()) and time.monotonic() < end:
+        time.sleep(10)
+    if not good and os.path.exists(OURS):
+        os.unlink(OURS)
+    os.unlink(MARK)
+    os.sync()
+    print('op6t-bdf:', 'Wi-Fi is up, the new board file stays' if good else 'no Wi-Fi, reverted, rebooting')
+    if not good:
+        subprocess.run(reboot, check=True)
+    return good
+
+
+def selftest():
+    global MARK, OURS
+    assert [bdf_name(*x) for x in ((14, 0), (22, 11), (25, 0), (41, 13), (41, 12), (35, 13), (35, 11), (55, 13))] == [
+        'bdwlan.bin', 'bdwlan.cxo', 'bdwlan.qor', 'bdwlan.t0a', 'bdwlan.t0b', 'bdwlan.t1a', 'bdwlan.t1b', 'bdwlan.cxo']
+    e = lambda k, b: struct.pack('<II', k, len(b)) + b + bytes(-len(b) % 4)
+    f = lambda x: b'HEAD' + e(0, e(0, NAME) + e(1, x)) + b'TAIL'
+    assert replace_entry(f(b'old!'), NAME, b'new!') == f(b'new!')
+    with tempfile.TemporaryDirectory() as t:
+        for good in (True, False):
+            MARK, OURS = t + '/mark', t + '/board'
+            open(MARK, 'w').close(), open(OURS, 'w').close()
+            assert check(lambda: good, 0, ('true',)) is good
+            assert os.path.exists(OURS) is good and not os.path.exists(MARK)
+    print('ok')
+
+
+if __name__ == '__main__':
+    cmd = sys.argv[1] if len(sys.argv) > 1 else 'help'
+    if cmd == 'show':
+        prj, hw, rf = board()
+        print('project %s, hw %d, rf %d: %s' % (prj, hw, rf, bdf_name(hw, rf)))
+        print('installed:', 'ours' if os.path.exists(OURS) else 'distribution')
+        log = subprocess.run(['journalctl', '-kb', '-ocat', '-gath: EEPROM regdomain:'], capture_output=True, text=True).stdout
+        rd = log.split('\n')[0].rpartition(' ')[2]
+        print('loaded at boot: regdomain', rd or '?', '(0x0: bdwlan.bin, 0x60: the 6T files)')
+    elif cmd == 'build' and len(sys.argv) == 3:
+        write(sys.argv[2], build())
+    elif cmd == 'trial':
+        write(OURS, build())
+        open(MARK, 'w').close()
+        subprocess.run(['systemctl', 'enable', 'op6t-bdf-check.service'], check=True)
+        os.sync()
+        print('installed, reboot to use it')
+    elif cmd == 'check':
+        check()
+    elif cmd == 'remove':
+        for p in (OURS, MARK):
+            if os.path.exists(p):
+                os.unlink(p)
+    elif cmd == 'selftest':
+        selftest()
+    else:
+        sys.exit(__doc__)

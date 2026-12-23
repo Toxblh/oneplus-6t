@@ -1,0 +1,56 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/* Goes into the soc@0 node of arch/arm64/boot/dts/qcom/sdm845.dtsi. The same as icp-node.c. */
+		icp: icp@ac10000 {
+			compatible = "qcom,sdm845-icp-ipe";
+			reg = <0 0x0ac10000 0 0x8000>,
+			      <0 0x0ac40000 0 0x1000>,
+			      <0 0x0ac87000 0 0x3000>,
+			      <0 0x0ac91000 0 0x3000>;
+			reg-names = "a5", "cpas", "ipe0", "ipe1";
+
+			interrupts = <GIC_SPI 463 IRQ_TYPE_EDGE_RISING>;
+
+			clocks = <&gcc GCC_CAMERA_AHB_CLK>,
+				 <&gcc GCC_CAMERA_AXI_CLK>,
+				 <&clock_camcc CAM_CC_SLOW_AHB_CLK_SRC>,
+				 <&clock_camcc CAM_CC_SOC_AHB_CLK>,
+				 <&clock_camcc CAM_CC_CPAS_AHB_CLK>,
+				 <&clock_camcc CAM_CC_CAMNOC_AXI_CLK>,
+				 <&clock_camcc CAM_CC_FAST_AHB_CLK_SRC>,
+				 <&clock_camcc CAM_CC_ICP_CLK>,
+				 <&clock_camcc CAM_CC_BPS_AHB_CLK>,
+				 <&clock_camcc CAM_CC_BPS_AREG_CLK>,
+				 <&clock_camcc CAM_CC_BPS_AXI_CLK>,
+				 <&clock_camcc CAM_CC_BPS_CLK>,
+				 <&clock_camcc CAM_CC_IPE_0_AHB_CLK>,
+				 <&clock_camcc CAM_CC_IPE_0_AREG_CLK>,
+				 <&clock_camcc CAM_CC_IPE_0_AXI_CLK>,
+				 <&clock_camcc CAM_CC_IPE_0_CLK>,
+				 <&clock_camcc CAM_CC_IPE_1_AHB_CLK>,
+				 <&clock_camcc CAM_CC_IPE_1_AREG_CLK>,
+				 <&clock_camcc CAM_CC_IPE_1_AXI_CLK>,
+				 <&clock_camcc CAM_CC_IPE_1_CLK>;
+			clock-names = "gcc_ahb", "gcc_axi", "slow_ahb_src", "soc_ahb", "cpas_ahb",
+				      "camnoc_axi", "fast_ahb_src", "icp",
+				      "bps_ahb", "bps_areg", "bps_axi", "bps",
+				      "ipe0_ahb", "ipe0_areg", "ipe0_axi", "ipe0",
+				      "ipe1_ahb", "ipe1_areg", "ipe1_axi", "ipe1";
+
+			power-domains = <&clock_camcc TITAN_TOP_GDSC>,
+					<&clock_camcc BPS_GDSC>,
+					<&clock_camcc IPE_0_GDSC>,
+					<&clock_camcc IPE_1_GDSC>,
+					<&rpmhpd SDM845_CX>;
+			power-domain-names = "top", "bps", "ipe0", "ipe1", "cx";
+
+			interconnects = <&mmss_noc MASTER_CAMNOC_SF 0 &mem_noc SLAVE_EBI1 0>,
+					<&gladiator_noc MASTER_APPSS_PROC 0 &config_noc SLAVE_CAMERA_CFG 0>;
+			interconnect-names = "mem", "cfg";
+
+			iommus = <&apps_smmu 0x1078 0x2>,
+				 <&apps_smmu 0x1020 0x8>,
+				 <&apps_smmu 0x1040 0x8>,
+				 <&apps_smmu 0x1030 0x0>,
+				 <&apps_smmu 0x1050 0x0>;
+			memory-region = <&camera_mem>;
+		};

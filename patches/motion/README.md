@@ -8,15 +8,43 @@
 - `fix-registry.sh`: возвращает недостающие алгоритмы (`amd`, `tilt` и зависящие от них). Действует с загрузки SLPI, то есть **после перезагрузки**.
 
 ## Что объявляет SLPI
-Есть и отвечают: `accel`, `gyro`, `mag`, `motion_detect` (lsm6ds3c), `proximity`, `ambient_light`, `rgb` (TMD3702), `pedometer`, `rmd`,
-`bring_to_ear`, `facing`, `basic_gestures`, `multishake`, `aont` (Qualcomm), **`pickup`, `pocket`, `op_motion_detect`, `device_orient`** (OnePlus).
+После `fix-registry.sh` и перезагрузки (проверено 2026-12-23, `see.py`) отвечают:
 
-Нет: `amd`, `sig_motion`, `step_detect`, `tilt`, `tilt_to_wake`, `gyro_cal`, `mag_cal`, `gravity`, `rotv`, `game_rv`, `geomag_rv`.
+| Группа | Датчики |
+|---|---|
+| Железо | `accel`, `gyro`, `motion_detect`, `sensor_temperature` (lsm6ds3c), `mag` (ak0991x), `proximity`, `ambient_light`, `rgb` (TMD3702) |
+| Движение | `pedometer`, `sig_motion`, `amd`, `rmd` (покой), `psmd`, `tilt`, `tilt_to_wake`, `multishake`, `basic_gestures`, `facing`, `bring_to_ear`, `device_orient`, `cmc`; OnePlus: `pickup`, `pocket`, `op_motion_detect` |
+| Ориентация | `gravity`, `rotv`, `game_rv`, `geomag_rv`, `gyro_rot_matrix`, `fmv`, `gyro_cal`, `mag_cal` |
 
-Причина (видно, если спросить у SLPI датчик `registry`): `sns_amd.enabled` и `sns_tilt.enabled` там 0, а в файле на диске 1.
-droid-juicer распаковал `config/*.json` со временем 1970 года, SLPI счёл их новыми и перечитал; `hw_platform` в `/sys/devices/soc0` нет, отбор
-по платформе не работает, и `sns_{amd,tilt}_sw_disabled.json` (для soc 339/340) перебивают настройку.
-Что от `amd` зависят остальные отсутствующие, это предположение, его проверит перезагрузка.
+Событиями и потоком проверены железо, `gravity`, `rotv`, `game_rv`, `geomag_rv`, `fmv`, `pocket`, `rmd`, `device_orient`, `facing`.
+`sig_motion`, `tilt`, `tilt_to_wake`, `cmc` запрос приняли и молчат: телефон лежал.
+
+**Барометра нет.** `pressure` не объявлен, в `config/` и реестре нет его настроек, в `slpi.mbn` нет ни одного драйвера давления (bmp, lps, bme),
+хотя драйверы стоящих датчиков там видны; в device tree и IIO его тоже нет. Нет и `step_detect`, `stationary_detect` (замена: `rmd`), влажности, Холла.
+
+До исправления не было `amd`, `tilt` и всего, что от них зависит. Причина: droid-juicer распаковал `config/*.json` со временем 1970 года, SLPI
+счёл их новыми и перечитал; `hw_platform` в `/sys/devices/soc0` нет, отбор по платформе не работает, и `sns_{amd,tilt}_sw_disabled.json`
+(для soc 339/340) выключали датчики.
+
+## Что подключено к системе
+- Через `iio-sensor-proxy` идут свет, акселерометр, приближение, компас. Автояркость phosh включена; автоповорот выключен замком ориентации (выбор владельца).
+- **Компас пока врёт**: поле 606 мкТл вместо 25-65, `mag_cal` отдаёт нули. Нужна «восьмёрка» рукой (см. «Проверка»).
+  Калибровка живёт до перезагрузки: `hexagonrpcd` не даёт SLPI писать в реестр.
+- `rgb` отдаёт каналы, но потребителя в phosh нет, поэтому не подключён.
+
+## Шаги на экране (`steps-ui/`)
+Окно «Шаги» (`op6t-steps`, GTK4/libadwaita) и плашка в шторке phosh с числом за сегодня; нажатие открывает окно. Читают `steps.csv`, наружу ничего не идёт.
+
+    cd steps-ui
+    sudo install -m755 op6t-steps.py /usr/local/bin/op6t-steps
+    sudo install -m644 ru.toxblh.Op6tSteps.desktop /usr/share/applications/
+    sudo install -m644 ru.toxblh.Op6tSteps-symbolic.svg /usr/share/icons/hicolor/symbolic/apps/
+    sudo gtk-update-icon-cache -f /usr/share/icons/hicolor
+    gcc -shared -fPIC -O2 -Wall -o libphosh-plugin-op6t-steps.so phosh-steps.c $(pkg-config --cflags --libs gtk+-3.0 gio-unix-2.0 phosh-plugins)
+    sudo install -m644 libphosh-plugin-op6t-steps.so op6t-steps.plugin /usr/lib64/phosh/plugins/
+
+Затем добавить `op6t-steps` в `gsettings … mobi.phosh.shell.plugins quick-settings`. Phosh ищет плагины при запуске: плашка появится после
+следующего входа. Откат: убрать `op6t-steps` из списка и удалить файлы. После большого обновления phosh плагин пересобрать.
 
 ## События
 Запрос 514 без тела (513 с частотой у `pedometer` даёт ошибку).
@@ -45,11 +73,23 @@ droid-juicer распаковал `config/*.json` со временем 1970 г�
 ## Проверка
 - Живой подъём со стола 05:56:52: `pickup` через 1,4 с после первого движения, через 0,1 с после него панель включилась, кнопку не нажимали.
   Удары по столу без подъёма срабатывания не дали.
-- Не проверено: шаги при ходьбе, карман, наборы датчиков после `fix-registry.sh`.
-- После перезагрузки: `python3 /usr/local/lib/motiond/see.py`; в первой строке не должно быть `amd`, `tilt`. Датчики экрана и компас проверить как обычно.
+- Плашка проверена вне оболочки: `libphosh` 0.59 в отдельном headless `phoc`; число меняется вслед за файлом, нажатие открывает окно. В самой шторке не проверена.
+- Не проверено: точность шагов при ходьбе, счёт при погашенном экране, карман.
+- Шаги рукой: `motiond steps`, 100 шагов вслух с погашенным экраном, постоять 40 с, снова `motiond steps`. Норма: +90…110.
+- Компас рукой: держать запущенным `python3 /usr/local/lib/motiond/see.py fmv 10 40`, 20 с крутить телефон «восьмёркой» вдали от магнитов и чехла;
+  корень из суммы квадратов трёх чисел должен стать 25-65.
 
 ## Батарея
-Процессор: около 90 мс на запуск, затем 1-2 мс за три минуты. Ток акселерометра по его описанию 25 мкА; расход SLPI отдельно не измерен.
+Замер 2026-12-23, телефон лежит, по 30 с, два круга (`/sys/kernel/debug/qcom_stats/slpi`):
+
+| Режим | SLPI бодрствует |
+|---|---|
+| без `motiond` | 0,05 / 0,06 % |
+| только шагомер | 0,08 / 0,07 % |
+| `motiond` целиком | 0,06 / 0,08 % |
+
+Процессор: 66 мс за 23 минуты вместе с запуском, около 0,005 %. Ток акселерометра по его описанию 25 мкА, это порядка 0,05 мВт (оценка, не замер:
+датчик тока батареи так мало не видит). При ходьбе расход не измерен.
 
 Во сне (s2idle) подъём телефон не разбудит: у канала `IPCRTR` SLPI пробуждение выключено. Включать его
 (`…5c00000.remoteproc:glink-edge.IPCRTR.-1.-1/power/wakeup`, правило по образцу `../sleep/82-modem-wakeup.rules`) не стал: будить начнут

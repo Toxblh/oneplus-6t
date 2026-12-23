@@ -1,0 +1,67 @@
+#!/bin/bash
+# Опыты, которые рвут или могут порвать Wi-Fi. Сам отвязывается от ssh, сам возвращает прежнее. Итог: /var/tmp/wifi-try.log
+#   sudo wifi-try 5ghz [секунд]   перейти на 5 ГГц, мерить потери, вернуться на прежний диапазон
+#   sudo wifi-try ap   [секунд]   точка доступа ap0 рядом с клиентом на его канале, потом убрать
+set -u
+PATH=$PATH:/usr/sbin:/sbin
+LOG=/var/tmp/wifi-try.log
+MODE=${1:-}; SEC=${2:-120}
+case $MODE in 5ghz|ap) ;; *) sed -n 2,4p "$0"; exit 2;; esac
+[[ $SEC =~ ^[0-9]+$ ]] && ((SEC >= 10 && SEC <= 1800)) || { echo 'секунды: 10..1800'; exit 2; }
+((EUID == 0)) || { echo 'нужен root'; exit 2; }
+if [ -z "${WIFI_TRY:-}" ]; then
+    exec systemd-run --unit=wifi-try --collect -E WIFI_TRY=1 -p RuntimeMaxSec=$((SEC + 300)) -p TimeoutStopSec=120 \
+        "$(readlink -f "$0")" "$MODE" "$SEC"
+fi
+umask 077; exec >"$LOG" 2>&1
+UUID=$(nmcli -g GENERAL.CON-UUID dev show wlan0)
+[ -n "$UUID" ] || { echo 'wlan0 не подключён'; exit 1; }
+BAND=$(nmcli -g 802-11-wireless.band con show "$UUID")
+gw() { ip -4 route show default dev wlan0 | awk '{print $3; exit}'; }
+back() {
+    trap - EXIT TERM INT
+    nmcli con delete op6t-ap-try >/dev/null 2>&1
+    iw dev ap0 del 2>/dev/null
+    # правка была только в памяти: на диске профиль прежний
+    if [ "$MODE" = 5ghz ]; then nmcli con modify --temporary "$UUID" 802-11-wireless.band "$BAND"; fi
+    for i in 1 2 3 4 5; do
+        if [ "$MODE" = ap ] || [ "$i" -gt 1 ]; then ping -c3 -W2 -q "$(gw)" >/dev/null 2>&1 && break; fi
+        [ "$i" = 4 ] && { nmcli radio wifi off; sleep 3; nmcli radio wifi on; sleep 5; }
+        nmcli -w 40 con up "$UUID" ifname wlan0
+    done
+    echo "== вернулись"; iw dev wlan0 link | grep freq
+    journalctl -k --since "$T0" -o short -g 'ath10k|wlan0|remoteproc' --no-pager | tail -40
+}
+T0=$(date '+%F %T'); trap back EXIT; trap 'exit 1' TERM INT
+G=$(gw)
+echo "== до"; iw dev wlan0 link | grep -E 'freq|signal|bitrate'; ping -c20 -i.2 -q "$G" | tail -2
+if [ "$MODE" = 5ghz ]; then
+    nmcli con modify --temporary "$UUID" 802-11-wireless.band a
+    nmcli -w 60 con up "$UUID" ifname wlan0 || exit 1
+    iw reg get | grep -E '^phy|country'
+    END=$((SECONDS + SEC))
+    while ((SECONDS < END)); do
+        echo "-- $(date +%T)"; iw dev wlan0 station dump | grep -E 'signal:|retries|failed|loss|bitrate'
+        ping -c50 -i.1 -W1 -q "$(gw)" | tail -2     # короткие
+        ping -c50 -i.1 -W1 -s1400 -q "$(gw)" | tail -2
+    done
+    iw dev wlan0 link
+else
+    CH=$(iw dev wlan0 info | awk '/channel/{print $2; exit}')
+    B=bg; ((CH > 14)) && B=a
+    A=$(printf '02:%02x:%02x:%02x:%02x:%02x' $((RANDOM%256)) $((RANDOM%256)) $((RANDOM%256)) $((RANDOM%256)) $((RANDOM%256)))
+    PW=$(head -c 6 /dev/urandom | od -An -tx1 | tr -d ' \n')
+    iw dev wlan0 interface add ap0 type __ap addr "$A" || exit 1
+    nmcli dev set ap0 managed yes
+    nmcli con add type wifi ifname ap0 con-name op6t-ap-try save no autoconnect no ssid op6t-try mode ap \
+        802-11-wireless.band "$B" 802-11-wireless.channel "$CH" 802-11-wireless.cloned-mac-address preserve \
+        wifi-sec.key-mgmt wpa-psk wifi-sec.proto rsn wifi-sec.pairwise ccmp wifi-sec.psk "$PW" \
+        ipv4.method shared ipv6.method disabled || exit 1
+    nmcli -w 40 con up op6t-ap-try || exit 1
+    echo "== сеть op6t-try, пароль $PW, канал $CH"; iw dev | grep -E 'Interface|type|channel'
+    END=$((SECONDS + SEC))
+    while ((SECONDS < END)); do
+        ping -c20 -i.2 -W1 -q "$G" | tail -2        # клиент при работающей точке
+        echo "клиентов точки: $(iw dev ap0 station dump | grep -c ^Station)"; sleep 5
+    done
+fi

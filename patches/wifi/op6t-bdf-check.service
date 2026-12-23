@@ -1,0 +1,12 @@
+[Unit]
+Description=Keep or revert the trial Wi-Fi board file
+ConditionPathExists=/var/lib/op6t-bdf-trial
+After=NetworkManager.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=6min
+ExecStart=/usr/local/sbin/op6t-bdf check
+
+[Install]
+WantedBy=multi-user.target
