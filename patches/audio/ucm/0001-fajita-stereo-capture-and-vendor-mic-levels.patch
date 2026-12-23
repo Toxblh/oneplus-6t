@@ -1,0 +1,90 @@
+--- a/OnePlus/fajita/HiFi.conf
++++ b/OnePlus/fajita/HiFi.conf
+@@ -8,7 +8,7 @@
+ #  - Headphones		     : WCD934x driver : MultiMedia5 <-> SLIMBUS_1_RX (AIF2_PB, RX2, RX3)
+ # Capture Devices
+ #  - Internal Bottom Mic : WCD934x driver : MultiMedia2 <-> SLIMBUS_0_TX (AIF1_CAP, ADC4, TX7)
+-#  - Internal Top Mic 	 : WCD934x driver : MultiMedia4 <-> SLIMBUS_1_TX (AIF2_CAP, ADC3, TX6)
++#  - Top + Bottom Mic    : WCD934x driver : MultiMedia4 <-> SLIMBUS_1_TX (AIF2_CAP, ADC3, TX6 + ADC4, TX8)
+ #  - Headphones Mic      : WCD934x driver : MultiMedia6 <-> SLIMBUS_2_TX (AIF3_CAP, ADC2, TX0)
+ 
+ SectionVerb {
+@@ -38,6 +38,10 @@
+ 		cset "name='AIF2_CAP Mixer SLIM TX6' 1"
+ 		cset "name='CDC_IF TX6 MUX' DEC6"
+ 
++		# Bottom Mic again, as the second channel next to the top one
++		cset "name='AIF2_CAP Mixer SLIM TX8' 1"
++		cset "name='CDC_IF TX8 MUX' DEC8"
++
+ 		# Headphones Mic
+ 		cset "name='AIF3_CAP Mixer SLIM TX0' 1"
+ 		cset "name='CDC_IF TX0 MUX' DEC0"
+@@ -52,6 +56,7 @@
+ 		
+ 		cset "name='CDC_IF TX7 MUX' ZERO"
+ 		cset "name='CDC_IF TX6 MUX' ZERO"
++		cset "name='CDC_IF TX8 MUX' ZERO"
+ 		cset "name='CDC_IF TX0 MUX' ZERO"
+ 	]
+ 
+@@ -66,18 +71,22 @@
+ 	EnableSequence [
+ 		cset "name='ADC MUX7' AMIC"
+ 		cset "name='AMIC MUX7' ADC4"
++		# OnePlus recording levels. Calls keep their own: DEC7 goes back
++		# below, ADC4 is set with the Voice Call port.
++		cset "name='ADC4 Volume' 6"
++		cset "name='DEC7 Volume' 90"
+ 	]
+ 
+ 	DisableSequence [
+ 		cset "name='ADC MUX7' ZERO"
+ 		cset "name='AMIC MUX7' ZERO"
++		cset "name='DEC7 Volume' 75"
++		cset "name='ADC4 Volume' 12"
+ 	]
+ 
+ 	Value {
+ 		CapturePriority 200
+ 		CapturePCM "hw:${CardId},1" # MultiMedia2
+-		CaptureMixerElem "ADC4"
+-		CaptureVolume "ADC4 Volume"
+ 	}
+ }
+ 
+@@ -91,23 +100,31 @@
+ }
+ 
+ SectionDevice."Mic2" {
+-	Comment "Top Microphone"
++	Comment "Stereo Microphones"
+ 
+ 	EnableSequence [
+ 		cset "name='ADC MUX6' AMIC"
+ 		cset "name='AMIC MUX6' ADC3"
++		cset "name='ADC MUX8' AMIC"
++		cset "name='AMIC MUX8' ADC4"
++		cset "name='ADC3 Volume' 6"
++		cset "name='ADC4 Volume' 6"
++		cset "name='DEC6 Volume' 90"
++		cset "name='DEC8 Volume' 90"
+ 	]
+ 
+ 	DisableSequence [
+ 		cset "name='ADC MUX6' ZERO"
+ 		cset "name='AMIC MUX6' ZERO"
++		cset "name='ADC MUX8' ZERO"
++		cset "name='AMIC MUX8' ZERO"
+ 	]
+ 
+ 	Value {
+ 		CapturePriority 100
++		# left: top mic, right: bottom mic, as with the phone on its left side
+ 		CapturePCM "hw:${CardId},3" # MultiMedia4
+-		CaptureMixerElem "ADC3"
+-		CaptureVolume "ADC3 Volume"
++		CaptureChannels 2
+ 	}
+ }
+ 

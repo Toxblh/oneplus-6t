@@ -1,0 +1,82 @@
+--- a/OnePlus/fajita/VoiceCall.conf
++++ b/OnePlus/fajita/VoiceCall.conf
+@@ -11,6 +11,20 @@
+ #  - Internal Top Mic 	 : WCD934x driver : MultiMedia4 <-> SLIMBUS_1_TX (AIF2_CAP, ADC3, TX6)
+ #  - Headphones Mic      : WCD934x driver : MultiMedia6 <-> SLIMBUS_2_TX (AIF3_CAP, ADC2, TX0)
+ 
++# A kernel with patches/audio/kernel stops the earpiece at 0 dB and can move a
++# running call to the loudspeaker; an unpatched one would leave that call mute.
++# The other name of the port keeps its saved volume apart: 100 % is +40 dB on
++# the old kernel.
++Define.Earpiece "Earpiece"
++If.op6t_audio {
++	Condition {
++		Type Path
++		Path "/sys/module/q6voice/parameters/speaker_cal_dir"
++		Mode exist
++	}
++	True.Define.Earpiece "Earpiece0dB"
++}
++
+ SectionVerb {
+ 	EnableSequence [
+ 		cset "name='SLIMBUS_0_RX Audio Mixer MultiMedia1' 1"
+@@ -45,7 +59,7 @@
+ 	}
+ }
+ 
+-SectionDevice."Earpiece" {
++SectionDevice."${var:Earpiece}" {
+ 	Comment "Earpiece"
+ 
+ 	EnableSequence [
+@@ -69,6 +83,8 @@
+ 	EnableSequence [
+ 		cset "name='ADC MUX7' AMIC"
+ 		cset "name='AMIC MUX7' ADC4"
++		# HiFi records louder; the echo canceller was measured with this level
++		cset "name='DEC7 Volume' 75"
+ 	]
+ 
+ 	DisableSequence [
+@@ -83,3 +99,40 @@
+ 		CaptureVolume "ADC4 Volume"
+ 	}
+ }
++
++# Speakerphone
++If.speakerphone {
++	Condition {
++		Type Path
++		Path "/sys/module/q6voice/parameters/speaker_cal_dir"
++		Mode exist
++	}
++	True.SectionDevice."Speaker" {
++		Comment "Speaker"
++
++		# PipeWire makes a second profile of it, "Voice Call (Mic, Speaker)":
++		# devices sharing a PCM never meet in one. callaudiod only switches
++		# ports, so its loudspeaker button does not get here yet.
++		# The new port goes first: q6voice moves the call when it is set
++		EnableSequence [
++			cset "name='mono Profile' VOICE_48000"
++			cset "name='QUAT_MI2S_RX Audio Mixer MultiMedia1' 1"
++			cset "name='SLIMBUS_0_RX Audio Mixer MultiMedia1' 0"
++			cset "name='QUAT_MI2S_RX Voice Mixer VoiceMMode1' 1"
++			cset "name='SLIMBUS_0_RX Voice Mixer VoiceMMode1' 0"
++		]
++
++		DisableSequence [
++			cset "name='SLIMBUS_0_RX Audio Mixer MultiMedia1' 1"
++			cset "name='QUAT_MI2S_RX Audio Mixer MultiMedia1' 0"
++			cset "name='SLIMBUS_0_RX Voice Mixer VoiceMMode1' 1"
++			cset "name='QUAT_MI2S_RX Voice Mixer VoiceMMode1' 0"
++			cset "name='mono Profile' MUSIC_48000"
++		]
++
++		Value {
++			PlaybackPriority 100
++			PlaybackPCM "hw:${CardId},0" # MultiMedia1
++		}
++	}
++}

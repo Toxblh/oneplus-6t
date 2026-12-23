@@ -1,0 +1,136 @@
+Subject: [PATCH] ASoC: qdsp6: q6voice: calibration for calls on the loudspeaker
+
+The echo canceller of the earpiece does not fit the loudspeaker: OnePlus uses
+other topologies and another ACDB set there. Take them while the call plays to
+QUAT MI2S, also when it is moved there during the call. The defaults are the
+standard topologies without calibration.
+Applies on top of bt-headset/0006.
+
+---
+diff --git a/sound/soc/qcom/qdsp6/q6voice.c b/sound/soc/qcom/qdsp6/q6voice.c
+index 6db0248..c02c665 100644
+--- a/sound/soc/qcom/qdsp6/q6voice.c
++++ b/sound/soc/qcom/qdsp6/q6voice.c
+@@ -65,6 +65,22 @@ static char cal_dir[96];
+ module_param_string(cal_dir, cal_dir, sizeof(cal_dir), 0644);
+ MODULE_PARM_DESC(cal_dir, "firmware dir with voice calibration (empty: none)");
+ 
++/*
++ * Loudspeaker (QUAT MI2S): its echo is not that of the earpiece, so it has its own
++ * calibration and topologies. Without them the call gets the standard ones there.
++ */
++static char speaker_cal_dir[96];
++module_param_string(speaker_cal_dir, speaker_cal_dir, sizeof(speaker_cal_dir), 0644);
++MODULE_PARM_DESC(speaker_cal_dir, "as cal_dir, for calls on the loudspeaker");
++
++static uint speaker_tx_topo = VSS_IVOCPROC_TOPOLOGY_ID_TX_SM_ECNS;
++module_param(speaker_tx_topo, uint, 0644);
++MODULE_PARM_DESC(speaker_tx_topo, "TX topology for calls on the loudspeaker");
++
++static uint speaker_rx_topo = VSS_IVOCPROC_TOPOLOGY_ID_RX_DEFAULT;
++module_param(speaker_rx_topo, uint, 0644);
++MODULE_PARM_DESC(speaker_rx_topo, "RX topology for calls on the loudspeaker");
++
+ /* ACDB marks its tables per-vocoder (cal version 0x10000): STATIC/DYNAMIC opcodes */
+ static bool per_vocoder_cal = true;
+ module_param(per_vocoder_cal, bool, 0644);
+@@ -167,7 +183,7 @@ static void q6voice_cal_unload(struct q6voice_path *p)
+ 	p->runtime->cal = NULL;
+ }
+ 
+-static int q6voice_cal_load(struct q6voice_path *p)
++static int q6voice_cal_load(struct q6voice_path *p, const char *dir)
+ {
+ 	struct q6voice_session *mvm = p->runtime->sessions[Q6VOICE_SERVICE_MVM];
+ 	struct device *dev = p->v->dev;
+@@ -202,7 +218,7 @@ static int q6voice_cal_load(struct q6voice_path *p)
+ 		struct q6voice_cal_blob *b = &cal->blob[i];
+ 		u32 *t = cal->table;
+ 
+-		snprintf(name, sizeof(name), "%s/%s.bin", cal_dir, q6voice_cal_part[i]);
++		snprintf(name, sizeof(name), "%s/%s.bin", dir, q6voice_cal_part[i]);
+ 		ret = request_firmware(&fw, name, dev);
+ 		if (ret)
+ 			goto err;
+@@ -219,7 +235,7 @@ static int q6voice_cal_load(struct q6voice_path *p)
+ 		b->dsp = q6voice_dsp_addr(cal, b->dma);
+ 
+ 		if (i != Q6VOICE_CAL_DEVCFG) {
+-			snprintf(name, sizeof(name), "%s/%s-col.bin", cal_dir,
++			snprintf(name, sizeof(name), "%s/%s-col.bin", dir,
+ 				 q6voice_cal_part[i]);
+ 			ret = request_firmware(&fw, name, dev);
+ 			if (ret)
+@@ -245,7 +261,7 @@ static int q6voice_cal_load(struct q6voice_path *p)
+ 	return 0;
+ 
+ err:
+-	dev_err(dev, "voice calibration %s not loaded: %d\n", cal_dir, ret);
++	dev_err(dev, "voice calibration %s not loaded: %d\n", dir, ret);
+ 	q6voice_cal_unload(p);
+ 	return ret;
+ }
+@@ -317,7 +333,8 @@ static bool q6voice_is_bt(struct q6voice_path *p)
+ 
+ static struct q6voice_session *session_create_v3(struct q6voice_path *p,
+ 						 int tx_port, int rx_port,
+-						 u32 tx_topo, u32 rx_topo)
++						 u32 tx_topo, u32 rx_topo,
++						 const char *dir)
+ {
+ 	struct q6voice_session *cvp;
+ 	int ret;
+@@ -348,14 +365,13 @@ static struct q6voice_session *session_create_v3(struct q6voice_path *p,
+ 				 VSS_IVOCPROC_TOPOLOGY_ID_RX_DEFAULT);
+ 			return session_create_v3(p, tx_port, rx_port,
+ 						 VSS_IVOCPROC_TOPOLOGY_ID_TX_SM_ECNS,
+-						 VSS_IVOCPROC_TOPOLOGY_ID_RX_DEFAULT);
++						 VSS_IVOCPROC_TOPOLOGY_ID_RX_DEFAULT,
++						 "");
+ 		}
+ 		return cvp;
+ 	}
+ 
+-	if (!q6voice_is_bt(p) &&
+-	    tx_topo == p->tx_topo && rx_topo == p->rx_topo &&
+-	    cal_dir[0] && !q6voice_cal_load(p))
++	if (dir[0] && !q6voice_cal_load(p, dir))
+ 		q6voice_cal_register(p, cvp);
+ 
+ 	return cvp;
+@@ -366,11 +382,17 @@ static int q6voice_path_start(struct q6voice_path *p)
+ 	struct device *dev = p->v->dev;
+ 	struct q6voice_session *mvm, *cvp;
+ 	u32 tx_topo = p->tx_topo, rx_topo = p->rx_topo;
++	const char *dir = cal_dir;
+ 	int ret;
+ 
+ 	if (q6voice_is_bt(p)) {
+ 		tx_topo = VSS_IVOCPROC_TOPOLOGY_ID_TX_SM_ECNS;
+ 		rx_topo = VSS_IVOCPROC_TOPOLOGY_ID_RX_DEFAULT;
++		dir = "";
++	} else if (p->rx_port == QUATERNARY_MI2S_RX) {
++		tx_topo = speaker_tx_topo;
++		rx_topo = speaker_rx_topo;
++		dir = speaker_cal_dir;
+ 	}
+ 
+ 	dev_dbg(dev, "start path %d\n", p->type);
+@@ -392,7 +414,7 @@ static int q6voice_path_start(struct q6voice_path *p)
+ 			cvp = session_create_v3(p,
+ 						q6afe_get_port_id(p->tx_port),
+ 						q6afe_get_port_id(p->rx_port),
+-						tx_topo, rx_topo);
++						tx_topo, rx_topo, dir);
+ 		else
+ 			cvp = session_create(p->type,
+ 					     q6afe_get_port_id(p->tx_port),
+@@ -560,6 +582,8 @@ static void q6voice_reroute(struct work_struct *work)
+ 		 runtime->tx_port, runtime->rx_port, p->tx_port, p->rx_port);
+ 
+ 	q6voice_path_stop(p);
++	/* the new device may need another calibration */
++	q6voice_cal_unload(p);
+ 	if (runtime->sessions[Q6VOICE_SERVICE_CVP]) {
+ 		q6voice_session_release(runtime->sessions[Q6VOICE_SERVICE_CVP]);
+ 		runtime->sessions[Q6VOICE_SERVICE_CVP] = NULL;

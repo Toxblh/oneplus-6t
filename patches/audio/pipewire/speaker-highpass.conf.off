@@ -1,0 +1,24 @@
+# NOT installed. After `sound-check.py speaker`: /etc/pipewire/pipewire.conf.d/speaker-highpass.conf
+# Sits in front of the loudspeaker by itself. Only takes away: below the resonance a phone speaker
+# gives no sound, only excursion. Never put a gain above 0 dB here, the amplifier limits on its own.
+context.modules = [
+	{ name = libpipewire-module-filter-chain
+		args = {
+			node.description = "Динамик: срез низа"
+			media.name = "Динамик: срез низа"
+			audio.channels = 2
+			audio.position = [ FL FR ]
+			filter.graph = { nodes = [
+				{ type = builtin name = low label = bq_highpass control = { "Freq" = 150.0 "Q" = 0.707 } }
+			] }
+			capture.props = {
+				node.name = "op6t.speaker"
+				media.class = Audio/Sink
+				filter.smart = true
+				filter.smart.name = "op6t.speaker"
+				filter.smart.target = { node.name = "alsa_output.platform-sound.HiFi__Speaker__sink" }
+			}
+			playback.props = { node.name = "op6t.speaker.out" node.passive = true }
+		}
+	}
+]

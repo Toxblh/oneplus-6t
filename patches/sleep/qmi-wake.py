@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Which QMI messages arrive from the modem (they wake the phone from s2idle), next to the suspend times.
 qmi-wake.py start | stop   (root). Prints: boot time, slept?, service, message id, kind, size."""
-import os, re, subprocess as sp, sys
+import os, re, socket, struct, sys
 T = "/sys/kernel/tracing/"; I = T + "instances/qmiwake/"
 def w(p, s):
     f = os.open(p, os.O_WRONLY | os.O_APPEND)  # open(p, "a") seeks, tracefs refuses; "w" would drop the probes of others
@@ -13,10 +13,13 @@ if sys.argv[1] == "start":
     for e in ("qmiwake", "power/suspend_resume"): w(I + "events/" + e + "/enable", "1")
     sys.exit()
 w(I + "tracing_on", "0")
-svc = {}
-for l in sp.run("qrtr-lookup", capture_output=True, text=True).stdout.splitlines()[1:]:
-    f = l.split(None, 5)
-    svc[int(f[3]), int(f[4])] = f[0] + " " + (f[5] if len(f) > 5 else "")
+svc = {}  # (node, port) -> QMI service number, asked from the name service like qrtr-lookup does
+with socket.socket(socket.AF_QIPCRTR, socket.SOCK_DGRAM) as k:
+    k.settimeout(1); k.sendto(struct.pack("<5I", 10, 0, 0, 0, 0), (k.getsockname()[0], 0xfffffffe))
+    while True:
+        cmd, sv, ins, node, port = struct.unpack("<5I", k.recv(20))
+        if not sv: break
+        svc[node, port] = "service %d node %d" % (sv, node)
 for l in open(I + "trace"):
     m = re.search(r"([\d.]+): (\w+): (.*)", l)
     if not m or l[0] == "#": continue

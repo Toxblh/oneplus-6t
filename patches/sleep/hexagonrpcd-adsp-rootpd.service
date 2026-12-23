@@ -1,0 +1,15 @@
+# /etc/systemd/system/hexagonrpcd-adsp-rootpd.service
+# The packaged unit has Conflicts=suspend.target: systemd stops it at the first suspend and never starts it
+# again, and calls lose the echo canceller that the ADSP loads through it. A drop-in can not remove
+# Conflicts=, hence the whole file. ExecStart comes from the drop-in of patches/echo.
+[Unit]
+Description=Server for FastRPC remote procedure calls from Qualcomm ADSP - RootPD
+ConditionPathExists=/dev/fastrpc-adsp
+
+[Service]
+ExecStart=/usr/local/bin/hexagonrpcd -f /dev/fastrpc-adsp -d adsp -R /var/lib/oneplus-dsp
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

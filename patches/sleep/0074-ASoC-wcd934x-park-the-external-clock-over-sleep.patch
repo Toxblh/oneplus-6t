@@ -1,0 +1,73 @@
+Subject: [PATCH] ASoC: codecs: wcd934x: park the external clock over system sleep
+
+The codec keeps one reference on MCLK from probe on and must not lose it while
+the system runs: register writes are dropped without the clock. The clock is
+ln_bb_clk2, a buffer of the SoC crystal, and its vote stays in the RPMh sleep
+set, so the crystal can not be switched off (aosd) in s2idle.
+
+Drop the reference in the noirq phase when it is the only one, take it back on
+resume. A running stream has a second reference and keeps the clock.
+
+---
+diff --git a/sound/soc/codecs/wcd934x.c b/sound/soc/codecs/wcd934x.c
+index 4112126..6fb5679 100644
+--- a/sound/soc/codecs/wcd934x.c
++++ b/sound/soc/codecs/wcd934x.c
+@@ -546,6 +546,7 @@ struct wcd934x_codec {
+ 	int dmic_sample_rate;
+ 	int comp_enabled[COMPANDER_MAX];
+ 	int sysclk_users;
++	bool extclk_parked;
+ 	struct mutex sysclk_mutex;
+ 	/* mbhc module */
+ 	struct wcd_mbhc *mbhc;
+@@ -5927,11 +5928,49 @@ static const struct platform_device_id wcd934x_driver_id[] = {
+ };
+ MODULE_DEVICE_TABLE(platform, wcd934x_driver_id);
+ 
++/*
++ * MCLK is never switched off while the phone is awake: the codec loses register
++ * writes without it. Nobody writes during system sleep, and the clock buffer
++ * would keep the SoC crystal on. More than one user means audio is running.
++ */
++static int wcd934x_codec_suspend(struct device *dev)
++{
++	struct wcd934x_codec *wcd = dev_get_drvdata(dev);
++
++	mutex_lock(&wcd->sysclk_mutex);
++	if (wcd->sysclk_users == 1) {
++		clk_disable_unprepare(wcd->extclk);
++		wcd->extclk_parked = true;
++	}
++	mutex_unlock(&wcd->sysclk_mutex);
++
++	return 0;
++}
++
++static int wcd934x_codec_resume(struct device *dev)
++{
++	struct wcd934x_codec *wcd = dev_get_drvdata(dev);
++	int ret = 0;
++
++	mutex_lock(&wcd->sysclk_mutex);
++	if (wcd->extclk_parked) {
++		ret = clk_prepare_enable(wcd->extclk);
++		if (!ret)
++			wcd->extclk_parked = false;
++	}
++	mutex_unlock(&wcd->sysclk_mutex);
++
++	return ret;
++}
++
++static DEFINE_NOIRQ_DEV_PM_OPS(wcd934x_codec_pm_ops, wcd934x_codec_suspend, wcd934x_codec_resume);
++
+ static struct platform_driver wcd934x_codec_driver = {
+ 	.probe	= &wcd934x_codec_probe,
+ 	.id_table = wcd934x_driver_id,
+ 	.driver = {
+ 		.name	= "wcd934x-codec",
++		.pm	= pm_sleep_ptr(&wcd934x_codec_pm_ops),
+ 	}
+ };
+ 

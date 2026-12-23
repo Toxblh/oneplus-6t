@@ -1,0 +1,41 @@
+Subject: [PATCH] ASoC: qcom: sdm845: limit the OnePlus 6/6T earpiece to 0 dB
+
+RX0 Digital Volume goes up to +40 dB. PipeWire maps 100 % to the end of the
+range, so calls sound right near 20 % and are overloaded above that. OxygenOS
+never goes over 0 dB (84).
+
+---
+diff --git a/sound/soc/qcom/sdm845.c b/sound/soc/qcom/sdm845.c
+index 660106a..b04bef4 100644
+--- a/sound/soc/qcom/sdm845.c
++++ b/sound/soc/qcom/sdm845.c
+@@ -584,6 +584,19 @@ static void sdm845_add_ops(struct snd_soc_card *card)
+ 	}
+ }
+ 
++/*
++ * The codec can add 40 dB to the earpiece. A sound server takes the top of the
++ * range for 100 %, so most of the slider would only overload the call.
++ */
++static int sdm845_oneplus_late_probe(struct snd_soc_card *card)
++{
++	int ret = snd_soc_limit_volume(card, "RX0 Digital Volume", 84); /* 0 dB */
++
++	if (ret)
++		dev_warn(card->dev, "earpiece volume not limited: %d\n", ret);
++	return 0;
++}
++
+ static int sdm845_snd_platform_probe(struct platform_device *pdev)
+ {
+ 	struct snd_soc_card *card;
+@@ -607,6 +620,9 @@ static int sdm845_snd_platform_probe(struct platform_device *pdev)
+ 	card->num_controls = ARRAY_SIZE(sdm845_snd_controls);
+ 	card->dev = dev;
+ 	card->owner = THIS_MODULE;
++	if (of_machine_is_compatible("oneplus,fajita") ||
++	    of_machine_is_compatible("oneplus,enchilada"))
++		card->late_probe = sdm845_oneplus_late_probe;
+ 	dev_set_drvdata(dev, card);
+ 	ret = qcom_snd_parse_of(card);
+ 	if (ret)
