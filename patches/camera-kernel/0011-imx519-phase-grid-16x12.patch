@@ -1,0 +1,52 @@
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Wed, 23 Dec 2026 23:45:52 +0000
+Subject: [PATCH] media: i2c: imx519: phase statistics over the whole frame in 16x12 cells
+
+The size of a cell was left from the vendor's settings, which gives 4x3 cells
+in 2328x1746. Compute it from the mode. Checked on a OnePlus 6T: the phase is
+about -100 at one end of the focus range and 130 at the other, and crosses
+zero near the best contrast.
+
+Signed-off-by: Anton Palgunov <toxblh@gmail.com>
+---
+diff --git a/drivers/media/i2c/imx519.c b/drivers/media/i2c/imx519.c
+index 5539fae..3644ec1 100644
+--- a/drivers/media/i2c/imx519.c
++++ b/drivers/media/i2c/imx519.c
+@@ -204,8 +204,15 @@ enum pad_types {
+ #define IMX519_DT_PD_PIXELS		0x34
+ #define IMX519_DT_PD_STATS		0x36
+ 
+-/* Areas of the statistics: 0 is the fixed grid of 16x12, 2 is windows */
++/*
++ * Areas of the statistics: 0 is a grid of up to 16x12, 2 is windows. The grid
++ * is given by its corner and the size of a cell, in pixels of the output.
++ */
+ #define IMX519_REG_PD_AREAS		CCI_REG8(0x38a3)
++#define IMX519_REG_PD_X			CCI_REG16(0x38a4)
++#define IMX519_REG_PD_Y			CCI_REG16(0x38a6)
++#define IMX519_REG_PD_WIDTH		CCI_REG16(0x38a8)
++#define IMX519_REG_PD_HEIGHT		CCI_REG16(0x38aa)
+ 
+ static bool pdaf_grid = true;
+ module_param(pdaf_grid, bool, 0644);
+@@ -2181,7 +2188,18 @@ static int imx519_start_streaming(struct imx519 *imx519)
+ 		return ret;
+ 	}
+ 	if (imx519->mode->pdaf_dt == IMX519_DT_PD_STATS && pdaf_grid) {
+-		ret = cci_write(imx519->regmap, IMX519_REG_PD_AREAS, 0, NULL);
++		/* 16x12 cells over the whole frame; the vendor's give 4x3 */
++		unsigned int w = round_down(imx519->mode->width / 16, 8);
++		unsigned int h = round_down(imx519->mode->height / 12, 8);
++
++		ret = 0;
++		cci_write(imx519->regmap, IMX519_REG_PD_AREAS, 0, &ret);
++		cci_write(imx519->regmap, IMX519_REG_PD_X,
++			  round_down((imx519->mode->width - 16 * w) / 2, 2), &ret);
++		cci_write(imx519->regmap, IMX519_REG_PD_Y,
++			  round_down((imx519->mode->height - 12 * h) / 2, 2), &ret);
++		cci_write(imx519->regmap, IMX519_REG_PD_WIDTH, w, &ret);
++		cci_write(imx519->regmap, IMX519_REG_PD_HEIGHT, h, &ret);
+ 		if (ret)
+ 			return ret;
+ 	}

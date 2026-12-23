@@ -101,12 +101,18 @@ def embedded(data):
 
 
 def pdaf(data):
-    """12 rows of 16 (confidence, phase). The layout is as libcamera describes it."""
-    if len(data) < 194 * 5 or data[0] or data[1] >= 0x40:
+    """12 rows of 16 (confidence, phase). The layout is as libcamera describes it.
+    A cell without a measurement is None: 00 10 00 ff, or a filler 55 55 55 55."""
+    # The header is 01 15 55 55 55 in 2328x1746
+    if len(data) < 194 * 5 or data[5:9] != b'\x55' * 4:
         raise ValueError('не статистика фаз')
     cells = []
     for n in range(192):
-        a, b, c = data[(n + 2) * 5:(n + 2) * 5 + 3]
+        e = bytes(data[(n + 2) * 5:(n + 2) * 5 + 4])
+        if e in (b'\x55' * 4, b'\0\x10\0\xff'):
+            cells.append(None)
+            continue
+        a, b, c = e[:3]
         cells.append((a << 3 | b >> 5, ((b & 0x0f) - (b & 0x10)) * 64 + (c >> 2)))
     return [cells[r * 16:r * 16 + 16] for r in range(12)]
 
@@ -155,7 +161,7 @@ def cmd_embedded(path, *regs):
 
 def cmd_pdaf(path):
     for row in pdaf(open(path, 'rb').read()):
-        print(' '.join(f'{p:5d}/{c:<4d}' for c, p in row))
+        print(' '.join(f'{x[1]:5d}/{x[0]:<4d}' if x else '    -     ' for x in row))
 
 
 def cmd_ois(sensor, seconds=5):
@@ -225,9 +231,11 @@ def cmd_flash(csid, sensor, led, ua=500000):
 def cmd_selftest():
     # phase statistics: write cells and read them back
     want = [((n * 37) % 2048, (n * 53) % 2048 - 1024) for n in range(192)]
-    raw = bytearray(10)
-    for c, p in want:
-        raw += bytes([c >> 3, (c & 7) << 5 | (p >> 6) & 0x1f, (p & 0x3f) << 2, 0, 0])
+    want[5] = None
+    raw = bytearray(b'\x01\x15' + b'\x55' * 8)
+    for x in want:
+        c, p = x or (0, -1024)
+        raw += bytes([c >> 3, (c & 7) << 5 | (p >> 6) & 0x1f, (p & 0x3f) << 2, 0 if x else 0xff, 0x55])
     assert sum(pdaf(bytes(raw)), []) == want
 
     # embedded data, with and without the fillers of RAW10

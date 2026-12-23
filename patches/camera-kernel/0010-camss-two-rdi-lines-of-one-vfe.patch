@@ -1,0 +1,173 @@
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Wed, 23 Dec 2026 23:45:52 +0000
+Subject: [PATCH] media: qcom: camss: vfe-17x: fix two RDI lines of one VFE
+
+RDI n of VFE 170 is wired to write master n, but the first free one was
+taken. When RDI1 started before RDI0 it got write master 0 and the image, and
+RDI0 got nothing. Use vfe_get_output_v2(), which knows that.
+
+Stopping an RDI line reset the whole VFE and with it the other RDI line. This
+was avoided only next to a PIX line, avoid it always.
+
+Two nodes stopping at once could both take the other one for running and leave
+the CSID, the CSIPHY and the sensor started. The next start warned in
+call_s_stream() and received no frames. Serialise start and stop.
+
+Signed-off-by: Anton Palgunov <toxblh@gmail.com>
+---
+diff --git a/drivers/media/platform/qcom/camss/camss-vfe-17x.c b/drivers/media/platform/qcom/camss/camss-vfe-17x.c
+index 795ef4e..0f21f66 100644
+--- a/drivers/media/platform/qcom/camss/camss-vfe-17x.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe-17x.c
+@@ -977,8 +977,8 @@ static void vfe_pix_quiesce(struct vfe_device *vfe)
+  * vfe_disable_170 - Disable streaming on VFE line
+  * @line: VFE line
+  *
+- * vfe_disable() resets the whole VFE. While the PIX line and an RDI line work
+- * together stop only the requested one.
++ * vfe_disable() resets the whole VFE. While other lines work stop only the
++ * requested one.
+  *
+  * Return 0 on success or a negative error code otherwise
+  */
+@@ -997,8 +997,7 @@ static int vfe_disable_170(struct vfe_line *line)
+ 		vfe_pix_quiesce(vfe);
+ 
+ 	mutex_lock(&vfe->stream_lock);
+-	shared = vfe->stream_count > 1 &&
+-		 vfe->line[VFE_LINE_PIX].output.state == VFE_OUTPUT_ON;
++	shared = vfe->stream_count > 1;
+ 	mutex_unlock(&vfe->stream_lock);
+ 
+ 	if (!shared)
+@@ -1462,45 +1461,6 @@ static int vfe_halt(struct vfe_device *vfe)
+ 	return 0;
+ }
+ 
+-static int vfe_get_output(struct vfe_line *line)
+-{
+-	struct vfe_device *vfe = to_vfe(line);
+-	struct vfe_output *output;
+-	unsigned long flags;
+-	int wm_idx;
+-
+-	spin_lock_irqsave(&vfe->output_lock, flags);
+-
+-	output = &line->output;
+-	if (output->state > VFE_OUTPUT_RESERVED) {
+-		dev_err(vfe->camss->dev, "Output is running\n");
+-		goto error;
+-	}
+-
+-	output->wm_num = 1;
+-
+-	wm_idx = vfe_reserve_wm(vfe, line->id);
+-	if (wm_idx < 0) {
+-		dev_err(vfe->camss->dev, "Can not reserve wm\n");
+-		goto error_get_wm;
+-	}
+-	output->wm_idx[0] = wm_idx;
+-
+-	output->drop_update_idx = 0;
+-
+-	spin_unlock_irqrestore(&vfe->output_lock, flags);
+-
+-	return 0;
+-
+-error_get_wm:
+-	vfe_release_wm(vfe, output->wm_idx[0]);
+-	output->state = VFE_OUTPUT_OFF;
+-error:
+-	spin_unlock_irqrestore(&vfe->output_lock, flags);
+-
+-	return -EINVAL;
+-}
+-
+ /*
+  * vfe_enable - Enable streaming on VFE line
+  * @line: VFE line
+@@ -1529,7 +1489,8 @@ static int vfe_enable(struct vfe_line *line)
+ 
+ 	mutex_unlock(&vfe->stream_lock);
+ 
+-	ret = vfe_get_output(line);
++	/* RDIn is wired to write master n, whichever line starts first */
++	ret = vfe_get_output_v2(line);
+ 	if (ret < 0)
+ 		goto error_get_output;
+ 
+diff --git a/drivers/media/platform/qcom/camss/camss-video.c b/drivers/media/platform/qcom/camss/camss-video.c
+index 81a8366..f5238ab 100644
+--- a/drivers/media/platform/qcom/camss/camss-video.c
++++ b/drivers/media/platform/qcom/camss/camss-video.c
+@@ -240,7 +240,7 @@ static int video_prepare_streaming(struct vb2_queue *q)
+ 	return ret;
+ }
+ 
+-static int video_start_streaming(struct vb2_queue *q, unsigned int count)
++static int __video_start_streaming(struct vb2_queue *q)
+ {
+ 	struct camss_video *video = vb2_get_drv_priv(q);
+ 	struct video_device *vdev = &video->vdev;
+@@ -298,6 +298,20 @@ flush_buffers:
+ 	return ret;
+ }
+ 
++/*
++ * Which node starts and stops the common part of a pipeline is decided by the
++ * count of its users, so do not let two nodes do it at once: when both saw the
++ * other one, the CSID and the sensor stayed on for ever.
++ */
++static int video_start_streaming(struct vb2_queue *q, unsigned int count)
++{
++	struct camss_video *video = vb2_get_drv_priv(q);
++
++	guard(mutex)(&video->camss->stream_lock);
++
++	return __video_start_streaming(q);
++}
++
+ static void video_stop_streaming(struct vb2_queue *q)
+ {
+ 	struct camss_video *video = vb2_get_drv_priv(q);
+@@ -308,6 +322,8 @@ static void video_stop_streaming(struct vb2_queue *q)
+ 	bool shared;
+ 	int ret;
+ 
++	guard(mutex)(&video->camss->stream_lock);
++
+ 	/*
+ 	 * CSID, CSIPHY and the sensor may still run for another video node of
+ 	 * the same pipeline. Then only the VFE line of this node is switched.
+diff --git a/drivers/media/platform/qcom/camss/camss.c b/drivers/media/platform/qcom/camss/camss.c
+index 721141b..64aa852 100644
+--- a/drivers/media/platform/qcom/camss/camss.c
++++ b/drivers/media/platform/qcom/camss/camss.c
+@@ -4982,6 +4982,7 @@ static int camss_probe(struct platform_device *pdev)
+ 	camss->res = of_device_get_match_data(dev);
+ 
+ 	atomic_set(&camss->ref_count, 0);
++	mutex_init(&camss->stream_lock);
+ 	camss->dev = dev;
+ 	platform_set_drvdata(pdev, camss);
+ 
+diff --git a/drivers/media/platform/qcom/camss/camss.h b/drivers/media/platform/qcom/camss/camss.h
+index 54ef93e..88ce555 100644
+--- a/drivers/media/platform/qcom/camss/camss.h
++++ b/drivers/media/platform/qcom/camss/camss.h
+@@ -12,6 +12,7 @@
+ 
+ #include <linux/debugfs.h>
+ #include <linux/device.h>
++#include <linux/mutex.h>
+ #include <linux/types.h>
+ #include <media/v4l2-async.h>
+ #include <media/v4l2-device.h>
+@@ -129,6 +130,7 @@ struct camss {
+ 	void __iomem *csid_wrapper_base;
+ 	struct dentry *debugfs;
+ 	atomic_t ref_count;
++	struct mutex stream_lock;	/* start and stop of the video nodes */
+ 	int genpd_num;
+ 	struct device *genpd;
+ 	struct device_link *genpd_link;
