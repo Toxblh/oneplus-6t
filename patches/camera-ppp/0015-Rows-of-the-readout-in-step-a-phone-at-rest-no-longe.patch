@@ -1,0 +1,122 @@
+From 038c7040322dbb88b2c9cb14cb652fda00707dff Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Wed, 23 Dec 2026 22:27:37 +0000
+Subject: [PATCH 15/22] Rows of the readout in step: a phone at rest no longer
+ shows lines eight rows apart in the shadows (OnePlus 6T)
+
+---
+ src/process.c        | 26 ++++++++++++++++++++++++++
+ tools/photo-bench.py | 21 ++++++++++++---------
+ 2 files changed, 38 insertions(+), 9 deletions(-)
+
+diff --git a/src/process.c b/src/process.c
+index cf8b570..6c39759 100644
+--- a/src/process.c
++++ b/src/process.c
+@@ -411,9 +411,35 @@ static inline void prepare_raw(uint8_t *r, int wide, int tol, uint16_t *g)
+ 		}
+ 	}
+ }
++#ifdef PPP_OP6T
++/* The readout leaves rows of a period of eight apart, by a step of ten bits at gain 16, the same in every frame: a phone at rest
++ * showed them as lines in the shadows. Every frame tells its own: how a row differs from the next two of its colour, on the
++ * mean of the dark samples. Whole steps are too coarse, so a varying share of the samples takes one more. */
++static void even_rows(Job *j, int i)
++{
++	uint16_t *r = (uint16_t *)j->raw[i]; const int most = 64+160, far = CLAMP((int)(8*sqrtf(j->shots[i]*j->light[i]*8+j->reads[i]*j->light[i]*j->light[i])),6,80);
++	int64_t sum[8][2] = {{0}}; int n[8][2] = {{0}};
++	for (int y = 2; y < H-2; y += 1+(y&7)/7*8) for (int o = 0; o < 2; o++) {
++		const uint16_t *q = r+(size_t)y*W; int s = 0, k = 0;
++		for (int x = o; x < W; x += 2) { const int d = 2*q[x]-q[x-2*W]-q[x+2*W], in = (q[x-2*W]+q[x+2*W] < 2*most) & (abs(d) < 2*far); s += in ? d : 0; k += in; }
++		sum[y&7][o] += s; n[y&7][o] += k;
++	}
++	for (int p = 0; p < 4; p++) { /* parity of row, of column */
++		const int a = p>>1, o = p&1; float e[4], mean = 0, zig = 0;
++		for (int k = 0; k < 4; k++) { if (n[a+2*k][o] < W) return; e[k] = .5f*sum[a+2*k][o]/n[a+2*k][o]; mean += .25f*e[k]; zig += k&1 ? -.25f*e[k] : .25f*e[k]; }
++		for (int k = 0; k < 4; k++) { /* of what changes from row to row the difference shows twice as much */
++			const float off = e[k]-mean-(k&1 ? -.5f : .5f)*zig; const int t = lrintf(8*CLAMP(off,-4.f,4.f)); if (!t) continue;
++			for (int y = a+2*k; y < H; y += 8) { uint16_t *q = r+(size_t)y*W; const int from = (y>>3)*3+i; for (int x = o; x < W; x += 2) { const int v = q[x]-((t+((from+(x>>1)*5)&7))>>3); q[x] = q[x] >= 1015 ? q[x] : CLAMP(v,0,1023); } }
++		}
++	}
++}
++#endif
+ static void prep(int i, void *p)
+ {
+ 	Job *j = p; uint8_t *r = j->raw[i]; int wide = j->wide;
++#ifdef PPP_OP6T
++	if (wide) even_rows(j,i);
++#endif
+ #if !defined(PPP_FRONT) && !defined(PPP_OP6T)
+ 	/* Phase sites repeat every 16 columns. Walk each affected line once. */
+ 	static const uint8_t pd[4][2] = { {0,9},{13,2},{16,1},{29,10} };
+diff --git a/tools/photo-bench.py b/tools/photo-bench.py
+index 5c53e42..415d703 100644
+--- a/tools/photo-bench.py
++++ b/tools/photo-bench.py
+@@ -9,7 +9,7 @@ frame without noise and mosaic, developed with the same colours and tone and no
+ PSNR and SSIM: shown photo against the shown truth. dark: PSNR of the merged planes under 8 DN, in DN of 239. corner, kept: rms dE76
+ in the dark corner and the contrast left there. flat: noise in L and
+ in ab on the sky. band: contrast kept at .12-.24 and .24-.40 cycles a pixel. ghost: mean error in L where the car goes.
+-halo: overshoot beside the step, L. skin, sky: dE76 of the mean colour. ms: full size with --time, median of 5.
++halo: overshoot beside the step, L. skin, sky: dE76 of the mean colour. ms: full size with --time, best of 9.
+ """
+ import argparse, ctypes as ct, os, subprocess, tempfile
+ from pathlib import Path
+@@ -106,7 +106,7 @@ def warp(big, m, h, w, dx=0., dy=0., ca=None):
+ 	return np.maximum(np.stack(out, -1), 0)
+ 
+ 
+-def burst(big, lens, noise, light, moving, seed, ca=None, smear=.35):
++def burst(big, lens, noise, gain, light, moving, seed, ca=None, smear=.35):
+ 	r = np.random.default_rng(seed); h, w = lens.shape[:2]; big = cv2.GaussianBlur(big, (0, 0), 1.25); frames = []; swept = np.zeros((h, w), bool)
+ 	for i, L in enumerate(light):
+ 		a = 0 if not i else r.normal(0, .0012); t = np.zeros(2) if not i else r.normal(0, 3.5, 2)
+@@ -121,7 +121,10 @@ def burst(big, lens, noise, light, moving, seed, ca=None, smear=.35):
+ 		if not i: truth = warp(S, m, h, w)
+ 		raw = np.empty((h, w), 'f'); q = im / lens * L
+ 		for y, x, c in ((0, 0, 0), (0, 1, 1), (1, 0, 1), (1, 1, 2)): raw[y::2, x::2] = q[y::2, x::2, c]
+-		raw += r.standard_normal((h, w), 'f') * np.sqrt(noise[0] * raw + noise[1]); frames.append(np.rint(raw * 4 + 64).clip(0, 1023).astype('u2'))
++		raw += r.standard_normal((h, w), 'f') * np.sqrt(noise[0] * raw + noise[1]); 
++		rows = np.array([[.4, .6], [1.1, .3], [.3, -.6], [-1.1, .1], [.25, .7], [1.1, -.1], [-.4, -1.1], [-1.1, .0]], 'f') * .5   # the readout of the IMX519 at gain 16, 10-bit steps, and what changes in every frame
++		add = (np.tile(rows, (h // 8, 1)) + r.normal(0, .46, (h, 2))) * gain / 16; raw[:, 0::2] += add[:, :1] / 4; raw[:, 1::2] += add[:, 1:] / 4
++		frames.append(np.rint(raw * 4 + 64).clip(0, 1023).astype('u2'))
+ 	return np.ascontiguousarray(np.stack(frames)), truth, swept
+ 
+ 
+@@ -144,16 +147,16 @@ def measure(rgb, lin, disp, truth, swept, crop, gains):
+ 
+ 
+ def main():
+-	a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); a.add_argument('--base', default='start'); a.add_argument('--scenes', default=','.join(SCENES)); a.add_argument('--engine', default='imx519'); a.add_argument('--long', nargs='*', default=[]); a.add_argument('--ca', type=float, default=0, help='red and blue larger and smaller than green by so many pixels in the corner'); a.add_argument('--new', action='store_true', help='only this tree, CFLAGS=-D... for trials'); a.add_argument('--time', action='store_true'); a.add_argument('--save'); a.add_argument('--seeds', type=int, default=1); o = a.parse_args()
++	a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); a.add_argument('--base', default='start'); a.add_argument('--scenes', default=','.join(SCENES)); a.add_argument('--engine', default='imx519'); a.add_argument('--long', nargs='*', default=[]); a.add_argument('--ca', type=float, default=0, help='red and blue larger and smaller than green by so many pixels in the corner'); a.add_argument('--new', action='store_true', help='only this tree, CFLAGS=-D... for trials'); a.add_argument('--time', action='store_true'); a.add_argument('--no-scenes', action='store_true'); a.add_argument('--save'); a.add_argument('--seeds', type=int, default=1); o = a.parse_args()
+ 	with tempfile.TemporaryDirectory(prefix='build-bench-', dir='.') as tmp:
+ 		root = Path(tmp).resolve(); shape = (1152, 1536); libs = {'base': build(root, 'base', o.engine, shape, o.base), 'new': build(root, 'new', o.engine, shape)}; z = np.zeros(3, 'i'); libs['new'].size(p(z)); w, h, crop = map(int, z); keys = None; wb = (.60, .47)
+-		for name in o.scenes.split(','):
++		for name in [] if o.no_scenes else o.scenes.split(','):
+ 			gain, white, window, n = SCENES[name]; par, grid = np.zeros(2, 'f'), np.zeros((3, 17, 17), 'f'); libs['base'].model(F(gain), F(wb[0]), F(wb[1]), p(par), p(grid)); y, x = np.mgrid[:h, :w].astype('f'); lens = np.stack([cv2.remap(q, x * 16 / (w - 1), y * 16 / (h - 1), cv2.INTER_LINEAR) for q in grid], -1); big = scene(h, w, white, window, wb)
+ 			plans = [('', [1.] * n)] + [(' +' + q, [1.] * (n - int(q.split(':')[0])) + [float(q.split(':')[1])] * int(q.split(':')[0])) for q in o.long]; ca = (1 + o.ca / np.hypot(h, w) * 2, 1, 1 - o.ca / np.hypot(h, w) * 2) if o.ca else None
+ 			for tag, light in plans:
+ 				rows = {k: [] for k in libs}
+ 				for seed in range(o.seeds):
+-					raw, truth, swept = burst(big, lens, par, light, name == 'moving', seed + 3, ca); disp = np.empty((h - 2 * crop, w - 2 * crop, 3), 'u1'); libs['base'].render(p(truth), p(disp), F(gain), F(wb[0]), F(wb[1]))
++					raw, truth, swept = burst(big, lens, par, gain, light, name == 'moving', seed + 3, ca); disp = np.empty((h - 2 * crop, w - 2 * crop, 3), 'u1'); libs['base'].render(p(truth), p(disp), F(gain), F(wb[0]), F(wb[1]))
+ 					for k, lib in libs.items():
+ 						if k == 'base' and (tag or o.new): continue
+ 						f = raw.copy(); ad = (ct.c_void_p * len(f))(*(q.ctypes.data for q in f)); lin, rgb, ms = np.empty((h, w, 3), 'f'), np.empty_like(disp), np.empty(4); L = np.array(light, 'f'); used = lib.bench(ad, len(f), F(gain), F(wb[0]), F(wb[1]), p(L), 0, p(lin), p(rgb), p(ms)); assert used > 0; m = measure(rgb, lin, disp, truth, swept, crop, None); m['used'] = used; rows[k].append(m)
+@@ -165,10 +168,10 @@ def main():
+ 		if o.time:
+ 			for k, rev in (('base', o.base), ('new', None)): libs[k] = build(root, k + 'full', o.engine, None, rev)
+ 			libs['new'].size(p(z)); w, h, crop = map(int, z); r = np.random.default_rng(1); t = cv2.resize(r.random((h // 6, w // 6), 'f'), (w, h), interpolation=cv2.INTER_CUBIC) * 90; f0 = [np.rint((t + r.standard_normal((h, w), 'f') * 1.5) * 4 + 64).clip(0, 1023).astype('u2') for i in range(8)]; ts = {k: [] for k in libs}; rgb = np.empty((h - 2 * crop, w - 2 * crop, 3), 'u1')
+-			for i in range(5):
++			for i in range(9):
+ 				for k in libs:
+-					f = [q.copy() for q in f0]; ad = (ct.c_void_p * 8)(*(q.ctypes.data for q in f)); ms = np.empty(4); libs[k].bench(ad, 8, F(4), F(wb[0]), F(wb[1]), None, 0, None, p(rgb), p(ms)); ts[k].append(ms)
+-			for k in ts: print(k, 'align merge finish total ms', np.median(ts[k], 0).round())
++					f = [q.copy() for q in f0]; ad = (ct.c_void_p * 8)(*(q.ctypes.data for q in f)); ms = np.empty(5); t0 = os.times(); libs[k].bench(ad, 8, F(4), F(wb[0]), F(wb[1]), None, 0, None, p(rgb), p(ms)); t1 = os.times(); ms[4] = (t1.user + t1.system - t0.user - t0.system) * 1e3; ts[k].append(ms)
++			for k in ts: print(k, 'align merge finish total ms, all cores ms', np.min(ts[k], 0).round())
+ 
+ 
+ main()
+-- 
+2.50.1
+

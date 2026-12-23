@@ -1,0 +1,101 @@
+From 1439b97b2848643665cb1363a580078e5fb8d3ef Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Wed, 23 Dec 2026 22:33:22 +0000
+Subject: [PATCH 16/22] Noise is judged where it is: the lens correction raises
+ it towards the corners, long frames lower it
+
+The luma filter knew one noise for the whole photo, and corners four times as noisy kept their grain. Colour keeps its old
+thresholds, which stand above that noise already.
+---
+ src/process.c | 21 ++++++++++++---------
+ 1 file changed, 12 insertions(+), 9 deletions(-)
+
+diff --git a/src/process.c b/src/process.c
+index 6c39759..4dbc925 100644
+--- a/src/process.c
++++ b/src/process.c
+@@ -355,7 +355,7 @@ typedef struct {
+ 	float fu[MAXN][TY][TX], fv[MAXN][TY][TX];   /* flow, half-size pixels */
+ 	float (*trust)[BY][BX]; float shake[MAXN], drop[MAXN], sharp[MAXN];
+ 	float wb[3], m[9]; Rows *rows;
+-	uint16_t *mrg[3], *clean[3]; float power[BY][BX], width[BY][BX], means[BY][BX][4];
++	uint16_t *mrg[3], *clean[3]; float power[BY][BX], clear[BY][BX], width[BY][BX], means[BY][BX][4];
+ 	float tone[161], head;      /* tone curve of this photo; how far its lights reach over white, stops */
+ 	uint8_t *gain; float gain_max;
+ 	float norm, spread, ev; int fine; float *ab[4]; int lw, lh;
+@@ -829,9 +829,12 @@ static void merge_tile(int task, void *p)
+ 		}
+ 		/* The squared normalised weights estimate inverse effective frame count. */
+ 		int ox = col*step*BLK+(phase&1), oy = row*step*BLK+(phase>>1);
++		/* The lens correction raises the noise as well: by its square, while the model of the finish sees only the raised light. */
++		const float g = j->rows->lens[1][(by*16+8)/BY][x0+BLK/2]; float m = .5f*(j->means[by][bx][1]+j->means[by][bx][2])-j->black; m = MAX(m,0.f);
++		const float shade = g*g*(j->shot*m+j->read)/(j->shot*g*m+j->read);
+ 		if (!phase) for (int v = 0; v < step && row*step+v < BY; v++)
+ 			for (int u = 0; u < step && col*step+u < BX; u++)
+-				j->power[row*step+v][col*step+u] = sw2/(sw*sw);
++				{ j->power[row*step+v][col*step+u] = sw2/(sw*sw)*shade; j->clear[row*step+v][col*step+u] = sw2/(sw*sw); }
+ 		for (int c = 0; c < 3; c++) {
+ 			/* Store unbalanced sensor values, six fractional bits. Apply
+ 			 * shading per pixel in the reconstruction pass. */
+@@ -1016,11 +1019,11 @@ static _Atomic long prof[8];
+ /* How much noisier a place is than the photo on average. Where something moved only one or two frames took part: a passer-by at
+  * night came out as coloured grain while everything around was clean. */
+ static __thread int t_uneven;   /* this strip has such places at all */
+-static float local_noise(const Job *j, int y, int x)
++static float local_noise(const Job *j, const float p[BY][BX], int y, int x)
+ {
+ 	if (!t_uneven) return 1;
+ 	float fy = CLAMP((y + .5f) / BLK - .5f, 0.f, BY - 1.001f), fx = CLAMP((x + .5f) / BLK - .5f, 0.f, BX - 1.001f); int iy = fy, ix = fx; fy -= iy; fx -= ix;
+-	float a = j->power[iy][ix] * (1 - fx) + j->power[iy][ix+1] * fx, b = j->power[iy+1][ix] * (1 - fx) + j->power[iy+1][ix+1] * fx; return CLAMP((a + (b - a) * fy) / MAX(j->spread, 1e-6f), 1.f, 30.f);
++	float a = p[iy][ix] * (1 - fx) + p[iy][ix+1] * fx, b = p[iy+1][ix] * (1 - fx) + p[iy+1][ix+1] * fx; return CLAMP((a + (b - a) * fy) / MAX(j->spread, 1e-6f), .2f, 30.f);
+ }
+ static void chroma(const Job *j, int a0, int b0, float *C[3], const float *X, int w, int h,
+                    float n2, float model, float *Y, float *B, float *E, float *T)
+@@ -1052,7 +1055,7 @@ static void chroma(const Job *j, int a0, int b0, float *C[3], const float *X, in
+ 	box_small(detail,energy,hw,hh,2,T);
+ 	box_small(strength,mc,hw,hh,2,T); box_small(guard,cov,hw,hh,2,T);
+ 	for (int i = 0; i < hn; i++) {
+-		const float grain = local_noise(j, a0 + i / hw * 2, b0 + i % hw * 2);
++		const float grain = local_noise(j, j->clear, a0 + i / hw * 2, b0 + i % hw * 2);   /* the thresholds are above the noise in the corners already */
+ 		float v = MAX(energy[i]-mc[i]*mc[i]-cov[i]*cov[i],0.f);
+ 		float noise = (model*mg[i]+read)*j->spread*grain;     /* by the frames that really took part, not by those taken */
+ 		float lum = MAX(ig[i]-mg[i]*mg[i],0.f);
+@@ -1125,7 +1128,7 @@ static void finish_strip(int s, void *p)
+ 	if (!buf) { j->failed = 1; return; }
+ 	float *C[3], *Y = buf + 3 * n, *S = buf + 4 * n, *A = buf + 5 * n, *B = buf + 6 * n, *T = buf + 7 * n, *X = buf + 8 * n, *E = buf + n; /* reuse the green residual until the final conversion */
+ 	for (int c = 0; c < 3; c++) C[c] = buf + c * n;
+-	t_uneven = 0; if (!j->fine) for (int y = MAX(a0 / BLK - 1, 0); y <= MIN((a0 + h) / BLK + 1, BY - 1); y++) for (int x = MAX(b0 / BLK - 1, 0); x <= MIN((b0 + w) / BLK + 1, BX - 1); x++) t_uneven |= j->power[y][x] > 1.3f * j->spread;
++	t_uneven = 0; if (!j->fine) for (int y = MAX(a0 / BLK - 1, 0); y <= MIN((a0 + h) / BLK + 1, BY - 1); y++) for (int x = MAX(b0 / BLK - 1, 0); x <= MIN((b0 + w) / BLK + 1, BX - 1); x++) t_uneven |= j->power[y][x] > 1.3f * j->spread || j->power[y][x] < .8f * j->spread;
+ 	for (int y = 0; y < h; y++) {
+ 		size_t row = (size_t)CLAMP(a0+y,0,H-1)*W;
+ 		for (int x = 0; x < w; x++) {
+@@ -1147,7 +1150,7 @@ static void finish_strip(int s, void *p)
+ 	for (size_t i = 0; i < n; i++) S[i] = Y[i]*Y[i];
+ 	box_small(S,B,w,h,radius,T);
+ 	for (size_t i = 0; i < n; i++) {
+-		float v = n2*local_noise(j, a0 + (int) (i / w), b0 + (int) (i % w))*(A[i]+.01f+READ_SEEN*unit_read), texture = MAX(B[i]-A[i]*A[i]-2.5f*v,0.f);
++		float v = n2*local_noise(j, j->power, a0 + (int) (i / w), b0 + (int) (i % w))*(A[i]+.01f+READ_SEEN*unit_read), texture = MAX(B[i]-A[i]*A[i]-2.5f*v,0.f);
+ 		S[i] = texture / (texture+1.4f*v);
+ 		B[i] = A[i]*(1-S[i]);
+ 	}
+@@ -1165,7 +1168,7 @@ static void finish_strip(int s, void *p)
+ 		int up = y ? -w : 0, dn = y < h-1 ? w : 0;
+ 		for (int x = 0; x < w; x++) {
+ 			int i = y*w+x;
+-			float m = (T[i+up]+T[i]+T[i+dn])*(1.f/9), v = n2*local_noise(j, a0+y, b0+x)*(A[i]+extra);
++			float m = (T[i+up]+T[i]+T[i+dn])*(1.f/9), v = n2*local_noise(j, j->power, a0+y, b0+x)*(A[i]+extra);
+ 			float texture = MAX((B[i+up]+B[i]+B[i+dn])*(1.f/9)-m*m-2*v,0.f);
+ 			float near = m+texture/(texture+v)*(Y[i]-m);
+ 			X[i] = MAX(X[i]+E[i]*near,1e-4f);
+@@ -1245,7 +1248,7 @@ static int merge(Job *j)
+ 	 * noise model by it. Measuring noise in the picture instead mistook
+ 	 * fine texture for noise and noise without its finest part for none. */
+ 	double spread = 0;
+-	for (int y = 0; y < BY; y++) for (int x = 0; x < BX; x++) spread += j->power[y][x];
++	for (int y = 0; y < BY; y++) for (int x = 0; x < BX; x++) spread += j->clear[y][x];
+ 	j->spread = spread/(BX*BY);
+ 	for (int c = 0; c < 3; c++) {
+ 		free(j->mrg[c]); j->mrg[c] = j->clean[c]; j->clean[c] = NULL;
+-- 
+2.50.1
+

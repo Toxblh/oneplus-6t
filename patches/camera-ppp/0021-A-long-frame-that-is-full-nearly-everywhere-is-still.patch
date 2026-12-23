@@ -1,0 +1,40 @@
+From 67b6d75f6ac9ed2dede30c960f632cd39df03662 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Wed, 23 Dec 2026 23:01:29 +0000
+Subject: [PATCH 21/22] A long frame that is full nearly everywhere is still
+ used for its shadows
+
+---
+ src/process.c | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/src/process.c b/src/process.c
+index 29ea42e..ff7ead9 100644
+--- a/src/process.c
++++ b/src/process.c
+@@ -740,7 +740,7 @@ static void trust(int i, void *p)
+ 		return;
+ 	}
+ 	const float down = 1/j->light[i];
+-	const uint16_t *A = j->pyr[j->ref].l[0], *B = j->pyr[i].l[0]; float (*t)[BX] = malloc(sizeof(float) * BX * BY); double sum = 0;
++	const uint16_t *A = j->pyr[j->ref].l[0], *B = j->pyr[i].l[0]; float (*t)[BX] = malloc(sizeof(float) * BX * BY); double sum = 0; int blind = 0;
+ 	if (!t) { j->failed = 1; return; }
+ 	for (int b = 0; b < BY; b++) for (int a = 0; a < BX; a++) {
+ 		float u, v; int x = a * 8, y = b * 8; flow_at(j, i, x + 4, y + 4, &u, &v); int ui = floorf(u), vi = floorf(v); int fx = (u - ui) * 16, fy = (v - vi) * 16; t[b][a] = 0;
+@@ -761,10 +761,11 @@ static void trust(int i, void *p)
+ 		}
+ 		for (int k = 0; k < 4; k++) diff = MAX(diff,fabsf(color[k]-j->means[b][a][k]));
+ 		float m3 = diff/(0.80f*sig+.035f*mean+.7f);
+-		t[b][a] = down < 1 && full(j,i,sx,sy) ? 0 : CLAMP(2.6f - MAX(m3,MAX(m1,m2*.75f)),0.f,1.f);
++		if (down < 1 && full(j,i,sx,sy)) { blind++; continue; }
++		t[b][a] = CLAMP(2.6f - MAX(m3,MAX(m1,m2*.75f)),0.f,1.f);
+ 	}
+ 	for (int b = 0; b < BY; b++) for (int a = 0; a < BX; a++) { float m = 1; for (int d = -1; d <= 1; d++) for (int c = -1; c <= 1; c++) if (b + d >= 0 && b + d < BY && a + c >= 0 && a + c < BX) m = MIN(m, .25f * (abs(c) + abs(d)) + t[b + d][a + c]); T[b][a] = m; sum += m; }
+-	j->drop[i] = sum / (BX * BY); free(t);
++	j->drop[i] = sum / MAX(BX * BY - blind, 1); free(t);   /* a long frame that is full nearly everywhere still has its shadows to give */
+ }
+ 
+ /* ---- merge ---- */
+-- 
+2.50.1
+

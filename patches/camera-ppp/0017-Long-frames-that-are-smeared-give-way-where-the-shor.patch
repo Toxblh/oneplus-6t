@@ -1,0 +1,66 @@
+From ac42c6564c87cd3827d385dcf28dff0cb6639054 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Wed, 23 Dec 2026 22:40:55 +0000
+Subject: [PATCH 17/22] Long frames that are smeared give way where the short
+ ones have light enough
+
+---
+ src/process.c        |  2 +-
+ tools/photo-bench.py | 14 ++++++++++----
+ 2 files changed, 11 insertions(+), 5 deletions(-)
+
+diff --git a/src/process.c b/src/process.c
+index 4dbc925..d933231 100644
+--- a/src/process.c
++++ b/src/process.c
+@@ -809,7 +809,7 @@ static void merge_tile(int task, void *p)
+ 		float worth[MAXN], variance[MAXN], most = 1;
+ 		if (j->bracket) {
+ 			float mean = 0; for (int k = 0; k < 4; k++) mean += .25f*MAX(j->means[by][bx][k]-j->black,0.f);
+-			for (int i = 0; i < j->n; i++) { variance[i] = (j->shots[i]*mean+j->reads[i])/(j->shot*mean+j->read); worth[i] = 1/variance[i]; if (j->trust[i][by][bx] > 0) most = MAX(most,worth[i]/j->light[i]); }
++			for (int i = 0; i < j->n; i++) { variance[i] = (j->shots[i]*mean+j->reads[i])/(j->shot*mean+j->read); worth[i] = 1/(variance[i]+(j->light[i] > 1 ? .01f*(1-j->sharp[i])*mean*mean/(j->shot*mean+j->read) : 0)); /* smear counts as noise where there is light enough without it */ if (j->trust[i][by][bx] > 0) most = MAX(most,worth[i]/j->light[i]); }
+ 		}
+ 		for (int i = 0; i < j->n; i++) {
+ 			float confidence = j->trust[i][by][bx] * j->sharp[i];
+diff --git a/tools/photo-bench.py b/tools/photo-bench.py
+index 415d703..c762d7b 100644
+--- a/tools/photo-bench.py
++++ b/tools/photo-bench.py
+@@ -11,7 +11,7 @@ in the dark corner and the contrast left there. flat: noise in L and
+ in ab on the sky. band: contrast kept at .12-.24 and .24-.40 cycles a pixel. ghost: mean error in L where the car goes.
+ halo: overshoot beside the step, L. skin, sky: dE76 of the mean colour. ms: full size with --time, best of 9.
+ """
+-import argparse, ctypes as ct, os, subprocess, tempfile
++import argparse, ctypes as ct, os, subprocess, tempfile, zlib
+ from pathlib import Path
+ import cv2, numpy as np
+ 
+@@ -147,16 +147,22 @@ def measure(rgb, lin, disp, truth, swept, crop, gains):
+ 
+ 
+ def main():
+-	a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); a.add_argument('--base', default='start'); a.add_argument('--scenes', default=','.join(SCENES)); a.add_argument('--engine', default='imx519'); a.add_argument('--long', nargs='*', default=[]); a.add_argument('--ca', type=float, default=0, help='red and blue larger and smaller than green by so many pixels in the corner'); a.add_argument('--new', action='store_true', help='only this tree, CFLAGS=-D... for trials'); a.add_argument('--time', action='store_true'); a.add_argument('--no-scenes', action='store_true'); a.add_argument('--save'); a.add_argument('--seeds', type=int, default=1); o = a.parse_args()
++	a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); a.add_argument('--base', default='start'); a.add_argument('--scenes', default=','.join(SCENES)); a.add_argument('--engine', default='imx519'); a.add_argument('--long', nargs='*', default=[]); a.add_argument('--ca', type=float, default=0, help='red and blue larger and smaller than green by so many pixels in the corner'); a.add_argument('--new', action='store_true', help='only this tree, CFLAGS=-D... for trials'); a.add_argument('--time', action='store_true'); a.add_argument('--no-scenes', action='store_true'); a.add_argument('--save'); a.add_argument('--cache', help='keep the drawn bursts here'); a.add_argument('--seeds', type=int, default=1); o = a.parse_args()
+ 	with tempfile.TemporaryDirectory(prefix='build-bench-', dir='.') as tmp:
+ 		root = Path(tmp).resolve(); shape = (1152, 1536); libs = {'base': build(root, 'base', o.engine, shape, o.base), 'new': build(root, 'new', o.engine, shape)}; z = np.zeros(3, 'i'); libs['new'].size(p(z)); w, h, crop = map(int, z); keys = None; wb = (.60, .47)
+ 		for name in [] if o.no_scenes else o.scenes.split(','):
+-			gain, white, window, n = SCENES[name]; par, grid = np.zeros(2, 'f'), np.zeros((3, 17, 17), 'f'); libs['base'].model(F(gain), F(wb[0]), F(wb[1]), p(par), p(grid)); y, x = np.mgrid[:h, :w].astype('f'); lens = np.stack([cv2.remap(q, x * 16 / (w - 1), y * 16 / (h - 1), cv2.INTER_LINEAR) for q in grid], -1); big = scene(h, w, white, window, wb)
++			gain, white, window, n = SCENES[name]; par, grid = np.zeros(2, 'f'), np.zeros((3, 17, 17), 'f'); libs['base'].model(F(gain), F(wb[0]), F(wb[1]), p(par), p(grid)); y, x = np.mgrid[:h, :w].astype('f'); lens = np.stack([cv2.remap(q, x * 16 / (w - 1), y * 16 / (h - 1), cv2.INTER_LINEAR) for q in grid], -1); big = None; code = Path(__file__).read_text(); code = zlib.crc32(code[code.index('def scene('):code.index('def lab(')].encode())
+ 			plans = [('', [1.] * n)] + [(' +' + q, [1.] * (n - int(q.split(':')[0])) + [float(q.split(':')[1])] * int(q.split(':')[0])) for q in o.long]; ca = (1 + o.ca / np.hypot(h, w) * 2, 1, 1 - o.ca / np.hypot(h, w) * 2) if o.ca else None
+ 			for tag, light in plans:
+ 				rows = {k: [] for k in libs}
+ 				for seed in range(o.seeds):
+-					raw, truth, swept = burst(big, lens, par, gain, light, name == 'moving', seed + 3, ca); disp = np.empty((h - 2 * crop, w - 2 * crop, 3), 'u1'); libs['base'].render(p(truth), p(disp), F(gain), F(wb[0]), F(wb[1]))
++					kept = Path(o.cache or '/nonexistent', f'{o.engine}-{name}{tag.replace(" ", "")}-{seed}-{o.ca}-{code:08x}.npz')
++					if kept.exists(): z_ = np.load(kept); raw, truth, swept = z_['raw'], z_['truth'], z_['swept']
++					else:
++						if big is None: big = scene(h, w, white, window, wb)
++						raw, truth, swept = burst(big, lens, par, gain, light, name == 'moving', seed + 3, ca)
++						if o.cache: np.savez(kept, raw=raw, truth=truth, swept=swept)
++					disp = np.empty((h - 2 * crop, w - 2 * crop, 3), 'u1'); libs['base'].render(p(truth), p(disp), F(gain), F(wb[0]), F(wb[1]))
+ 					for k, lib in libs.items():
+ 						if k == 'base' and (tag or o.new): continue
+ 						f = raw.copy(); ad = (ct.c_void_p * len(f))(*(q.ctypes.data for q in f)); lin, rgb, ms = np.empty((h, w, 3), 'f'), np.empty_like(disp), np.empty(4); L = np.array(light, 'f'); used = lib.bench(ad, len(f), F(gain), F(wb[0]), F(wb[1]), p(L), 0, p(lin), p(rgb), p(ms)); assert used > 0; m = measure(rgb, lin, disp, truth, swept, crop, None); m['used'] = used; rows[k].append(m)
+-- 
+2.50.1
+

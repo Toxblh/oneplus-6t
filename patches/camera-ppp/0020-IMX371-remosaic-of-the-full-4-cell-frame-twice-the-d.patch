@@ -1,0 +1,178 @@
+From 49f3674b79e03bbf87e0e85f5c69b125a45ad3d7 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Wed, 23 Dec 2026 22:56:44 +0000
+Subject: [PATCH 20/22] IMX371: remosaic of the full 4-cell frame, twice the
+ detail of the binned one by day (ppp_imx371_full, not used by the camera yet)
+
+---
+ meson.build               |  2 +-
+ src/process-imx371-full.c | 17 +++++++++++++++
+ src/process.c             | 45 +++++++++++++++++++++++++++++++++++++++
+ src/process.h             |  2 +-
+ tools/quad-bench.py       | 41 +++++++++++++++++++++++++++++++++++
+ 5 files changed, 105 insertions(+), 2 deletions(-)
+ create mode 100644 src/process-imx371-full.c
+ create mode 100644 tools/quad-bench.py
+
+diff --git a/meson.build b/meson.build
+index 5c2dd81..7f614ed 100644
+--- a/meson.build
++++ b/meson.build
+@@ -7,7 +7,7 @@ fast = ['-O3', '-ffast-math', '-Wno-misleading-indentation']
+ if host_machine.cpu_family() == 'aarch64'
+   fast += cc.get_supported_arguments('-mcpu=cortex-a72', '-mlow-precision-div', '-mlow-precision-sqrt')
+ endif
+-engine = static_library('engine', 'src/process.c', 'src/process-front.c', 'src/process-imx519.c', 'src/process-imx519-film.c', 'src/process-imx519-4k.c', 'src/process-imx519-240.c', 'src/process-imx519-480.c', 'src/process-imx376.c', 'src/process-imx371.c', 'src/camera.c', 'src/video.c', 'src/isp.c', 'src/steady.c', 'src/astro.c', 'src/darkcal.c', 'src/ultrahdr.c', c_args: fast,
++engine = static_library('engine', 'src/process.c', 'src/process-front.c', 'src/process-imx519.c', 'src/process-imx519-film.c', 'src/process-imx519-4k.c', 'src/process-imx519-240.c', 'src/process-imx519-480.c', 'src/process-imx376.c', 'src/process-imx371.c', 'src/process-imx371-full.c', 'src/camera.c', 'src/video.c', 'src/isp.c', 'src/steady.c', 'src/astro.c', 'src/darkcal.c', 'src/ultrahdr.c', c_args: fast,
+   dependencies: [dependency('gio-2.0'), dependency('epoxy'), dependency('libjpeg'), dependency('threads'), dependency('gstreamer-app-1.0'), dependency('gstreamer-video-1.0'), cc.find_library('m')])
+ # the interface holds focus and exposure for good as soon as the engine can (see Viewfinder.hold_at)
+ hold = import('fs').read('src/camera.h').contains('ppp_camera_set_lock') ? ['--define=PPP_LOCK'] : []
+diff --git a/src/process-imx371-full.c b/src/process-imx371-full.c
+new file mode 100644
+index 0000000..00b33a3
+--- /dev/null
++++ b/src/process-imx371-full.c
+@@ -0,0 +1,17 @@
++/* The IMX371 of the OnePlus 6T with every sample of its 4-cell mosaic, not added up by fours: for daylight. */
++#define PPP_OP6T
++#define OP_QUAD
++#define W 4608
++#define H 3456
++#define PPP_CROP 32
++#define OP_LSC_WARM CAL_IMX371_WARM
++#define OP_LSC_DAY CAL_IMX371_DAY
++#define OP_M CAL_IMX371_M
++#define OP_M_DAY CAL_IMX371_M_DAY
++#define OP_LIGHTS { { .894f, .382f }, { .540f, .591f }, { .444f, .783f } }   /* A, D50, D75: com.qti.tuned.oflim_imx371 0x21779c */
++/* a mean of four has a quarter of the variance: four times process-imx371.c, not measured yet (tools/noise.c) */
++#define OP_NOISE_A .088f
++#define OP_NOISE_B .08f
++#define OP_NOISE_C .004f
++#define OP_ENGINE ppp_imx371_full
++#include "process.c"
+diff --git a/src/process.c b/src/process.c
+index 0dd5636..29ea42e 100644
+--- a/src/process.c
++++ b/src/process.c
+@@ -435,6 +435,47 @@ static void even_rows(Job *j, int i)
+ 	}
+ }
+ #endif
++#ifdef OP_QUAD
++/* 4-cell frame (RRGG RRGG GGBB GGBB) to the RGGB the rest works on, in place. Green first, along the direction that changes less;
++ * red and blue where they were not measured are green plus their difference from it, which is taken from whole cells and is
++ * smooth. A sample that already sits in its place stays as it is. */
++static void remosaic(int i, void *p)
++{
++	Job *j = p; uint16_t *r = (uint16_t *)j->raw[i]; enum { QW = W/4, QH = H/4 }; const float noise = (j->shots[i]*20+j->reads[i])*16*4;
++	float *D[2] = { malloc(sizeof(float)*QW*QH), malloc(sizeof(float)*QW*QH) }, *g = malloc(sizeof(float)*W*H);
++	if (!D[0] || !D[1] || !g) { j->failed = 1; free(D[0]); free(D[1]); free(g); return; }
++#define AT(y,x) ((int)r[(size_t)CLAMP(y,0,H-1)*W+(x)])
++	for (int y = 0; y < H; y++) { float *o = g+(size_t)y*W; const int in = y&1, far = in ? 1 : -1;   /* the nearer green rows are a step that way, the others two steps back */
++		const uint16_t *q = r+(size_t)y*W;
++		for (int x = 0; x < W; x++) o[x] = q[x];
++		for (int c = (y&2) ? 2 : 0; c < W; c += 4) for (int k = 0; k < 2; k++) { /* cells of red or blue */
++			const int x = c+k, e = k ? 1 : -1, n = CLAMP(x+e,0,W-1), f = CLAMP(x-2*e,0,W-1);
++			const int a = c >= 2 ? q[n] : q[f], b = c+2 < W ? q[f] : a, u = AT(y+far,x), v = AT(y-2*far,x);
++			const int cell = q[c]+q[c+1], under = AT(in ? y-1 : y+1,c)+AT(in ? y-1 : y+1,c+1), side = q[c]+AT(in ? y-1 : y+1,c)-q[c+1]-AT(in ? y-1 : y+1,c+1);
++			const float dh = 2*abs(a-b)+abs(side), dv = 2*abs(u-v)+abs(cell-under), wh = 1/(dh*dh+noise), wv = 1/(dv*dv+noise);
++			o[x] = (wh*(2*a+b)+wv*(2*u+v))/(3*(wh+wv));
++		}
++	}
++	/* Differences hold across an edge only between colours in balance: that of the whole frame will do. */
++	const float black = 64; float bal[2];
++	for (int c = 0; c < 2; c++) {
++		double sc = 1, sg = 1; for (int y = 0; y < QH; y++) for (int x = y%4; x < QW; x += 4) { const size_t k = (size_t)(4*y+2*c)*W+4*x+2*c; if (r[k] < 1000 && g[k] < 1000) { sc += r[k]-black; sg += g[k]-black; } }
++		bal[c] = CLAMP(sg/sc,.5f,5.f);
++		for (int y = 0; y < QH; y++) for (int x = 0; x < QW; x++) { const size_t k = (size_t)(4*y+2*c)*W+4*x+2*c; D[c][y*QW+x] = .25f*(bal[c]*(r[k]+r[k+1]+r[k+W]+r[k+W+1]-4*black)-(g[k]+g[k+1]+g[k+W]+g[k+W+1]-4*black)); }
++	}
++	for (int y = 0; y < H; y++) { uint16_t *q = r+(size_t)y*W; const float *o = g+(size_t)y*W; const int c = y&1;
++		const float fy = CLAMP((y-2*c-.5f)/4,0.f,QH-1.001f); const int yi = fy; const float ty = fy-yi; const float *a = D[c]+yi*QW, *b = a+QW;
++		for (int x = 0; x < W; x++) {
++			const int own = (y&2) ? ((x&2) ? 2 : 1) : ((x&2) ? 1 : 0), want = c ? ((x&1) ? 2 : 1) : ((x&1) ? 1 : 0); if (own == want) continue;
++			float v = o[x]; if (want != 1) { const float fx = CLAMP((x-2*c-.5f)/4,0.f,QW-1.001f); const int xi = fx; const float tx = fx-xi; v = black+(v-black+(1-ty)*(a[xi]+tx*(a[xi+1]-a[xi]))+ty*(b[xi]+tx*(b[xi+1]-b[xi])))/bal[c]; }
++			q[x] = CLAMP(v+.5f,0.f,1023.f);
++		}
++	}
++#undef AT
++	free(D[0]); free(D[1]); free(g);
++}
++#endif
++
+ /* Warm pixels stand out by less than the noise of one frame allows to tell, and a phone at rest prints them as coloured dots. In
+  * the sum of a few frames the noise is down, and what the hand moves is smeared. A dot of the scene itself, as small as the lens
+  * can make it, lifts the four samples next to it by a quarter of its height; a warm pixel stands alone. */
+@@ -1304,6 +1345,10 @@ static int develop(uint8_t **frames, int n, const PppShot *shot, uint8_t *rgb, P
+ 	j->ev = exp2f(shot->ev); j->fine = shot->superres == 2; j->rgb = rgb; j->trust = malloc(sizeof *j->trust * n); j->warm = malloc(sizeof *j->warm * (H/32));
+ 	if (!j->trust || !j->warm) goto done;
+ 	for (int i = 0; i <= 4096; i++) { float v = i / 4095.f; v = MIN(v * v, 1.f); g_srgb[i] = (v <= .0031308f ? 12.92f * v : 1.055f * powf(v, 1 / 2.4f) - .055f) * 255 + .5f; }
++#ifdef OP_QUAD
++	if (!j->wide) goto done;
++	par(n, remosaic, j); if (j->failed) goto done;
++#endif
+ 	par(H/32, find_warm, j);
+ 	par(n, prep, j);
+ 	if (j->failed) goto done;
+diff --git a/src/process.h b/src/process.h
+index 1580575..ded8d74 100644
+--- a/src/process.h
++++ b/src/process.h
+@@ -47,7 +47,7 @@ typedef struct {
+ 	void (*black_sites)(float gain, float over[4]);  /* what each colour site (R G / G B) has over black10 at this gain, 10-bit units */
+ 	void (*plain)(int on);  /* front: the sensor's pixel filter is off, for black_sites */
+ } PppEngine;
+-extern const PppEngine ppp_rear, ppp_front, ppp_imx519, ppp_imx519_film, ppp_imx519_4k, ppp_imx519_240, ppp_imx519_480, ppp_imx376, ppp_imx371;   /* PinePhone Pro; OnePlus 6T */
++extern const PppEngine ppp_rear, ppp_front, ppp_imx519, ppp_imx519_film, ppp_imx519_4k, ppp_imx519_240, ppp_imx519_480, ppp_imx376, ppp_imx371, ppp_imx371_full;   /* PinePhone Pro; OnePlus 6T */
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/tools/quad-bench.py b/tools/quad-bench.py
+new file mode 100644
+index 0000000..fd2df76
+--- /dev/null
++++ b/tools/quad-bench.py
+@@ -0,0 +1,41 @@
++#!/usr/bin/env python3
++"""The IMX371 with all samples of its 4-cell mosaic (process-imx371-full.c) against the binned photo enlarged twice, on the scenes
++of photo-bench.py. Run from the repository root. The lens is taken to blur by .8 of a small sample."""
++from pathlib import Path
++src = Path('tools/photo-bench.py').read_text().replace("\nmain()\n", "\n"); exec(src)
++import sys
++with tempfile.TemporaryDirectory(prefix='build-quad-',dir='.') as t:
++    t=Path(t).resolve(); h,w=1152,1536; full=build(t,'full','imx371-full',(h,w)); half=build(t,'half','imx371',(h//2,w//2)); 
++    src=subprocess.check_output(['git','show','start:src/process-imx371.c'],text=True).replace('PPP_CROP 16','PPP_CROP 32')
++    # clean render of the full size: the start revision with the full file
++    git=subprocess.check_output
++    def co(c,**k):
++        if c[-1].endswith('process-imx371-full.c'): return src.replace('W 2304','W 4608').replace('H 1728','H 3456')
++        return git(c,**k)
++    subprocess.check_output=co; base=build(t,'base','imx371-full',(h,w),'start'); wb=(.6,.5); par=np.zeros(2,'f'); grid=np.zeros((3,17,17),'f')
++    for name in('day','hdr','room','dim'):
++        gain,white,window,n=SCENES[name]; full.model(F(gain),F(wb[0]),F(wb[1]),p(par),p(grid)); y,x=np.mgrid[:h,:w].astype('f'); lens=np.stack([cv2.remap(q,x*16/(w-1),y*16/(h-1),cv2.INTER_LINEAR) for q in grid],-1)
++        k=Path(sys.argv[1] if len(sys.argv)>1 else '/nonexistent','quad-%s.npz'%name)   # a directory to keep the drawn bursts in
++        if k.exists(): z=np.load(k); raw,truth=z['raw'],z['truth']
++        else:
++            big=cv2.GaussianBlur(scene(h,w,white,window,wb),(0,0),1.6); r=np.random.default_rng(3); fr=[]
++            for i in range(n):
++                a=0 if not i else r.normal(0,.0012); q=np.zeros(2) if not i else r.normal(0,5,2); im=warp(big,np.array([[np.cos(a),-np.sin(a),q[0]],[np.sin(a),np.cos(a),q[1]]]),h,w)
++                if not i: truth=im
++                v=im/lens; o=np.empty((h,w),'f')
++                for Y in range(4):
++                    for X in range(4): o[Y::4,X::4]=v[Y::4,X::4,(Y>>1)+(X>>1)]
++                o+=r.standard_normal((h,w),'f')*np.sqrt(par[0]*o+par[1]); fr.append(o)
++            raw=np.stack(fr)
++            if len(sys.argv)>1: np.savez(k,raw=raw,truth=truth)
++        disp=np.empty((h-64,w-64,3),'u1'); tt=np.ascontiguousarray(truth); base.render(p(tt),p(disp),F(gain),F(wb[0]),F(wb[1]))
++        def run(lib,fs,H,W):
++            ad=(ct.c_void_p*len(fs))(*(q.ctypes.data for q in fs)); rgb=np.empty((H,W,3),'u1'); lin=np.empty((h,w,3),'f'); ms=np.empty(4); assert lib.bench(ad,len(fs),F(gain),F(wb[0]),F(wb[1]),None,0,p(lin),p(rgb),p(ms))>0; return rgb,lin
++        Q=lambda a:np.ascontiguousarray(np.rint(a*4+64).clip(0,1023).astype('u2'))
++        a,_=run(half,[Q(f.reshape(h//2,2,w//2,2).mean((1,3))) for f in raw],h//2-32,w//2-32); a=cv2.resize(a,(w-64,h-64),interpolation=cv2.INTER_CUBIC)
++        b,lin=run(full,[Q(f) for f in raw],h-64,w-64)
++        for tag,q in(('binned x2',a),('full',b)):
++            m=measure(q,lin,disp,truth,np.zeros((h,w),bool),32,None); print('%-6s%-10s'%(name,tag),' '.join('%s %.3f'%(k,m[k]) for k in('psnr','ssim','flatL','flatab','band2','band3','halo')),flush=True)
++    lib=build(t,'big','imx371-full',None); f0=[np.random.default_rng(i).integers(100,500,(3456,4608)).astype('u2') for i in range(8)]; rgb=np.empty((3392,4544,3),'u1'); ms=np.empty(4); best=[]
++    for i in range(5): f=[q.copy() for q in f0]; ad=(ct.c_void_p*8)(*(q.ctypes.data for q in f)); lib.bench(ad,8,F(1),F(.6),F(.5),None,0,None,p(rgb),p(ms)); best.append(ms.copy())
++    print('full size: align merge finish total ms',np.min(best,0).round())
+-- 
+2.50.1
+

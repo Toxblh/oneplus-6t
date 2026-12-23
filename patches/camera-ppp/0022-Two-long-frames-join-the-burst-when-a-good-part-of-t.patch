@@ -1,0 +1,37 @@
+From e5afdf9a4fb24a1f2c000cc600319c232e2477a3 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Wed, 23 Dec 2026 23:05:34 +0000
+Subject: [PATCH 22/22] Two long frames join the burst when a good part of the
+ picture is deep shadow
+
+---
+ src/camera.c | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/src/camera.c b/src/camera.c
+index 855a6bb..88dde26 100644
+--- a/src/camera.c
++++ b/src/camera.c
+@@ -571,7 +571,7 @@ static void work(gpointer p, gpointer data)
+ 		g_autofree char *dir = g_strconcat(s->path, ".raw", NULL); g_mkdir_with_parents(dir, 0755); g_autofree char *m = g_strdup_printf("%s/00.txt", dir), *t = g_strdup_printf("focus 0\nexposure_us %.1f\ngain %.4f\ncount %d\nbits 10\nlong %d %.3f\n", s->us, s->gain, s->n, s->nlong, s->ratio); g_file_set_contents(m, t, -1, NULL);
+ 		for (int i = 0; i < s->n; i++) { g_autofree char *q = g_strdup_printf("%s/00-%02d.raw", dir, i); FILE *f = fopen(q, "wb"); if (f) { fwrite(s->f[i], e->w * 2, e->h, f); fclose(f); } }
+ 	}
+-	if (!rgb || e->develop(s->f, s->n - s->nlong, &in, rgb, &r)) s->error = g_strdup("Не хватило памяти для обработки"); else if (!write_jpeg(s, rgb, &r)) s->error = g_strdup_printf("Не удалось сохранить снимок: %s", g_strerror(errno));
++	if (!rgb || e->develop(s->f, s->n, &in, rgb, &r)) s->error = g_strdup("Не хватило памяти для обработки"); else if (!write_jpeg(s, rgb, &r)) s->error = g_strdup_printf("Не удалось сохранить снимок: %s", g_strerror(errno));
+ 	for (int i = 0; i < s->n; i++) g_free(s->f[i]);
+ 	free(r.gain); g_free(rgb); s->used = r.used; s->secs = (g_get_monotonic_time() - s->t0) / 1e6;
+ 	g_message("shot: %d/%d frames, %.0f us x%.1f, shake %.1f px, align %.0f merge %.0f finish %.0f ms, saved after %.1f s", r.used, s->n, s->us, s->gain, r.shake, r.ms_align, r.ms_merge, r.ms_finish, s->secs); g_idle_add(finished, s);
+@@ -722,8 +722,8 @@ void ppp_camera_shoot(PppCamera *c, const char *path, int orient, PppMode mode,
+ 	}
+ 	c->nheld = keep; c->nfrozen = s->n; s->parts = 1;
+ 	/* Deep shadows get two frames of up to four times the light, right after the burst; no longer than the hand allows. */
+-	const char *force = g_getenv("PPP_BRACKET"); const float longer = force ? 4 * s->us : MIN(4 * s->us, c->tmax);
+-	if (c->m->camss && !c->m->front && s->zoom < 1.95 && longer >= 2 * s->us && force /* until develop() can use them: then dim > TILES / 12 as well */) {
++	int dim = 0; for (int i = 0; i < TILES; i++) dim += c->tile[i] < 10; const char *force = g_getenv("PPP_BRACKET"); const float longer = force ? 4 * s->us : MIN(4 * s->us, c->tmax);
++	if (c->m->camss && !c->m->front && s->zoom < 1.95 && longer >= 2 * s->us && (force || dim > TILES / 12)) {
+ 		s->nlong = 2; s->ratio = longer / s->us; s->target = s->n + s->nlong; s->fixed = TRUE; s->parts = 2; c->saved_us = c->tus; c->saved_gain = c->tgain; ppp_expose(c, longer, s->gain); c->want = s; c->wskip = 0;
+ 	}
+ 	g_mutex_unlock(&c->lock); g_thread_unref(g_thread_new("copy", copy_run, k));
+-- 
+2.50.1
+
