@@ -1,0 +1,15 @@
+#!/bin/sh
+# Что сейчас на разъёме USB-C: одна команда для проверок руками. Только читает.
+T=/sys/class/typec; P=/sys/class/power_supply
+r() { cat "$1" 2>/dev/null || echo -; }
+sel() { r "$1" | sed 's/.*\[\(.*\)\].*/\1/'; }
+echo "партнёр:   $([ -e $T/port0-partner ] && echo есть || echo нет), аксессуар $(r $T/port0-partner/accessory_mode), PD $(r $T/port0-partner/supports_usb_power_delivery)"
+echo "роли:      питание $(sel $T/port0/power_role), данные $(sel $T/port0/data_role), контроллер $(r /sys/class/usb_role/a600000.usb-role-switch/role), ток $(r $T/port0/power_operation_mode)"
+for v in /sys/class/regulator/*; do [ "$(r $v/name)" = usb_vbus ] && echo "5 В наружу: $(r $v/state)"; done
+for c in $P/tcpm-source-psy-*; do echo "порт:      $(sel "$c/usb_type"), $(($(r "$c/voltage_now") / 1000)) мВ, до $(($(r "$c/current_max") / 1000)) мА"; done
+echo "зарядник:  $(sel $P/pmi8998-charger/usb_type), предел $(($(r $P/pmi8998-charger/current_max) / 1000)) мА, $(r $P/pmi8998-charger/status)"
+echo "батарея:   $(r $P/bq27411-0/capacity) %, $(($(r $P/bq27411-0/current_now) / 1000)) мА, $(($(r $P/bq27411-0/temp) / 10)) °C, предел $(r $P/bq27411-0/charge_control_end_threshold) %"
+command -v op6t-charge >/dev/null && echo "скорость:  $(op6t-charge)"
+lsusb 2>/dev/null; lsblk -Sno NAME,TRAN,MODEL,SIZE 2>/dev/null | grep usb
+[ "$1" = --log ] && sudo sh -c 'tail -n 40 /sys/kernel/debug/usb/tcpm-*/log'
+exit 0

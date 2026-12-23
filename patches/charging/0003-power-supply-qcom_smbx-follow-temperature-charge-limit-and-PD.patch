@@ -1,0 +1,369 @@
+From: OnePlus 6T bring-up
+Subject: [PATCH] power: supply: qcom_smbx: follow battery temperature, charge limit and USB PD
+
+The driver sets the input limit once, from what APSD finds on plug-in, and a
+fixed 1.95 A into the battery at any temperature. While plugged in, look every
+10 seconds at:
+
+- the battery temperature: current, float voltage and cut-off as in the OnePlus
+  6/6T vendor kernel (nothing below -3 C and above 53 C, 875 mA and 4.08 V
+  above 45 C), 2 C of hysteresis;
+- charge_control_{start,end}_threshold, added to the fuel gauge as an extension,
+  where UPower and desktop settings look for them. The phone keeps running
+  from USB while the battery rests;
+- the USB PD contract of the Type-C port. A dock is an SDP to APSD: 500 mA.
+
+Not running while suspended: the settings chosen last stay.
+---
+--- a/drivers/power/supply/qcom_smbx.c
++++ b/drivers/power/supply/qcom_smbx.c
+@@ -197,6 +197,13 @@
+ #define DCP_CURRENT_UA					1500000
+ #define CURRENT_MAX_UA					DCP_CURRENT_UA
+ 
++/* Battery temperature regions, see smb_monitor_work() */
++#define SMB_MONITOR_INTERVAL				(10 * HZ)
++#define SMB_TEMP_HYST					20	/* 0.1 degree C */
++#define SMB_COOL_VBAT_UV				4180000
++#define SMB_COOL_HIGH_VBAT_UA				450000
++#define SMB_LIMIT_HYST					5	/* percent */
++
+ /* pmi8998 registers represent current in increments of 1/40th of an amp */
+ #define CURRENT_SCALE_FACTOR				25000
+ /* clang-format on */
+@@ -212,6 +219,31 @@
+ 	DISABLE_CHARGE,
+ };
+ 
++/*
++ * What the battery may be given at a temperature: the regions of the OnePlus 6
++ * and 6T vendor kernel. They are no looser than the fixed 1.95 A used without
++ * them, so other phones are safe too, if slower.
++ */
++struct smb_temp_region {
++	int below;	/* 0.1 degree C */
++	int fcc_ua;	/* 0: do not charge */
++	int float_uv;	/* 0: the design voltage */
++};
++
++#define SMB_REGION_LITTLE_COOL				3
++#define SMB_REGION_NORMAL				5
++
++static const struct smb_temp_region smb_temp_regions[] = {
++	{ -30, 0, 0 },
++	{ 0, 325000, 3975000 },
++	{ 50, 500000, 0 },
++	{ 120, 875000, 0 },
++	{ 160, 1625000, 0 },
++	{ 450, 1950000, 0 },
++	{ 530, 875000, 4080000 },
++	{ INT_MAX, 0, 0 },
++};
++
+ struct smb_init_register {
+ 	u16 addr;
+ 	u8 mask;
+@@ -231,6 +263,14 @@
+  * @usb_in_i_chan:	USB_IN current measurement channel
+  * @usb_in_v_chan:	USB_IN voltage measurement channel
+  * @chg_psy:		Charger power supply instance
++ * @monitor_work:	Follows the battery and the Type-C port while plugged in
++ * @batt_psy:		The battery's fuel gauge, NULL until it has probed
++ * @region:		Current entry of smb_temp_regions
++ * @apsd_icl_ua:	Input current limit for the charger type APSD has found
++ * @icl_ua:		Input current limit last chosen by @monitor_work
++ * @limit_start:	Charge below this percentage again, 0 for the default
++ * @limit_end:		Stop charging at this percentage, 100 for no limit
++ * @limit_reached:	Charging is stopped because of @limit_end
+  */
+ struct smb_chip {
+ 	struct device *dev;
+@@ -248,6 +288,15 @@
+ 	struct iio_channel *usb_in_v_chan;
+ 
+ 	struct power_supply *chg_psy;
++
++	struct delayed_work monitor_work;
++	struct power_supply *batt_psy;
++	int region;
++	unsigned int apsd_icl_ua;
++	unsigned int icl_ua;
++	int limit_start;
++	int limit_end;
++	bool limit_reached;
+ };
+ 
+ struct smb_match_data {
+@@ -482,9 +531,246 @@
+ 	}
+ 
+ 	smb_set_current_limit(chip, current_ua);
++	chip->apsd_icl_ua = current_ua;
++	chip->icl_ua = current_ua;
++	mod_delayed_work(system_percpu_wq, &chip->monitor_work, 0);
+ 	power_supply_changed(chip->chg_psy);
+ }
+ 
++static int smb_limit_get_property(struct power_supply *psy,
++				  const struct power_supply_ext *ext, void *data,
++				  enum power_supply_property psp,
++				  union power_supply_propval *val)
++{
++	struct smb_chip *chip = data;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
++		val->intval = chip->limit_start;
++		return 0;
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
++		val->intval = chip->limit_end;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static int smb_limit_set_property(struct power_supply *psy,
++				  const struct power_supply_ext *ext, void *data,
++				  enum power_supply_property psp,
++				  const union power_supply_propval *val)
++{
++	struct smb_chip *chip = data;
++
++	if (val->intval < 0 || val->intval > 100)
++		return -EINVAL;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
++		chip->limit_start = val->intval;
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
++		if (!val->intval)
++			return -EINVAL;
++		chip->limit_end = val->intval;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	mod_delayed_work(system_percpu_wq, &chip->monitor_work, 0);
++	return 0;
++}
++
++static int smb_limit_is_writeable(struct power_supply *psy,
++				  const struct power_supply_ext *ext, void *data,
++				  enum power_supply_property psp)
++{
++	return true;
++}
++
++static const enum power_supply_property smb_limit_properties[] = {
++	POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD,
++	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
++};
++
++/* Userspace looks for the charge limit on the battery, not on the charger */
++static const struct power_supply_ext smb_limit_ext = {
++	.name = "qcom-smbx-charge-limit",
++	.properties = smb_limit_properties,
++	.num_properties = ARRAY_SIZE(smb_limit_properties),
++	.get_property = smb_limit_get_property,
++	.set_property = smb_limit_set_property,
++	.property_is_writeable = smb_limit_is_writeable,
++};
++
++static int smb_match_battery(struct power_supply *psy, void *data)
++{
++	const char **name = data;
++
++	if (psy->desc->type != POWER_SUPPLY_TYPE_BATTERY)
++		return 0;
++	*name = psy->desc->name;
++	return 1;
++}
++
++/* The fuel gauge is another driver and may probe after us */
++static bool smb_find_battery(struct smb_chip *chip)
++{
++	const char *name = NULL;
++	struct power_supply *psy;
++	int rc;
++
++	if (chip->batt_psy)
++		return true;
++
++	power_supply_for_each_psy(&name, smb_match_battery);
++	psy = name ? power_supply_get_by_name(name) : NULL;
++	if (!psy)
++		return false;
++
++	rc = power_supply_register_extension(psy, &smb_limit_ext, chip->dev, chip);
++	if (rc)
++		dev_warn(chip->dev, "no charge limit on %s: %d\n", name, rc);
++
++	chip->batt_psy = psy;
++	return true;
++}
++
++static void smb_put_battery(void *data)
++{
++	struct smb_chip *chip = data;
++
++	if (!chip->batt_psy)
++		return;
++	power_supply_unregister_extension(chip->batt_psy, &smb_limit_ext);
++	/* A threshold written until now may have started it once more */
++	cancel_delayed_work_sync(&chip->monitor_work);
++	power_supply_put(chip->batt_psy);
++}
++
++struct smb_pd_contract {
++	struct power_supply *self;
++	int current_ua;
++};
++
++/* The Type-C port is the other USB supply; does it have a USB PD contract? */
++static int smb_match_pd(struct power_supply *psy, void *data)
++{
++	struct smb_pd_contract *pd = data;
++	union power_supply_propval val;
++
++	if (psy == pd->self || psy->desc->type != POWER_SUPPLY_TYPE_USB)
++		return 0;
++	if (power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &val) || !val.intval)
++		return 0;
++	if (power_supply_get_property(psy, POWER_SUPPLY_PROP_USB_TYPE, &val) ||
++	    val.intval < POWER_SUPPLY_USB_TYPE_PD)
++		return 0;
++	if (power_supply_get_property(psy, POWER_SUPPLY_PROP_CURRENT_MAX, &val))
++		return 0;
++	pd->current_ua = val.intval;
++	return 1;
++}
++
++static int smb_pick_region(int temp, int cur)
++{
++	int r = 0;
++
++	while (temp >= smb_temp_regions[r].below)
++		r++;
++
++	/* Go back towards the normal region only once well inside the next one */
++	if (cur < SMB_REGION_NORMAL && r > cur &&
++	    temp < smb_temp_regions[cur].below + SMB_TEMP_HYST)
++		return cur;
++	if (cur > SMB_REGION_NORMAL && r < cur &&
++	    temp >= smb_temp_regions[cur - 1].below - SMB_TEMP_HYST)
++		return cur;
++	return r;
++}
++
++static int smb_get_battery(struct smb_chip *chip, enum power_supply_property psp,
++			   int fallback)
++{
++	union power_supply_propval val;
++
++	if (power_supply_get_property(chip->batt_psy, psp, &val))
++		return fallback;
++	return val.intval;
++}
++
++/*
++ * The charger only knows what APSD has told it on plug-in. While plugged in,
++ * follow what it can not see: the battery temperature, the charge limit and the
++ * current promised over USB PD (a dock is an SDP, 500 mA, to APSD).
++ */
++static void smb_monitor_work(struct work_struct *work)
++{
++	struct smb_chip *chip = container_of(work, struct smb_chip, monitor_work.work);
++	struct smb_pd_contract pd = { .self = chip->chg_psy };
++	const struct smb_temp_region *region;
++	int online = 0, capacity, resume, fcc_ua, float_uv;
++	unsigned int icl_ua;
++	bool enable = true;
++
++	if (!smb_find_battery(chip)) {
++		schedule_delayed_work(&chip->monitor_work, SMB_MONITOR_INTERVAL);
++		return;
++	}
++
++	smb_get_prop_usb_online(chip, &online);
++	if (!online)
++		goto set_enable;
++
++	/* A gauge that does not answer gets no charge: this reads as "too hot" */
++	chip->region = smb_pick_region(smb_get_battery(chip, POWER_SUPPLY_PROP_TEMP,
++						       INT_MAX - 1), chip->region);
++	region = &smb_temp_regions[chip->region];
++
++	capacity = smb_get_battery(chip, POWER_SUPPLY_PROP_CAPACITY, 0);
++	resume = chip->limit_start && chip->limit_start < chip->limit_end ?
++		 chip->limit_start : chip->limit_end - SMB_LIMIT_HYST;
++	if (chip->limit_end == 100 || capacity <= resume)
++		chip->limit_reached = false;
++	else if (capacity >= chip->limit_end)
++		chip->limit_reached = true;
++
++	fcc_ua = region->fcc_ua;
++	if (chip->region == SMB_REGION_LITTLE_COOL &&
++	    smb_get_battery(chip, POWER_SUPPLY_PROP_VOLTAGE_NOW, INT_MAX) > SMB_COOL_VBAT_UV)
++		fcc_ua = SMB_COOL_HIGH_VBAT_UA;
++	float_uv = region->float_uv ?: chip->batt_info->voltage_max_design_uv;
++
++	if (fcc_ua) {
++		regmap_write(chip->regmap, chip->base + FAST_CHARGE_CURRENT_CFG,
++			     fcc_ua / CURRENT_SCALE_FACTOR);
++		regmap_update_bits(chip->regmap, chip->base + FLOAT_VOLTAGE_CFG,
++				   FLOAT_VOLTAGE_SETTING_MASK,
++				   (float_uv - 3487500) / 7500);
++	}
++	enable = fcc_ua && !chip->limit_reached;
++
++	/* Written only when it changes, so that current_max can be set by hand */
++	icl_ua = chip->apsd_icl_ua;
++	power_supply_for_each_psy(&pd, smb_match_pd);
++	if (pd.current_ua > 0)
++		icl_ua = min(pd.current_ua, chip->batt_info->constant_charge_current_max_ua);
++	if (icl_ua && icl_ua != chip->icl_ua) {
++		smb_set_current_limit(chip, icl_ua);
++		chip->icl_ua = icl_ua;
++	}
++
++	schedule_delayed_work(&chip->monitor_work, SMB_MONITOR_INTERVAL);
++
++set_enable:
++	/* Never leave charging off without a cable: nothing would turn it on */
++	regmap_update_bits(chip->regmap, chip->base + CHARGING_ENABLE_CMD,
++			   CHARGING_ENABLE_CMD_BIT,
++			   enable ? CHARGING_ENABLE_CMD_BIT : 0);
++}
++
+ static int smb_get_iio_chan(struct smb_chip *chip, struct iio_channel *chan,
+ 			     int *val)
+ {
+@@ -1043,6 +1329,17 @@
+ 	if (chip->batt_info->constant_charge_current_max_ua == -EINVAL)
+ 		chip->batt_info->constant_charge_current_max_ua = DCP_CURRENT_UA;
+ 
++	chip->region = SMB_REGION_NORMAL;
++	chip->limit_end = 100;
++	rc = devm_add_action_or_reset(chip->dev, smb_put_battery, chip);
++	if (rc)
++		return rc;
++	rc = devm_delayed_work_autocancel(chip->dev, &chip->monitor_work,
++					  smb_monitor_work);
++	if (rc)
++		return dev_err_probe(chip->dev, rc,
++				     "Failed to init monitor work\n");
++
+ 	rc = devm_delayed_work_autocancel(chip->dev, &chip->status_change_work,
+ 					  smb_status_change_work);
+ 	if (rc)
+@@ -1102,6 +1399,7 @@
+ 
+ 	/* Initialise charger state */
+ 	schedule_delayed_work(&chip->status_change_work, 0);
++	schedule_delayed_work(&chip->monitor_work, 0);
+ 
+ 	return 0;
+ }

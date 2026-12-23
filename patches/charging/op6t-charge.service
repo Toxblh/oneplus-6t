@@ -1,0 +1,12 @@
+[Unit]
+Description=Charging speed notification
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/local/bin/op6t-charge --watch
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=graphical-session.target

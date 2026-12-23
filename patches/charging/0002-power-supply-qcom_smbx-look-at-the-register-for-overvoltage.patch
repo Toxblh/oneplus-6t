@@ -1,0 +1,19 @@
+From: OnePlus 6T bring-up
+Subject: [PATCH] power: supply: qcom_smbx: look at the register for overvoltage
+
+smbx_ov_status() tested the register offset instead of the value it had just
+read. On PMI8998 that is 0x07 & BIT(5), always 0, so a battery overvoltage was
+never reported. The hardware stops charging on its own; only the status and
+the health property were wrong.
+---
+--- a/drivers/power/supply/qcom_smbx.c
++++ b/drivers/power/supply/qcom_smbx.c
+@@ -352,7 +352,7 @@
+ 	if (rc)
+ 		return rc;
+ 
+-	return !!(reg & mask);
++	return !!(val & mask);
+ }
+ 
+ static int smb_get_prop_status(struct smb_chip *chip, int *val)

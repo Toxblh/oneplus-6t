@@ -36,3 +36,10 @@ sudo nmcli c add type ethernet ifname usb0 con-name usb-gadget \
 ssh toxblh@172.16.42.1
 screen /dev/ttyACM0 115200      # или picocom; на телефоне это getty на ttyGS0
 ```
+
+## Файлы с ноутбука и другие режимы Android
+
+- Файлы: в файловом менеджере `sftp://toxblh@172.16.42.1`. MTP нет: в ALT нет сервера MTP (`android-file-transfer` это клиент), нужен он только Windows без SFTP.
+- `usb-signaller` из Sisyphus (переключатель режимов через D-Bus) не ставили: он займёт гаджет вместо нашей службы.
+- Телефон как веб-камера или микрофон для ПК: в ядре выключены `USB_CONFIGFS_F_UVC` и `F_UAC2`.
+- С флешкой, клавиатурой или доком телефон становится host, гаджет на это время пропадает. Проверка: `op6t-usb-status` (`../charging`).
