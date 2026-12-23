@@ -1,0 +1,12 @@
+# Копия журнала в память ramoops (pmsg, 2 МиБ): нужна, когда завис диск, а сброс тёплый.
+[Unit]
+Description=Журнал в память последней надежды
+ConditionPathExists=/dev/pmsg0
+
+[Service]
+ExecStart=/bin/sh -c 'exec journalctl -f -n0 -o short-iso >/dev/pmsg0'
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

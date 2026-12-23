@@ -1,0 +1,23 @@
+Subject: [PATCH] arm64: configs: sdm845: detect hangs, panic before a watchdog bite
+
+The detectors only report; what becomes a panic is set by sysctl. The pretimeout
+governor works only once somebody (systemd) has started the watchdog.
+---
+diff --git a/arch/arm64/configs/sdm845.config b/arch/arm64/configs/sdm845.config
+index 6045d184c..e38ff3bb2 100644
+--- a/arch/arm64/configs/sdm845.config
++++ b/arch/arm64/configs/sdm845.config
+@@ -74,6 +74,13 @@ CONFIG_BATTERY_LENOVO_YOGA_C630=m
+ CONFIG_DRM_PANEL_LG_SW49410_LH609QH1=y
+ CONFIG_TOUCHSCREEN_SW49410=y
+ CONFIG_QCOM_WDT=y
++CONFIG_WATCHDOG_SYSFS=y
++CONFIG_WATCHDOG_PRETIMEOUT_GOV=y
++CONFIG_WATCHDOG_PRETIMEOUT_DEFAULT_GOV_PANIC=y
++CONFIG_SOFTLOCKUP_DETECTOR=y
++CONFIG_HARDLOCKUP_DETECTOR=y
++CONFIG_DETECT_HUNG_TASK=y
++CONFIG_WQ_WATCHDOG=y
+ CONFIG_SPI_QCOM_GENI=y
+ 
+ # SOC

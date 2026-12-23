@@ -1,0 +1,12 @@
+[Unit]
+Description=Log the LTE carriers the network aggregates (looking for the BandCombo modem crash)
+After=ModemManager.service
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/lib/ca-watch.py
+Restart=always
+RestartSec=10
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

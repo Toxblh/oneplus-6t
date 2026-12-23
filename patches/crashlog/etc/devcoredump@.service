@@ -1,0 +1,6 @@
+[Unit]
+Description=Сохранить дамп %i
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/crash-report save %i

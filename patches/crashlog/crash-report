@@ -1,0 +1,267 @@
+#!/usr/bin/python3
+"""Причины падений OnePlus 6T: сводка, снимок состояния при падении модема, дампы.
+
+  crash-report              разобрать прошлую загрузку (служба запускает сама после старта)
+  crash-report pon          причины включения и сброса из PMIC, только чтение
+  crash-report watch        ждать падений модема и записывать состояние (служба)
+  crash-report save devcdN  сохранить дамп устройства (udev), ничего не отправляет
+"""
+import glob
+import gzip
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+ROOT = os.environ.get("CRASH_ROOT", "")          # поддельный корень для проверки
+OUT = ROOT + "/var/log/op6t-crash"
+PSTORE = [ROOT + "/var/lib/systemd/pstore", ROOT + "/sys/fs/pstore"]
+KEEP_REPORTS, KEEP_DUMPS, MAX_DUMP = 20, 3, 200 << 20
+
+MODEM = re.compile(r"4080000\.remoteproc: (?:fatal error|watchdog)\b.*")
+MODEM_UP = "remote processor 4080000.remoteproc is now up"
+# Порядок важен: сначала прямые причины, потом косвенные признаки.
+CAUSES = [
+    (r"watchdog.{0,40}pretimeout", "сработал аппаратный сторож: система не отвечала"),
+    (r"hung_task: blocked tasks|blocked for more than \d+ seconds", "задачи зависли в ожидании"),
+    (r"soft lockup|hard LOCKUP", "процессор застрял в ядре"),
+    (r"rcu.*(?:detected|self-detected) stall", "RCU stall: процессор надолго занят"),
+    (r"sysrq: Trigger a crash|sysrq triggered crash", "проверочная паника (sysrq-c)"),
+    (r"Kernel panic - not syncing: .*", "паника ядра"),
+    (r"Internal error: .*|Unable to handle kernel .*", "ошибка ядра (oops)"),
+    (r"Out of memory: Killed .*", "кончилась память"),
+    (r"ctl start interrupt wait failed|disp_cc\S* status stuck", "сбой экрана (DPU/DSI)"),
+]
+
+
+def redact(s):
+    """Убирает номера, IMEI/IMSI/ICCID, координаты, NMEA, MAC и IP."""
+    s = re.sub(r"\$[A-Z]{2,5}[A-Z0-9]*,\S*", "[nmea]", s)
+    s = re.sub(r"(?i)\b(lat|lon|lng|latitude|longitude|широта|долгота)(\W{1,4})-?\d+[.,]\d+",
+               r"\1\2[коорд]", s)
+    s = re.sub(r"-?\b\d{1,3}\.\d{4,}\s*[,;/ ]\s*-?\d{1,3}\.\d{4,}\b", "[коорд]", s)
+    s = re.sub(r"\b(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b", "[mac]", s)
+    s = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", "[ip]", s)
+    return re.sub(r"(?<![\w.+:-])\+?\d(?:[() -]{0,2}\d){9,19}(?![\w.])", "[номер]", s)
+
+
+def run(*cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, errors="replace",
+                              timeout=120).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def journal(*args):
+    if ROOT:
+        return read(ROOT + "/journal")
+    return run("journalctl", "--no-pager", "-q", "-o", "short-iso", "-b", "-1", *args)
+
+
+def read(path):
+    try:
+        with open(path, errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def write(path, text):
+    with open(path, "w") as f:
+        f.write(text)
+
+
+def prune(pattern, keep):
+    for old in sorted(glob.glob(pattern))[:-keep]:
+        shutil.rmtree(old) if os.path.isdir(old) else os.remove(old)
+
+
+# --- PMIC -----------------------------------------------------------------------
+# Адреса, биты и названия: qpnp-power-on.c OnePlus (PON_GEN2) и pm8941-pwrkey.c.
+RESET = {1: "тёплый", 4: "выключение", 7: "холодный (hard)"}
+ON = ["hard reset", "SMPL (кратковременная потеря питания)", "RTC", "DC", "USB", "PON1",
+      "CBL", "кнопка питания"]
+OFF = ["программно", "PS_HOLD (сброс от процессора)", "сторож PMIC", "GP1", "GP2",
+       "питание+громкость", "RESIN", "долгое удержание питания"]
+FAULT = ["GP_FAULT0", "GP_FAULT1", "GP_FAULT2", "GP_FAULT3", "MBG", "OVLO",
+         "UVLO (просадка батареи)", "AVDD_RB", "", "", "", "FAULT_N", "PBS_WATCHDOG",
+         "PBS_NACK", "RESTART_PON", "OTST3 (перегрев)"]
+S3 = ["", "", "", "", "FAULT_N", "PBS_WATCHDOG", "PBS_NACK", "кнопки (stage 3)"]
+
+
+def reg(addr):
+    # regmap печатает "0840: 05\n", 9 байт на регистр; остальные регистры не читаются
+    try:
+        with open(ROOT + "/sys/kernel/debug/regmap/0-00/registers", "rb", buffering=0) as f:
+            f.seek(addr * 9)
+            line = f.read(9).decode()
+        return int(line[6:8], 16) if line.startswith("%04x: " % addr) else None
+    except (OSError, ValueError):
+        return None
+
+
+def bits(value, names):
+    return ", ".join(n for i, n in enumerate(names) if value >> i & 1 and n) or "0x%02x" % value
+
+
+def pon():
+    seq = reg(0x8C7)
+    if seq is None:
+        return ["PMIC: регистры недоступны (нужны root и debugfs)"]
+    res = ["Включение: " + bits(reg(0x8C0) or 0, ON)]
+    if seq & 0x80:
+        res.append("Перед этим сброс: " + bits(reg(0x8C5) or 0, OFF))
+    elif seq & 0x40:
+        res.append("Перед этим авария PMIC: "
+                   + bits((reg(0x8C8) or 0) | (reg(0x8C9) or 0) << 8, FAULT))
+    elif seq & 0x20:
+        res.append("Перед этим stage 3: " + bits(reg(0x8CA) or 0, S3))
+    warm = reg(0x8C2)
+    res.append("Тёплый сброс: " + ("да, 0x%02x" % warm if warm else "нет"))
+    for name, ctl, en in (("PS_HOLD", 0x85A, 0x85B), ("питание", 0x842, 0x843),
+                          ("питание+громкость", 0x84A, 0x84B)):
+        c, e = reg(ctl), reg(en)
+        if c is not None and e is not None:
+            res.append("Настроен сброс «%s»: %s, %s" % (
+                name, RESET.get(c & 15, "тип %d" % (c & 15)),
+                "включён" if e & 128 else "выключен"))
+    return res
+
+
+# --- разбор ---------------------------------------------------------------------
+def modem_crashes(log):
+    res = []
+    for line in log.splitlines():
+        m = MODEM.search(line)
+        if m:
+            res.append([line.split()[0], redact(m[0].split(": ", 1)[1]), False])
+        elif res and MODEM_UP in line:
+            res[-1][2] = True
+    return res
+
+
+def verdict(log, dumps):
+    """log: хвост журнала прошлой загрузки, dumps: тексты dmesg-* из pstore."""
+    tail = log.splitlines()[-400:]
+    if not dumps and re.search(r"Journal stopped|Reached target System (Reboot|Power Off)",
+                               "\n".join(tail[-60:])):
+        return "штатно", []
+    found = []
+    for text, src in ((dumps, "память (ramoops)"), ("\n".join(tail), "хвост журнала")):
+        for rx, name in CAUSES:
+            m = [x[0] for x in re.finditer(rx, text)]
+            if m:
+                found.append("%s: %s (%s; строк: %d)" % (src, name, redact(m[-1])[:160], len(m)))
+    near = "\n".join(tail[-40:])
+    if re.search(r"(handling crash #\d+ in|recovering) 4080000", near):
+        found.append("журнал обрывается при перезапуске модема")
+    if "PM: suspend entry" in near and "PM: suspend exit" not in near.split("PM: suspend entry")[-1]:
+        found.append("журнал обрывается при засыпании или во сне")
+    return "АВАРИЯ", found or ["причина не записана: ни паники, ни известных признаков"]
+
+
+def report():
+    log = journal("-n", "3000")
+    crashes = modem_crashes(journal("-k"))
+    # Часы при загрузке врут, поэтому новые файлы узнаём по списку уже разобранных.
+    seen_file = OUT + "/.seen"
+    files = {f: "%s %d" % (f, os.stat(f).st_mtime_ns) for d in PSTORE
+             for f in glob.glob(d + "/**", recursive=True) if os.path.isfile(f)}
+    seen = read(seen_file).splitlines()
+    fresh = sorted(f for f, key in files.items() if key not in seen)
+    state, why = verdict(log, "\n".join(read(f) for f in fresh if "dmesg" in f))
+    last = next((x for x in reversed(log.splitlines()) if x), "журнала нет")
+    lines = ["Прошлая загрузка: " + state, "Последняя запись журнала: " + redact(last)[:200]]
+    lines += ["  - " + w for w in why]
+    if state != "штатно":
+        lines.append("  Последние записи (до 15 с, раньше до 5 мин) могли не дойти до диска.")
+    lines += pon()
+    lines.append("Память пережила сброс: " + (", ".join(os.path.basename(f) for f in fresh)
+                                              or "нет, pstore пуст"))
+    lines.append("Падений модема: %d" % len(crashes))
+    lines += ["  %s %s%s" % (t, msg, "" if up else "  <- НЕ ПОДНЯЛСЯ") for t, msg, up in crashes]
+    text = "\n".join(lines) + "\n"
+    os.makedirs(OUT, exist_ok=True)
+    if state != "штатно" or crashes:
+        d = OUT + time.strftime("/%Y%m%d-%H%M%S")
+        os.makedirs(d, exist_ok=True)
+        write(d + "/summary.txt", text)
+        write(d + "/journal-tail.txt", redact(log))
+        for f in fresh:
+            write(d + "/" + os.path.basename(f) + ".txt", redact(read(f)))
+        prune(OUT + "/[12]*", KEEP_REPORTS)
+        text += "Каталог: %s\n" % d[len(ROOT):]
+    write(seen_file, "\n".join(files.values()) + "\n")
+    print(text, end="")
+
+
+# --- модем ----------------------------------------------------------------------
+WANTED = re.compile(r"^modem\.generic\.((?:state|power-state|access-technologies|signal-quality|"
+                    r"current-modes|current-bands)\S*)\s*:\s*(.*)$", re.M)
+
+
+def snapshot():
+    # только перечисленные поля: ни номера, ни IMEI, ни соты
+    res = ["%s=%s" % m for m in WANTED.findall(run("mmcli", "-m", "any", "--output-keyvalue"))]
+    loc = run("mmcli", "-m", "any", "--location-status", "--output-keyvalue")
+    res.append("gps=" + ("включён" if re.search(r"enabled\S*\s*:\s*\S*gps", loc) else "выключен"))
+    calls = run("mmcli", "-m", "any", "--voice-list-calls", "--output-keyvalue")
+    res.append("звонков=%d" % calls.count("/Call/"))
+    res += ["%s=%s" % (p.split("/")[-2], read(p).strip())
+            for p in glob.glob("/sys/class/power_supply/*/status")]
+    return "; ".join(res)
+
+
+def watch():
+    p = subprocess.Popen(["journalctl", "-kf", "-n0", "-o", "short-iso"], text=True,
+                         errors="replace", stdout=subprocess.PIPE)
+    for line in p.stdout:
+        m = MODEM.search(line)
+        if m:
+            os.makedirs(OUT, exist_ok=True)
+            with open(OUT + "/modem.log", "a") as f:
+                # сначала причина: телефон может упасть, пока спрашиваем ModemManager
+                for text in (line.split()[0] + " " + redact(m[0]), "    " + redact(snapshot())):
+                    f.write(text + "\n")
+                    f.flush()
+                    os.fsync(f.fileno())
+    sys.exit(p.wait() or 1)
+
+
+def save(name):
+    if not re.fullmatch(r"devcd\d+", name):
+        sys.exit("ожидается devcdN")
+    src = ROOT + "/sys/class/devcoredump/" + name
+    drv = os.path.basename(os.path.realpath(src + "/failing_device"))
+    try:
+        os.makedirs(OUT + "/dumps", exist_ok=True)
+        prune(OUT + "/dumps/*.gz", KEEP_DUMPS - 1)
+        if shutil.disk_usage(OUT).free < 1 << 30:
+            sys.exit("мало места, дамп не сохранён")
+        dst = "%s/dumps/%s-%s.gz" % (OUT, time.strftime("%Y%m%d-%H%M%S"), drv)
+        left = MAX_DUMP
+        with open(src + "/data", "rb") as i, gzip.open(dst, "wb", 1) as o:
+            while left > 0 and (b := i.read(min(1 << 20, left))):
+                left -= o.write(b)
+        print("дамп %s%s" % (dst, "" if left else ", обрезан"))
+    finally:
+        # запись в data освобождает дамп; в режиме inline перезапуск модема ждёт именно этого
+        write(src + "/data", "0")
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    a = sys.argv[1:]
+    if not a:
+        report()
+    elif a == ["pon"]:
+        print("\n".join(pon()))
+    elif a == ["watch"]:
+        watch()
+    elif a[0] == "save" and len(a) == 2:
+        save(a[1])
+    else:
+        sys.exit(__doc__)

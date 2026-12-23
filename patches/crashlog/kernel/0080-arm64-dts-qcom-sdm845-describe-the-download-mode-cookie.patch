@@ -1,0 +1,31 @@
+Subject: [PATCH] arm64: dts: qcom: sdm845: describe the download mode cookie
+
+A warm reset with this cookie set ends in the crash dump mode of the boot loader
+instead of a boot, and the log kept in ramoops is lost. qcom_scm clears it when
+it knows the address. Vendor sdm845.dtsi: qcom,pshold, tcsr-boot-misc-detect =
+0x1fd3000. sc7180 and sm8250 have it at the same offset.
+---
+diff --git a/arch/arm64/boot/dts/qcom/sdm845.dtsi b/arch/arm64/boot/dts/qcom/sdm845.dtsi
+index 4ccd95038..bedf580ec 100644
+--- a/arch/arm64/boot/dts/qcom/sdm845.dtsi
++++ b/arch/arm64/boot/dts/qcom/sdm845.dtsi
+@@ -363,6 +363,7 @@ cluster_sleep_0: cluster-sleep-0 {
+ 	firmware {
+ 		scm {
+ 			compatible = "qcom,scm-sdm845", "qcom,scm";
++			qcom,dload-mode = <&tcsr_regs_2 0x13000>;
+ 		};
+ 	};
+ 
+@@ -2836,6 +2837,11 @@ tcsr_regs_1: syscon@1f60000 {
+ 			reg = <0 0x01f60000 0 0x20000>;
+ 		};
+ 
++		tcsr_regs_2: syscon@1fc0000 {
++			compatible = "qcom,sdm845-tcsr", "syscon";
++			reg = <0 0x01fc0000 0 0x40000>;
++		};
++
+ 		tlmm: pinctrl@3400000 {
+ 			compatible = "qcom,sdm845-pinctrl";
+ 			reg = <0 0x03400000 0 0xc00000>;

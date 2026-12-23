@@ -1,0 +1,10 @@
+[Unit]
+Description=Запись состояния при падении модема
+
+[Service]
+ExecStart=/usr/local/sbin/crash-report watch
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,10 @@
+[Unit]
+Description=Причина прошлого падения
+After=systemd-pstore.service systemd-journal-flush.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/crash-report
+
+[Install]
+WantedBy=multi-user.target
