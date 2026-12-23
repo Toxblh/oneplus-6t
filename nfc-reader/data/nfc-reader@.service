@@ -1,0 +1,11 @@
+[Unit]
+Description=NFC reader daemon (per client)
+# neard would grab every detected tag and break raw access
+Conflicts=neard.service
+After=neard.service
+
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/libexec/nfc-reader/nfcd.py
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal

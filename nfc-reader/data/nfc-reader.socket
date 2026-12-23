@@ -1,0 +1,12 @@
+[Unit]
+Description=NFC reader daemon socket
+
+[Socket]
+ListenStream=/run/nfc-reader.sock
+SocketMode=0660
+SocketGroup=wheel
+Accept=yes
+MaxConnections=1
+
+[Install]
+WantedBy=sockets.target

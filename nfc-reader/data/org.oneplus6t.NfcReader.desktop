@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=NFC Reader
+Name[ru]=Чтение NFC
+Comment=Read NFC tags and cards
+Comment[ru]=Чтение NFC-меток и карт
+Exec=/usr/bin/python3 -I /usr/libexec/nfc-reader/nfc_reader.py
+Icon=auth-smartcard-symbolic
+Terminal=false
+Categories=Utility;GTK;
+Keywords=NFC;RFID;tag;card;NDEF;
+StartupNotify=true
+X-Purism-FormFactor=Workstation;Mobile;

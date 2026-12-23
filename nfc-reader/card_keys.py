@@ -1,0 +1,438 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""MIFARE Classic key tables ported from Flipper Zero firmware (GPL-3.0)."""
+
+def _pairs(text):
+    return tuple((bytes.fromhex(a), bytes.fromhex(b))
+                 for a, b in (line.split() for line in text.splitlines() if line.strip()))
+
+TROIKA_1K_KEYS = _pairs("""\
+a0a1a2a3a4a5 fbf225dc5d58
+a82607b01c0d 2910989b6880
+2aa05ed1856f eaac88e5dc99
+2aa05ed1856f eaac88e5dc99
+73068f118c13 2b7f3253fac5
+fbc2793d540b d3a297dc2698
+2aa05ed1856f eaac88e5dc99
+ae3d65a3dad4 0f1c63013dba
+a73f5dc1d333 e35173494a81
+69a32f1c2f19 6b8bd9860763
+9becdf3d9273 f8493407799d
+08b386463229 5efbaecef46b
+cd4c61c26e3d 31c7610de3b0
+a82607b01c0d 2910989b6880
+0e8f64340ba4 4acec1205d75
+2aa05ed1856f eaac88e5dc99
+""")
+
+TROIKA_4K_KEYS = _pairs("""\
+ec29806d9738 fbf225dc5d58
+a0a1a2a3a4a5 7de02a7f6025
+2aa05ed1856f eaac88e5dc99
+2aa05ed1856f eaac88e5dc99
+73068f118c13 2b7f3253fac5
+fbc2793d540b d3a297dc2698
+2aa05ed1856f eaac88e5dc99
+ae3d65a3dad4 0f1c63013dba
+a73f5dc1d333 e35173494a81
+69a32f1c2f19 6b8bd9860763
+9becdf3d9273 f8493407799d
+08b386463229 5efbaecef46b
+cd4c61c26e3d 31c7610de3b0
+a82607b01c0d 2910989b6880
+0e8f64340ba4 4acec1205d75
+2aa05ed1856f eaac88e5dc99
+6b02733bb6ec 7038cd25c408
+403d706ba880 b39d19a280df
+c11f4597efb5 70d901648cb9
+0db520c78c1c 73e5b9d9d3a4
+3ebce0925b2f 372cc880f216
+16a27af45407 9868925175ba
+aba208516740 ce26ecb95252
+cd64e567abcd 8f79c4fd8a01
+764cd061f1e6 a74332f74994
+1cc219e9fec1 b90de525ceb6
+2fe3cb83ea43 fba88f109b32
+07894ffec1d6 efcb0e689db3
+04c297b91308 c8454c154cb5
+7a38e3511a38 ab16584c972a
+7545df809202 ecf751084a80
+5125974cd391 d3eafb5df46d
+7a86aa203788 e41242278ca2
+afcef64c9913 9db96dca4324
+04eaa462f70b ac17b93e2fae
+e734c210f27e 29ba8c3e9fda
+d5524f591eed 5daf42861b4d
+e4821a377b75 e8709e486465
+518dc6eea089 97c64ac98ca4
+bb52f8cce07f 6b6119752c70
+""")
+
+SOCIAL_MOSCOW_1K_KEYS = _pairs("""\
+a0a1a2a3a4a5 7de02a7f6025
+2735fc181807 bf23a53c1f63
+2aba9519f574 cb9a1f2d7368
+84fd7f7a12b6 c7c0adb3284f
+73068f118c13 2b7f3253fac5
+186d8c4b93f9 9f131d8c2057
+3a4bba8adaf0 67362d90f973
+8765b17968a2 6202a38f69e2
+40ead80721ce 100533b89331
+0db5e6523f7c 653a87594079
+51119dae5216 d8a274b2e026
+51119dae5216 d8a274b2e026
+51119dae5216 d8a274b2e026
+2aba9519f574 cb9a1f2d7368
+84fd7f7a12b6 c7c0adb3284f
+a0a1a2a3a4a5 7de02a7f6025
+""")
+
+SOCIAL_MOSCOW_4K_KEYS = _pairs("""\
+a0a1a2a3a4a5 7de02a7f6025
+2735fc181807 bf23a53c1f63
+2aba9519f574 cb9a1f2d7368
+84fd7f7a12b6 c7c0adb3284f
+73068f118c13 2b7f3253fac5
+186d8c4b93f9 9f131d8c2057
+3a4bba8adaf0 67362d90f973
+8765b17968a2 6202a38f69e2
+40ead80721ce 100533b89331
+0db5e6523f7c 653a87594079
+51119dae5216 d8a274b2e026
+51119dae5216 d8a274b2e026
+51119dae5216 d8a274b2e026
+a0a1a2a3a4a5 7de02a7f6025
+a0a1a2a3a4a5 7de02a7f6025
+a0a1a2a3a4a5 7de02a7f6025
+a229e68ad9e5 49c2b5296ef4
+2aba9519f574 cb9a1f2d7368
+84fd7f7a12b6 c7c0adb3284f
+2aba9519f574 cb9a1f2d7368
+84fd7f7a12b6 c7c0adb3284f
+a229e68ad9e5 49c2b5296ef4
+a229e68ad9e5 49c2b5296ef4
+a229e68ad9e5 49c2b5296ef4
+a229e68ad9e5 49c2b5296ef4
+a229e68ad9e5 49c2b5296ef4
+a229e68ad9e5 49c2b5296ef4
+a229e68ad9e5 49c2b5296ef4
+a229e68ad9e5 49c2b5296ef4
+a229e68ad9e5 49c2b5296ef4
+a229e68ad9e5 49c2b5296ef4
+a229e68ad9e5 49c2b5296ef4
+a229e68ad9e5 49c2b5296ef4
+a229e68ad9e5 49c2b5296ef4
+a229e68ad9e5 49c2b5296ef4
+a229e68ad9e5 49c2b5296ef4
+a229e68ad9e5 49c2b5296ef4
+a229e68ad9e5 49c2b5296ef4
+a229e68ad9e5 49c2b5296ef4
+a229e68ad9e5 49c2b5296ef4
+""")
+
+PLANTAIN_1K_KEYS = _pairs("""\
+ffffffffffff ffffffffffff
+ffffffffffff ffffffffffff
+ffffffffffff ffffffffffff
+ffffffffffff ffffffffffff
+e56ac127dd45 19fc84a3784b
+77dabc9825e1 9764fec3154a
+ffffffffffff ffffffffffff
+ffffffffffff ffffffffffff
+26973ea74321 d27058c6e2c7
+eb0a8ff88ade 578a9ada41e3
+ea0fd73cb149 29c35fa068fb
+c76bf71a2509 9ba241db3f56
+acffffffffff 71f3a315ad26
+ffffffffffff ffffffffffff
+ffffffffffff ffffffffffff
+ffffffffffff ffffffffffff
+""")
+
+PLANTAIN_4K_KEYS = _pairs("""\
+ffffffffffff ffffffffffff
+ffffffffffff ffffffffffff
+ffffffffffff ffffffffffff
+ffffffffffff ffffffffffff
+e56ac127dd45 19fc84a3784b
+77dabc9825e1 9764fec3154a
+ffffffffffff ffffffffffff
+ffffffffffff ffffffffffff
+26973ea74321 d27058c6e2c7
+eb0a8ff88ade 578a9ada41e3
+ea0fd73cb149 29c35fa068fb
+c76bf71a2509 9ba241db3f56
+acffffffffff 71f3a315ad26
+ffffffffffff ffffffffffff
+ffffffffffff ffffffffffff
+ffffffffffff ffffffffffff
+72f96bdd3714 462225cd34cf
+044ce1872bc3 8c90c70cff4a
+bc2d1791dec1 ca96a487de0b
+8791b2ccb5c4 c956c3b80da3
+8e26e45e7d65 8e65b3af7d22
+0f318130ed18 0c420a20e056
+045ceca15535 31bec3d9e510
+9d993c5d4ef4 86120e488abf
+c65d4eaa645b b69d40d1a439
+3a8a139c20b4 8818a9c5d406
+baff3053b496 4b7cb25354d3
+7413b599c4ea b0a2aaf3a1ba
+0ce7cd2cc72b fa1fbb3f0f1f
+0be5fac8b06a 6f95887a4fd3
+0eb23cc8110b 04dc35277635
+bc4580b7f20b d0a4131fb290
+7a396f0d633d ad2bdc097023
+a3faa6daff67 7600e889adf9
+fd8705e721b0 296fc317a513
+22052b480d11 e19504c39461
+a7141147d430 ff16014fefc7
+8a8d88151a00 038b5f9b5a2a
+b27addfb64b0 152fd0c420a7
+7259fa0197c6 5583698df085
+""")
+
+PLANTAIN_4K_KEYS_LEGACY = _pairs("""\
+ffffffffffff ffffffffffff
+ffffffffffff ffffffffffff
+ffffffffffff ffffffffffff
+ffffffffffff ffffffffffff
+e56ac127dd45 19fc84a3784b
+77dabc9825e1 9764fec3154a
+ffffffffffff ffffffffffff
+ffffffffffff ffffffffffff
+26973ea74321 d27058c6e2c7
+eb0a8ff88ade 578a9ada41e3
+ea0fd73cb149 29c35fa068fb
+c76bf71a2509 9ba241db3f56
+acffffffffff 71f3a315ad26
+ffffffffffff ffffffffffff
+ffffffffffff ffffffffffff
+ffffffffffff ffffffffffff
+72f96bdd3714 462225cd34cf
+044ce1872bc3 8c90c70cff4a
+bc2d1791dec1 ca96a487de0b
+8791b2ccb5c4 c956c3b80da3
+8e26e45e7d65 8e65b3af7d22
+0f318130ed18 0c420a20e056
+045ceca15535 31bec3d9e510
+9d993c5d4ef4 86120e488abf
+c65d4eaa645b b69d40d1a439
+46d78e850a7e a470f8130991
+42e9b54e51ab 0231b86df52e
+0f01ceff2742 6fec74559ca7
+b81f2b0c2f66 a7e2d95f0003
+9ea3387a63c1 437e59f57561
+0eb23cc8110b 04dc35277635
+bc4580b7f20b d0a4131fb290
+7a396f0d633d ad2bdc097023
+a3faa6daff67 7600e889adf9
+fd8705e721b0 296fc317a513
+22052b480d11 e19504c39461
+a7141147d430 ff16014fefc7
+8a8d88151a00 038b5f9b5a2a
+b27addfb64b0 152fd0c420a7
+7259fa0197c6 5583698df085
+""")
+
+TWO_CITIES_4K_KEYS = _pairs("""\
+ffffffffffff ffffffffffff
+ffffffffffff ffffffffffff
+2aa05ed1856f eaac88e5dc99
+2aa05ed1856f eaac88e5dc99
+e56ac127dd45 19fc84a3784b
+77dabc9825e1 9764fec3154a
+2aa05ed1856f eaac88e5dc99
+ffffffffffff ffffffffffff
+a73f5dc1d333 e35173494a81
+69a32f1c2f19 6b8bd9860763
+ea0fd73cb149 29c35fa068fb
+c76bf71a2509 9ba241db3f56
+acffffffffff 71f3a315ad26
+ffffffffffff ffffffffffff
+ffffffffffff ffffffffffff
+2aa05ed1856f eaac88e5dc99
+72f96bdd3714 462225cd34cf
+044ce1872bc3 8c90c70cff4a
+bc2d1791dec1 ca96a487de0b
+8791b2ccb5c4 c956c3b80da3
+8e26e45e7d65 8e65b3af7d22
+0f318130ed18 0c420a20e056
+045ceca15535 31bec3d9e510
+9d993c5d4ef4 86120e488abf
+c65d4eaa645b b69d40d1a439
+3a8a139c20b4 8818a9c5d406
+baff3053b496 4b7cb25354d3
+7413b599c4ea b0a2aaf3a1ba
+0ce7cd2cc72b fa1fbb3f0f1f
+0be5fac8b06a 6f95887a4fd3
+26973ea74321 d27058c6e2c7
+eb0a8ff88ade 578a9ada41e3
+7a396f0d633d ad2bdc097023
+a3faa6daff67 7600e889adf9
+2aa05ed1856f eaac88e5dc99
+2aa05ed1856f eaac88e5dc99
+a7141147d430 ff16014fefc7
+8a8d88151a00 038b5f9b5a2a
+b27addfb64b0 152fd0c420a7
+7259fa0197c6 5583698df085
+""")
+
+BIP_KEYS = _pairs("""\
+3a42f33af429 1fc235ac1309
+6338a371c0ed 243f160918d1
+f124c2578ad0 9afc42372af1
+32ac3b90ac13 682d401abb09
+4ad1e273eaf1 067db45454a9
+e2c42591368a 15fc4c7613fe
+2a3c347a1200 68d30288910a
+16f3d5ab1139 f59a36a2546d
+937a4fff3011 64e3c10394c2
+35c3d2caee88 b736412614af
+693143f10368 324f5df65310
+a3f97428dd01 643fb6de2217
+63f17a449af0 82f435dedf01
+c4652c54261c 0263de1278f3
+d49e2826664f 51284c3686a6
+3df14c8000a1 6a470d54127c
+""")
+
+WASHCITY_1K_KEYS = _pairs("""\
+a0a1a2a3a4a5 010155010100
+c78a3d0e1bcd ffffffffffff
+c78a3d0e0000 ffffffffffff
+c78a3d0e0000 ffffffffffff
+c78a3d0e0000 ffffffffffff
+c78a3d0e0000 ffffffffffff
+c78a3d0e0000 ffffffffffff
+c78a3d0e0000 ffffffffffff
+c78a3d0e0000 ffffffffffff
+010155010100 ffffffffffff
+010155010100 ffffffffffff
+010155010100 ffffffffffff
+010155010100 ffffffffffff
+010155010100 ffffffffffff
+010155010100 ffffffffffff
+010155010100 ffffffffffff
+""")
+
+BANAPASS_KEYS_IF_VALUE_BLOCK = _pairs("""\
+6090d00632f5 019761aa8082
+a99164400748 62742819ad7c
+cc5075e42ba1 b9df35a0814c
+8af9c718f23d 58cd5c3673cb
+fc80e88eb88c 7a3cdad7c023
+30424c029001 024e4e44001f
+ecbbfa57c6ad 4757698143bd
+1d30972e6485 f8526d1a8d6d
+1300ec8c7e80 f80a65a87ffa
+deb06ed4af8e 4ad96bf28190
+000390014d41 0800f9917cb0
+730050555253 4146d4a956c4
+131157fbb126 e69dd9015a43
+337237f254d5 9a8389f32fbf
+7b8fb4a7100b c8382a233993
+7b304f2a12a6 fc9418bf788b
+""")
+
+BANAPASS_KEYS_IF_ACCESS_CODE = _pairs("""\
+6090d00632f5 574343467632
+a99164400748 62742819ad7c
+cc5075e42ba1 b9df35a0814c
+8af9c718f23d 58cd5c3673cb
+fc80e88eb88c 7a3cdad7c023
+30424c029001 024e4e44001f
+ecbbfa57c6ad 4757698143bd
+1d30972e6485 f8526d1a8d6d
+1300ec8c7e80 f80a65a87ffa
+deb06ed4af8e 4ad96bf28190
+000390014d41 0800f9917cb0
+730050555253 4146d4a956c4
+131157fbb126 e69dd9015a43
+337237f254d5 9a8389f32fbf
+7b8fb4a7100b c8382a233993
+7b304f2a12a6 fc9418bf788b
+""")
+
+HI_1K_KEYS = _pairs("""\
+a0a1a2a3a4a5 30871cf60cf1
+000000000000 000000000000
+000000000000 000000000000
+000000000000 000000000000
+000000000000 000000000000
+42ffe4c76209 7b30cfd04cbd
+01ed8145bdf8 92257f472fce
+7583a07d21a6 51ca6ea8ee26
+1e10bf5d6a1d 87b9b9bfaba6
+f9db1b2b21ba 80a781f4134c
+7f5283facb72 73250009d75a
+e48e86a03078 cffbbf08a254
+39ab26301f60 c71a6e532c83
+ad656c6c639f fd9819cbd20a
+f0e15160db3e 3f622d515add
+03f44e033c42 61e897875f46
+""")
+
+MIZIP_1K_KEYS = _pairs("""\
+a0a1a2a3a4a5 b4c132439eef
+000000000000 000000000000
+000000000000 000000000000
+000000000000 000000000000
+000000000000 000000000000
+0222179ab995 13321774f9b5
+b25cbd76a7b4 7571359b4274
+da857b4907cc d26b856175f7
+16d85830c443 8f790871a21e
+88bd5098fc82 fcd0d77745e4
+983349449d78 ea2631fbdedd
+c599f962f3d9 949b70c14845
+72e668846be8 45490b5ad707
+bca105e5685e 248daf9d674d
+4f6fe072d1fd 4250a05575fa
+56438abe8152 59a45912b311
+""")
+
+MIZIP_MINI_KEYS = _pairs("""\
+a0a1a2a3a4a5 b4c132439eef
+000000000000 000000000000
+000000000000 000000000000
+000000000000 000000000000
+000000000000 000000000000
+""")
+
+HWORLD_STANDARD_KEYS = _pairs("""\
+ffffffffffff ffffffffffff
+543071543071 5f01015f0101
+ffffffffffff ffffffffffff
+ffffffffffff ffffffffffff
+ffffffffffff ffffffffffff
+ffffffffffff ffffffffffff
+ffffffffffff ffffffffffff
+ffffffffffff ffffffffffff
+ffffffffffff ffffffffffff
+ffffffffffff ffffffffffff
+ffffffffffff ffffffffffff
+ffffffffffff ffffffffffff
+ffffffffffff ffffffffffff
+ffffffffffff ffffffffffff
+ffffffffffff ffffffffffff
+ffffffffffff ffffffffffff
+""")
+
+HWORLD_VIP_KEYS = _pairs("""\
+000000000000 ffffffffffff
+543071543071 5f01015f0101
+ffffffffffff ffffffffffff
+ffffffffffff ffffffffffff
+ffffffffffff ffffffffffff
+ffffffffffff 200510241234
+ffffffffffff 200510241234
+ffffffffffff 200510241234
+ffffffffffff 200510241234
+ffffffffffff 200510241234
+ffffffffffff 200510241234
+ffffffffffff 200510241234
+ffffffffffff 200510241234
+ffffffffffff ffffffffffff
+ffffffffffff ffffffffffff
+ffffffffffff ffffffffffff
+""")
