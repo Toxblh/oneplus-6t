@@ -90,7 +90,7 @@ def main():
     gi.require_version("GLibUnix", "2.0")
     from gi.repository import Gio, GLib, GLibUnix
     loop, logic, timer = GLib.MainLoop(), Logic(), [0]
-    failed = []
+    failed, heard = [], [False]
     now = time.monotonic
     s = see.See()
     uid = (s.lookup(["rgb"]).get("rgb") or [None])[0]
@@ -143,7 +143,17 @@ def main():
         if on != logic.on:
             logic.on = on
             s.request(uid, ON_CHANGE if on else DISABLE)
+            heard[0] = False
+            if on:
+                GLib.timeout_add_seconds(2, ask_again, [3])
             kick()
+
+    def ask_again(left):    # the SLPI answers at once with the current value, but loses some requests
+        if heard[0] or not logic.on or not left[0]:
+            return False
+        left[0] -= 1
+        s.request(uid, ON_CHANGE)
+        return True
 
     def on_sensor(*_):
         try:
@@ -154,6 +164,7 @@ def main():
             return False
         for u, mid, _, payload in events:
             if u == uid and mid == 1025:
+                heard[0] = True
                 want = target(see.floats(see.parse(payload)), backlight())
                 if want and logic.on:
                     logic.want = want

@@ -33,6 +33,7 @@ class Op6tTruetone(Tuner.Addin):
     def do_activate(self):
         group = Tuner.Group(id="op6t-truetone", title="True Tone")
         group.add(Switch(id="op6t-truetone-switch"))
-        page = Tuner.Page(id="appearance")
+        # Tuner keeps the title and icon of whichever plugin came first: the same as in mobile-tweaks
+        page = Tuner.Page(id="appearance", title="Внешний вид", icon_name="brush-monitor-symbolic")
         page.add_group(group)
         self.add_page(page)
