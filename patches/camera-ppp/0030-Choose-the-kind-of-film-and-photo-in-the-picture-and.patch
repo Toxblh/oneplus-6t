@@ -1,0 +1,450 @@
+From 5167bd9b12a3655132aa3bc056bd508fe527d996 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Thu, 24 Dec 2026 11:51:08 +0000
+Subject: [PATCH] Choose the kind of film and photo in the picture, and the
+ zoom ruler while filming
+
+A pill at the top shows what is in use, a tap opens the rest: 1080p 30, 1080p 60
+and 4K 30 on the main camera, for photos Auto (a night shot by itself in the dark)
+or Fast (never). The choice is kept. Zoom chips and the ruler appear in video where
+the engine zooms films, and click at every whole number.
+---
+ data/style.css      |  5 +++
+ docs/ux-research.md |  3 +-
+ src/camera.c        |  8 +++--
+ src/camera.h        |  4 +--
+ src/dial.vala       |  6 ++--
+ src/ppp.vapi        |  8 ++++-
+ src/settings.vala   |  8 ++++-
+ src/window.vala     | 87 +++++++++++++++++++++++++++++++++++++++++----
+ tools/film.c        |  5 ++-
+ tools/shots.c       |  4 +--
+ tools/ui-fake.c     |  7 +++-
+ 11 files changed, 124 insertions(+), 21 deletions(-)
+
+diff --git a/data/style.css b/data/style.css
+index d1b12a5..31d4c59 100644
+--- a/data/style.css
++++ b/data/style.css
+@@ -14,6 +14,11 @@ window.camera, window.camera .viewfinder { background: #000; color: #fff; }
+ .modes button:checked > label { background: rgba(255,255,255,.18); }
+ .landscape .modes { padding: 0 2px; }
+ 
++.kinds button { min-height: 44px; min-width: 44px; padding: 0 2px; border-radius: 0; background: none; box-shadow: none; color: #fff; font-size: 13px; font-weight: 600; font-feature-settings: "tnum"; }
++.kinds button > label { padding: 5px 12px; border-radius: 999px; background: rgba(50,50,50,.72); }
++.kinds button.on > label { background: #ffd95a; color: #000; }
++.kinds button:disabled { filter: none; }
++
+ .controls { padding: 2px 32px 4px; }
+ .about { padding: 0 16px 10px; font-size: 12px; font-feature-settings: "tnum"; color: rgba(255,255,255,.62); }
+ .landscape .controls { padding: 12px 14px 12px 6px; }
+diff --git a/docs/ux-research.md b/docs/ux-research.md
+index 2c39736..3f175e0 100644
+--- a/docs/ux-research.md
++++ b/docs/ux-research.md
+@@ -15,6 +15,7 @@ Tools: `tools/ui-shots.sh` draws the interface on a computer around a camera tha
+ | Double tap | 1× ↔ 2× with the glide. | Pixel's "double-tap action: zoom". Costs nothing; the first tap still focuses. |
+ | Zoom from the shutter | Not taken. | Samsung and Apple use a drag off the shutter for bursts or locked recording, not zoom; with the ruler one thumb-width away it adds nothing but accidents. |
+ | Lying on its side | The screen rotates (phosh): shutter column on the right, zoom chips and ruler upright on the right edge of the picture next to it (more = up), modes and quick settings on the far side. The screen does not rotate (rotation lock): the layout stays, icons, numbers and the thumbnail turn on the spot. | On iPhone and Pixel nothing moves in landscape, glyphs rotate in place, so the thumb of the hand at the shutter end finds everything where it was. With a rotating shell the same result needs the mirror-free relayout: whichever way the phone is turned, the shutter is under the right thumb. Modes went to the far side because the zoom is used far more often and a swipe over the picture changes modes anyway. |
++| Kind of film or photo | A pill at the top of the picture with the one in use; a tap opens the rest for 4 s. Only kinds that keep up; not while a film is written. | iPhone: resolution and rate at the top in video, a tap changes them. |
+ | Modes | Five words, all visible, 44 px tall targets; swipe over the picture. | iOS 26 hides all but Photo and Video behind a swipe and is criticised for exactly that ("invisible by default"). |
+ | Quick settings | Top bar (left column when lying): torch, timer (off/3/10 s), brightness, grid, settings. Everything else in the settings page: details, RAW, volume keys, stabilisation level, calibration. | Samsung: a quick row of flash, timer, ratio, exposure with the full settings behind a gear. iOS 26 moved these into a menu and reviewers miss them. Stabilisation level left the picture: it is chosen once and it covered the lower third of the film. |
+ | Brightness | A button opens the same ruler as zoom, −2…+2, stops at whole steps. A second tap on the button: back to 0. The sun beside the focus ring still works. A tap on a new spot resets it, as before. | iOS 26 "Exposure" and Pixel's brightness slider are one tap away; the sun alone needs a tap first and is hard to find. |
+@@ -82,7 +83,7 @@ The film is a window of the ISP canvas (`sw × sh`: rear 2048×1518 from the 210
+ - `video.c` metering (`hist` over the whole canvas) should look at the window when `z > 1.5`, or a bright sky outside the film sets the exposure.
+ - Sharpness: at standard level the window is 1843 px wide, already below 1920. 2× is 922 px drawn to 1920: soft, like
+   any digital zoom without the photo path's super-resolution. Beyond 2× the full-size sensor mode with an ISP crop would be the real answer, and that is not cheap.
+-- Interface: set `VIDEO_ZOOM = true` in window.vala; chips and ruler appear in video.
++- Interface: chips and ruler appear in video where `ppp_films()` is above 0 (OnePlus 6T, its films from RAW zoom already); let it tell so here as well.
+ 
+ ## Sources
+ 
+diff --git a/src/camera.c b/src/camera.c
+index 57176c1..c5d8d7a 100644
+--- a/src/camera.c
++++ b/src/camera.c
+@@ -51,8 +51,9 @@ static const Film FILMS[] = {
+ 	{ "1080p 240", F519(ppp_imx519_240, 1920, 1080, 0, 12, .0464f, .1876f, .9536f, .8124f), 1920, 1080, 240, 8, 100000000 },
+ 	{ "720p 480", F519(ppp_imx519_480, 1288, 726, 4, 10, .0464f, .1876f, .9536f, .8124f), 1280, 720, 480, 16, 100000000 },
+ };
++#define FILMS_GOOD 3             /* the first ones keep up (4K 30 loses up to 4 pictures of 180 in the dark); the rest lose far more and are for tools/film.c */
+ static int film_kind;
+-int ppp_films(int which) { return !is_op6t() ? 0 : which ? 1 : (int) G_N_ELEMENTS(FILMS); }
++int ppp_films(int which) { return !is_op6t() ? 0 : which ? 1 : FILMS_GOOD; }
+ const char *ppp_film_name(int kind) { return FILMS[CLAMP(kind, 0, (int) G_N_ELEMENTS(FILMS) - 1)].name; }
+ void ppp_film_choose(int kind) { film_kind = CLAMP(kind, 0, (int) G_N_ELEMENTS(FILMS) - 1); }
+ int ppp_cameras(void) { return is_op6t() ? 3 : 2; }
+@@ -691,6 +692,7 @@ static gpointer astro_run(gpointer p)
+ }
+ void ppp_camera_shoot(PppCamera *c, const char *path, int orient, PppMode mode, gboolean raw, PppDone done, gpointer data)
+ {
++	const gboolean fast = mode == PPP_MODE_FAST; if (fast) mode = PPP_MODE_PHOTO;
+ 	Shot *s = g_new0(Shot, 1); s->m = c->m; s->plain = c->plain; s->path = g_strdup(path); s->orient = orient; s->raw = raw; s->done = done; s->data = data; s->t0 = g_get_monotonic_time(); g_atomic_int_inc(&pending);
+ 	g_mutex_lock(&c->lock); s->rg = c->rg; s->bg = c->bg; s->ev = c->ev; s->zoom = c->zoom;
+ 	if (mode == PPP_MODE_PHOTO && c->want && (!c->want->fixed || c->want->nlong) && !c->failure) { /* a second tap while the first burst is still coming in: next in line */
+@@ -701,7 +703,7 @@ void ppp_camera_shoot(PppCamera *c, const char *path, int orient, PppMode mode,
+ 	if (c->video || c->failure || c->want || !c->nheld) { s->error = g_strdup(c->failure ? c->failure : "Камера ещё занята предыдущим снимком"); g_mutex_unlock(&c->lock); g_idle_add(finished, s); return; }
+ 	/* In the dark an ordinary photo is taken the night way: a second or two of light instead of a quarter. Nothing else, no
+ 	 * filter and no network, came close on the yard at night. Not for the front camera (faces move) and not for zoom. */
+-	if (mode == PPP_MODE_PHOTO && !c->m->front && s->zoom < 1.95 && c->tev > 150000 && !g_getenv("PPP_BRACKET")) { mode = PPP_MODE_NIGHT; g_message("dark: taken as a night photo"); }
++	if (mode == PPP_MODE_PHOTO && !fast && !c->m->front && s->zoom < 1.95 && c->tev > 150000 && !g_getenv("PPP_BRACKET")) { mode = PPP_MODE_NIGHT; g_message("dark: taken as a night photo"); }
+ 	s->mb = mode == PPP_MODE_ASTRO ? 220 : (mode == PPP_MODE_PHOTO ? s->zoom >= 1.95 ? HOLD : BURST : 20) * ((c->m->eng->w * c->m->eng->h) >> 19);
+ 	if (g_atomic_int_add(&pending_mb, s->mb) + s->mb > 1300) { s->error = g_strdup("Очередь снимков полна, подождите немного"); g_mutex_unlock(&c->lock); g_idle_add(finished, s); return; }
+ 	/* stars need a dark sky: a lit yard comes out better as a tripod shot */
+@@ -734,7 +736,7 @@ void ppp_camera_shoot(PppCamera *c, const char *path, int orient, PppMode mode,
+ 	c->nheld = keep; c->nfrozen = s->n; s->parts = 1;
+ 	/* Deep shadows get two frames of up to four times the light, right after the burst; no longer than the hand allows. */
+ 	int dim = 0; for (int i = 0; i < TILES; i++) dim += c->tile[i] < 10; const char *force = g_getenv("PPP_BRACKET"); const float longer = force ? 4 * s->us : MIN(4 * s->us, c->tmax);
+-	if (c->m->camss && !c->m->front && s->zoom < 1.95 && longer >= 2 * s->us && (force || dim > TILES / 12)) {
++	if (c->m->camss && !fast && !c->m->front && s->zoom < 1.95 && longer >= 2 * s->us && (force || dim > TILES / 12)) {
+ 		s->nlong = 2; s->ratio = longer / s->us; s->target = s->n + s->nlong; s->fixed = TRUE; s->parts = 2; c->saved_us = c->tus; c->saved_gain = c->tgain; ppp_expose(c, longer, s->gain); c->want = s; c->wskip = 0;
+ 	}
+ 	g_mutex_unlock(&c->lock); g_thread_unref(g_thread_new("copy", copy_run, k));
+diff --git a/src/camera.h b/src/camera.h
+index 5b3dcd8..141a562 100644
+--- a/src/camera.h
++++ b/src/camera.h
+@@ -4,7 +4,7 @@
+ #include <glib.h>
+ typedef struct _PppCamera PppCamera;
+ typedef enum { PPP_FOCUS_IDLE, PPP_FOCUS_SEEKING, PPP_FOCUS_LOCKED, PPP_FOCUS_FAILED } PppFocus;
+-typedef enum { PPP_MODE_PHOTO, PPP_MODE_NIGHT, PPP_MODE_TRIPOD, PPP_MODE_ASTRO } PppMode;
++typedef enum { PPP_MODE_PHOTO, PPP_MODE_NIGHT, PPP_MODE_TRIPOD, PPP_MODE_ASTRO, PPP_MODE_FAST /* a photo that never turns into a night shot and takes no long frames */ } PppMode;
+ typedef void (*PppDone)(const char *path, const char *error, double seconds, int used, gpointer data);
+ 
+ /* small RGB picture right after the shutter, long before the photo is ready */
+@@ -13,7 +13,7 @@ typedef void (*PppQuick)(GBytes *rgb, int w, int h, int orientation, gpointer da
+ PppCamera *ppp_camera_new(int which, gboolean video, GError **error);   /* 0 rear, 1 front, 2 second rear (OnePlus 6T) */
+ int ppp_cameras(void);
+ const char *ppp_about(int which);                     /* name and data of a camera, a line for the eye */
+-int ppp_films(int which);                             /* kinds of film this camera can take; 0: no choice */
++int ppp_films(int which);                             /* kinds of film this camera can take; 0: one, and it ignores zoom */
+ const char *ppp_film_name(int kind);
+ void ppp_film_choose(int kind);                       /* for the next ppp_camera_new */
+ void ppp_camera_set_quick(PppCamera *c, PppQuick fn, gpointer data);
+diff --git a/src/dial.vala b/src/dial.vala
+index 20dce1b..9cc83c4 100644
+--- a/src/dial.vala
++++ b/src/dial.vala
+@@ -231,10 +231,12 @@ public class CameraPpp.Dial : Gtk.DrawingArea {
+ 		var k = stop_near (p, CATCH);
+ 		if (k >= 0)
+ 			p = place (stops[k]);
+-		if (k >= 0 && k != caught)
++		var v = amount (p);
++		/* whole numbers between the stops, and stops the finger flew over, click as well */
++		if (k >= 0 ? k != caught : caught < 0 && Math.floor (v) != Math.floor (value))
+ 			click ();
+ 		caught = k;
+-		put (amount (p));
++		put (v);
+ 	}
+ 
+ 	private void on_end (double dx, double dy) {
+diff --git a/src/ppp.vapi b/src/ppp.vapi
+index 786d7ef..c9be59e 100644
+--- a/src/ppp.vapi
++++ b/src/ppp.vapi
+@@ -3,7 +3,7 @@ namespace Ppp {
+ 	[CCode (cname = "PppFocus", cprefix = "PPP_FOCUS_", has_type_id = false)]
+ 	public enum Focus { IDLE, SEEKING, LOCKED, FAILED }
+ 	[CCode (cname = "PppMode", cprefix = "PPP_MODE_", has_type_id = false)]
+-	public enum Mode { PHOTO, NIGHT, TRIPOD, ASTRO }
++	public enum Mode { PHOTO, NIGHT, TRIPOD, ASTRO, FAST }
+ 	[CCode (cname = "PppDone", has_target = true, instance_pos = -1)]
+ 	public delegate void Done (string path, string? error, double seconds, int used);
+ 	[CCode (cname = "PppQuick", has_target = true, instance_pos = -1)]
+@@ -12,6 +12,12 @@ namespace Ppp {
+ 	public int cameras ();
+ 	[CCode (cname = "ppp_about")]
+ 	public unowned string about (int which);
++	[CCode (cname = "ppp_films")]
++	public int films (int which);
++	[CCode (cname = "ppp_film_name")]
++	public unowned string film_name (int kind);
++	[CCode (cname = "ppp_film_choose")]
++	public void film_choose (int kind);
+ 	[CCode (cname = "ppp_get_pending")]
+ 	public int pending ();
+ 	[Compact]
+diff --git a/src/settings.vala b/src/settings.vala
+index 7dd3f26..e5521cc 100644
+--- a/src/settings.vala
++++ b/src/settings.vala
+@@ -6,6 +6,8 @@ public class CameraPpp.Settings : Object {
+ 	public int timer { get; set; }
+ 	public int steadiness { get; set; default = 1; }
+ 	public bool volume_keys { get; set; }
++	public int film { get; set; }              /* see Ppp.film_name */
++	public bool fast { get; set; }             /* photos: no night shot by itself in the dark */
+ 
+ 	private string path = Path.build_filename (Environment.get_user_config_dir (), "camera-ppp.ini");
+ 
+@@ -18,7 +20,9 @@ public class CameraPpp.Settings : Object {
+ 			details = f.get_boolean ("camera", "details");
+ 			timer = f.get_integer ("camera", "timer").clamp (0, 2);
+ 			steadiness = f.get_integer ("camera", "steadiness").clamp (0, 2);
+-			volume_keys = f.get_boolean ("camera", "volume-keys"); /* new keys last: an older file ends the reading here */
++			volume_keys = f.get_boolean ("camera", "volume-keys");
++			film = f.get_integer ("camera", "film").clamp (0, 9);
++			fast = f.get_boolean ("camera", "fast"); /* new keys last: an older file ends the reading here */
+ 		} catch (Error e) {
+ 			/* first start */
+ 		}
+@@ -37,6 +41,8 @@ public class CameraPpp.Settings : Object {
+ 		f.set_integer ("camera", "timer", timer);
+ 		f.set_integer ("camera", "steadiness", steadiness);
+ 		f.set_boolean ("camera", "volume-keys", volume_keys);
++		f.set_integer ("camera", "film", film);
++		f.set_boolean ("camera", "fast", fast);
+ 		try {
+ 			DirUtils.create_with_parents (Environment.get_user_config_dir (), 0700);
+ 			f.save_to_file (path);
+diff --git a/src/window.vala b/src/window.vala
+index b4ad58b..fb737c5 100644
+--- a/src/window.vala
++++ b/src/window.vala
+@@ -22,8 +22,6 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 	/* long shots speak the same way everywhere: what to expect when the mode is chosen, what to do while it lasts */
+ 	private const string[] ABOUT = { "", "", "Ночь: 2–3 с, держите ровно", "Штатив: 3–4 с на опоре", "Звёзды: около минуты на опоре" };
+ 	private const string[] HINTS = { "", "Темно, держите ровно", "Держите ровно", "Не трогайте телефон", "Не трогайте телефон" };
+-	/* the film ignores zoom until video.c narrows its window: see docs/ux-research.md */
+-	private const bool VIDEO_ZOOM = false;
+ 
+ 	private Ppp.Camera? camera;
+ 	private Settings settings = new Settings ();
+@@ -32,6 +30,9 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 	private Gtk.Box page;
+ 	private Gtk.Box tools;
+ 	private Gtk.Box modes;
++	private Gtk.Box kinds;   /* the kind of film or photo, at the top of the picture */
++	private bool kinds_open;
++	private uint kinds_close;
+ 	private Gtk.ToggleButton[] mode_buttons = {};
+ 	private Dial zoom;
+ 	private Dial bright;
+@@ -154,7 +155,7 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 		held.append (new Gtk.Label ("Фокус и экспозиция"));
+ 		hint = new Gtk.Label ("") { halign = CENTER, visible = false };
+ 		hint.add_css_class ("hint");
+-		var notes = new Gtk.Box (VERTICAL, 6) { halign = CENTER, valign = START, margin_top = 10, can_target = false };
++		var notes = new Gtk.Box (VERTICAL, 6) { halign = CENTER, valign = START, margin_top = 52, can_target = false };
+ 		notes.append (details);
+ 		notes.append (held);
+ 		notes.append (hint);
+@@ -184,6 +185,10 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 		stack = new Gtk.Stack () { vexpand = true, hexpand = true };
+ 		stack.add_named (frame, "view");
+ 		stack.add_named (problem, "problem");
++		kinds = new Gtk.Box (HORIZONTAL, 0) { halign = CENTER, valign = START, margin_top = 4 };
++		kinds.add_css_class ("kinds");
++		var top = new Gtk.Overlay () { child = stack };
++		top.add_overlay (kinds);
+ 
+ 		/* what is changed between shots, one tap away; the rest lives in the settings */
+ 		torch = new Gtk.ToggleButton () { tooltip_text = "Подсветка" };
+@@ -268,7 +273,7 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 
+ 		page = new Gtk.Box (VERTICAL, 0);
+ 		page.append (tools);
+-		page.append (stack);
++		page.append (top);
+ 		page.append (modes);
+ 		page.append (controls);
+ 		about = new Gtk.Label (Ppp.about (which)) { ellipsize = END };
+@@ -336,6 +341,16 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 		a = new SimpleAction ("mode", VariantType.INT32);
+ 		a.activate.connect ((v) => select_mode (v.get_int32 ().clamp (0, MODES.length - 1)));
+ 		add_action (a);
++		/* as two taps on the pill at the top */
++		a = new SimpleAction ("kind", VariantType.INT32);
++		a.activate.connect ((v) => {
++			if (!kinds.sensitive)
++				return;
++			show_kinds (true);
++			if (v.get_int32 () >= 0)
++				choose_kind (v.get_int32 ());
++		});
++		add_action (a);
+ 		a = new SimpleAction ("zoom", VariantType.DOUBLE);
+ 		a.activate.connect ((v) => view.set_zoom (v.get_double ()));
+ 		add_action (a);
+@@ -469,7 +484,7 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 		tools.orientation = modes.orientation = controls.orientation = across;
+ 		/* On its side the right thumb has the shutter, and the zoom on the edge of the picture right
+ 		 * beside it. Modes go to the far side: a swipe over the picture changes them as well. */
+-		page.reorder_child_after (modes, landscape ? (Gtk.Widget) tools : stack);
++		page.reorder_child_after (modes, landscape ? (Gtk.Widget) tools : stack.parent);
+ 		place_dials ();
+ 		upright ();
+ 		if (landscape)
+@@ -494,7 +509,7 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 
+ 	/* one ruler at a time under the thumb */
+ 	private void show_dials () {
+-		zoom.visible = (mode != VIDEO || VIDEO_ZOOM) && !bright.open;
++		zoom.visible = (mode != VIDEO || Ppp.films (which) > 0) && !bright.open;
+ 	}
+ 
+ 	/* The screen did not turn with the phone (rotation is locked): the layout stays, the icons and
+@@ -538,6 +553,60 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 			mode_buttons[i].active = i == m;
+ 		if (pipeline)
+ 			restart ();
++		else
++			show_kinds ();
++	}
++
++	/* One pill with the kind in use; a tap opens the others beside it, as on other phones. */
++	private void show_kinds (bool open = false) {
++		if (kinds_close != 0)
++			Source.remove (kinds_close);
++		kinds_close = 0;
++		kinds_open = open;
++		string[] names = {};
++		if (mode == VIDEO)
++			for (int i = 0; i < Ppp.films (which); i++)
++				names += Ppp.film_name (i);
++		else if (mode == PHOTO && !front)
++			names = { "Авто", "Быстро" };
++		Gtk.Widget? old;
++		while ((old = kinds.get_first_child ()) != null)
++			kinds.remove (old);
++		var on = mode == VIDEO ? settings.film.clamp (0, int.max (names.length - 1, 0)) : (int) settings.fast;
++		var free = names.length > 1 && !(camera != null && camera.get_recorded () >= 0); /* not while a film is being written */
++		for (int i = 0; i < names.length; i++) {
++			var n = i;
++			var b = new Gtk.Button.with_label (open || !free ? names[i] : names[i] + " ▾") { visible = open || i == on };
++			b.child.valign = CENTER;
++			if (open && i == on)
++				b.add_css_class ("on");
++			b.clicked.connect (() => choose_kind (n));
++			kinds.append (b);
++		}
++		kinds.visible = names.length > 0;
++		kinds.sensitive = free;
++		if (open)
++			kinds_close = Timeout.add_seconds (4, () => {
++				kinds_close = 0;
++				show_kinds ();
++				return Source.REMOVE;
++			});
++	}
++
++	private void choose_kind (int n) {
++		buzz ();
++		if (!kinds_open) {
++			show_kinds (true);
++			return;
++		}
++		if (mode == VIDEO && n != settings.film) {
++			settings.film = n;
++			restart ();
++		} else if (mode == PHOTO) {
++			settings.fast = n == 1;
++			say (n == 1 ? "Быстро: и в темноте без долгой выдержки" : "Авто: в темноте ночной снимок, 2–3 с", 3);
++		}
++		show_kinds ();
+ 	}
+ 
+ 	/* photo and video use the sensor in different ways */
+@@ -637,6 +706,8 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 	private void start () {
+ 		if (camera != null)
+ 			return;
++		show_kinds ();
++		Ppp.film_choose (settings.film.clamp (0, int.max (Ppp.films (which) - 1, 0)));
+ 		try {
+ 			camera = new Ppp.Camera (which, mode == VIDEO);
+ 			camera.set_quick (show_quick);
+@@ -804,7 +875,7 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 		var slow = mode != PHOTO;
+ 		if (slow && slow_shots++ == 0)
+ 			slow_awake = application.inhibit (this, Gtk.ApplicationInhibitFlags.IDLE, "Идёт съёмка");
+-		camera.shoot (path, exif_orientation (), (Ppp.Mode) (mode - PHOTO), settings.raw, (p, error, seconds, used) => {
++		camera.shoot (path, exif_orientation (), mode == PHOTO && settings.fast ? Ppp.Mode.FAST : (Ppp.Mode) (mode - PHOTO), settings.raw, (p, error, seconds, used) => {
+ 			if (slow && --slow_shots == 0 && slow_awake != 0) {
+ 				application.uninhibit (slow_awake);
+ 				slow_awake = 0;
+@@ -831,6 +902,7 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 					video_done (p);
+ 			});
+ 			details.visible = settings.details;
++			show_kinds ();
+ 			return;
+ 		}
+ 		var dir = Path.build_filename (Environment.get_user_special_dir (UserDirectory.VIDEOS) ?? Environment.get_home_dir (), "Camera-PPP");
+@@ -845,6 +917,7 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 		awake = application.inhibit (this, Gtk.ApplicationInhibitFlags.IDLE, "Идёт запись видео");
+ 		shutter.add_css_class ("recording");
+ 		modes.sensitive = flip.sensitive = false;
++		show_kinds ();
+ 	}
+ 
+ 	private void video_done (string path) {
+diff --git a/tools/film.c b/tools/film.c
+index 5a761a4..ff6b38b 100644
+--- a/tools/film.c
++++ b/tools/film.c
+@@ -1,13 +1,16 @@
+-/* A film without the window: film OUT.mp4 [SECONDS [CAMERA [KIND [EXIF TURN]]]] */
++/* A film without the window: film OUT.mp4 [SECONDS [CAMERA [KIND [EXIF TURN]]]]; ZOOM=8: to 8x and back meanwhile, as the ruler does */
+ #include "../src/camera.h"
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <math.h>
+ static GMainLoop *loop; static PppCamera *c;
+ static void done(const char *p, const char *e, double s, int n, gpointer d) { printf("%s %s, %d frames, %.1f s\n", p, e ? e : "ok", n, s); g_main_loop_quit(loop); }
+ static gboolean stop(gpointer d) { ppp_camera_stop_recording(c, done, NULL); return FALSE; }
++static gboolean slide(gpointer d) { static double t; ppp_camera_set_zoom(c, pow(atof(d), .5 - .5 * cos(t += .016 * 1.5))); return TRUE; }
+ int main(int argc, char **argv)
+ {
+ 	GError *e = NULL; loop = g_main_loop_new(NULL, FALSE); if (argc > 4) ppp_film_choose(atoi(argv[4])); if (!(c = ppp_camera_new(argc > 3 ? atoi(argv[3]) : 0, TRUE, &e))) { puts(e->message); return 1; }
+ 	g_usleep(3000000); puts(ppp_camera_describe(c)); if (!ppp_camera_record(c, argv[1], argc > 5 ? atoi(argv[5]) : 1, &e)) { puts(e->message); return 1; }
++	if (g_getenv("ZOOM")) g_timeout_add(16, slide, (gpointer) g_getenv("ZOOM"));
+ 	g_timeout_add(1000 * (argc > 2 ? atoi(argv[2]) : 6), stop, NULL); g_main_loop_run(loop); puts(ppp_camera_describe(c)); ppp_camera_free(c); return 0;
+ }
+diff --git a/tools/shots.c b/tools/shots.c
+index 3e89b91..dee5e62 100644
+--- a/tools/shots.c
++++ b/tools/shots.c
+@@ -1,9 +1,9 @@
+-/* One photo with each camera, without the window: shots DIR [CAMERA] */
++/* One photo with each camera, without the window: shots DIR [CAMERA]; FAST=1: no night shot by itself */
+ #include "../src/camera.h"
+ #include <stdio.h>
+ #include <stdlib.h>
+ static GMainLoop *loop; static void done(const char *p, const char *e, double s, int n, gpointer d) { printf("%s %s, %d frames, %.1f s\n", p, e ? e : "ok", n, s); g_main_loop_quit(loop); }
+ int main(int argc, char **argv)
+ {
+-	loop = g_main_loop_new(NULL, FALSE); const char *name[3] = { "rear", "front", "rear2" }; for (int k = 0; k < ppp_cameras(); k++) { if (argc > 2 && atoi(argv[2]) != k) continue; GError *e = NULL; PppCamera *c = ppp_camera_new(k, FALSE, &e); if (!c) { puts(e->message); return 1; } if (g_getenv("TAP")) { double x, y; sscanf(g_getenv("TAP"), "%lf,%lf", &x, &y); g_usleep(1000000); ppp_camera_focus_at(c, x, y); } /* metering on that spot */ if (g_getenv("ZOOM")) ppp_camera_set_zoom(c, atof(g_getenv("ZOOM"))); g_usleep(3500000); puts(ppp_camera_describe(c)); g_autofree char *p = g_strdup_printf("%s/%s.jpg", argv[1], name[k]); ppp_camera_shoot(c, p, 1, PPP_MODE_PHOTO, g_getenv("PPP_RAW") != NULL, done, NULL); g_main_loop_run(loop); ppp_camera_free(c); } return 0;
++	loop = g_main_loop_new(NULL, FALSE); const char *name[3] = { "rear", "front", "rear2" }; for (int k = 0; k < ppp_cameras(); k++) { if (argc > 2 && atoi(argv[2]) != k) continue; GError *e = NULL; PppCamera *c = ppp_camera_new(k, FALSE, &e); if (!c) { puts(e->message); return 1; } if (g_getenv("TAP")) { double x, y; sscanf(g_getenv("TAP"), "%lf,%lf", &x, &y); g_usleep(1000000); ppp_camera_focus_at(c, x, y); } /* metering on that spot */ if (g_getenv("ZOOM")) ppp_camera_set_zoom(c, atof(g_getenv("ZOOM"))); g_usleep(3500000); puts(ppp_camera_describe(c)); g_autofree char *p = g_strdup_printf("%s/%s.jpg", argv[1], name[k]); ppp_camera_shoot(c, p, 1, g_getenv("FAST") ? PPP_MODE_FAST : PPP_MODE_PHOTO, g_getenv("PPP_RAW") != NULL, done, NULL); g_main_loop_run(loop); ppp_camera_free(c); } return 0;
+ }
+diff --git a/tools/ui-fake.c b/tools/ui-fake.c
+index b46c9e0..ef12083 100644
+--- a/tools/ui-fake.c
++++ b/tools/ui-fake.c
+@@ -32,7 +32,7 @@ static gboolean picture(int w, int h, double z)
+ }
+ gboolean ppp_camera_render(PppCamera *c, int w, int h, GError **error)
+ {
+-	(void) error; float k = exp2(c->ev) * (c->video ? .9f : 1); double z = c->video ? 1 : c->zoom; if (picture(w, h, z)) return TRUE; glViewport(0, 0, w, h); glDisable(GL_SCISSOR_TEST); glClearColor(.33f * k, .42f * k, .5f * k, 1); glClear(GL_COLOR_BUFFER_BIT); glEnable(GL_SCISSOR_TEST);
++	(void) error; float k = exp2(c->ev) * (c->video ? .9f : 1); double z = c->zoom; if (picture(w, h, z)) return TRUE; glViewport(0, 0, w, h); glDisable(GL_SCISSOR_TEST); glClearColor(.33f * k, .42f * k, .5f * k, 1); glClear(GL_COLOR_BUFFER_BIT); glEnable(GL_SCISSOR_TEST);
+ 	box(w, h, z, 0, -.9, .65, .2f * k, .3f * k, .22f * k);                                /* ground */
+ 	for (int i = -3; i <= 3; i++) box(w, h, z, i * .22, -.12 + .03 * (i & 1), .07, (.5f + .1f * i) * k, .45f * k, (.55f - .1f * i) * k);
+ 	box(w, h, z, 0, .02, .1, .95f * k, .8f * k, .55f * k); box(w, h, z, 0, .02, .035, .15f * k, .15f * k, .2f * k);   /* the subject, in the middle */
+@@ -54,6 +54,11 @@ void ppp_camera_shoot(PppCamera *c, const char *path, int orientation, PppMode m
+ }
+ void ppp_camera_calibrate(PppCamera *c, PppDone done, gpointer data) { g_free(c->path); c->path = g_strdup("готово"); c->done = done; c->data = data; c->took = 3; c->shot = g_get_monotonic_time(); }
+ int ppp_get_pending(void) { return 0; }
++int ppp_cameras(void) { return 3; }
++const char *ppp_about(int which) { return which == 1 ? "Фронтальная" : which ? "Вторая" : "Основная"; }
++int ppp_films(int which) { return which ? 1 : 3; }
++const char *ppp_film_name(int kind) { return (const char *[]) { "1080p 30", "1080p 60", "4K 30" }[kind]; }
++void ppp_film_choose(int kind) { (void) kind; }
+ gboolean ppp_camera_record(PppCamera *c, const char *path, int orientation, GError **error) { (void) orientation; (void) error; g_free(c->path); c->path = g_strdup(path); c->rec = g_get_monotonic_time(); return TRUE; }
+ void ppp_camera_stop_recording(PppCamera *c, PppDone done, gpointer data) { c->rec = -1; c->done = done; c->data = data; g_idle_add(finish, c); }
+ void ppp_camera_set_steadiness(PppCamera *c, int level) { (void) c; (void) level; }
+-- 
+2.50.1
+
