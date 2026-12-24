@@ -51,3 +51,5 @@ Chromium на phosh падал при открытии окна, если пер
 - Через протокол DevTools (`Emulation.setDeviceMetricsOverride` с `mobile: true` и нулевыми размерами, `setTouchEmulationEnabled`,
   `setUserAgentOverride` с `userAgentMetadata`) всё как на Android: `?1`, `Android`, `pointer: coarse`, страница без `viewport` шириной 980.
 - Путь внедрения: расширение с `chrome.debugger`, полосу предупреждения убирает `--silent-debugger-extension-api`. Не проверено.
+- Интерфейс самого Chromium (вкладки, адрес, меню) мобильным не делается: на Android он отдельный, на Java. На виртуальном экране 412 px обычное окно
+  не сжимается уже 500 px, меню «три точки» уходит за край. `--top-chrome-touch-ui=enabled` только укрупняет кнопки, `VerticalTabs` ничего не изменил.
