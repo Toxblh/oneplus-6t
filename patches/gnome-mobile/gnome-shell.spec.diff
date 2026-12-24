@@ -5,24 +5,26 @@
  Name: gnome-shell
  Version: %ver_major.2
 -Release: alt1%beta
-+Release: alt1.op6t1%beta
++Release: alt1.op6t2%beta
  
  Summary: Window management and application launching for GNOME
  Group: Graphical desktop/GNOME
-@@ -248,6 +248,8 @@
+@@ -248,6 +248,10 @@
  
  %install
  %meson_install
++# the phone layout lives in the theme: refuse a build that took the CSS of the plain release
++gresource extract %buildroot%_datadir/%name/%name-theme.gresource /org/gnome/shell/theme/%name-dark.css | grep -q xsmall
 +# affects phosh too (its desktop list ends with GNOME) and needs a patched gnome-settings-daemon
 +rm -f %buildroot%_datadir/glib-2.0/schemas/10_org.gnome.shell.mobile.gschema.override
  %find_lang %name
  
  %check
-@@ -333,6 +335,9 @@
+@@ -333,6 +337,9 @@
  }
  
  %changelog
-+* Thu Dec 24 2026 toxblh <toxblh@altlinux.org> 51.2-alt1.op6t1
++* Thu Dec 24 2026 toxblh <toxblh@altlinux.org> 51.2-alt1.op6t2
 +- GNOME Mobile 51.2.mobile.20 sources over the 51.2 release
 +
  * Wed Dec 02 2026 Yuri N. Sedunov <aris@altlinux.org> 51.2-alt1

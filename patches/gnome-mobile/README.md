@@ -4,11 +4,12 @@
 
 | | |
 |---|---|
-| `mutter.spec.diff`, `gnome-shell.spec.diff` | изменения spec из Sisyphus; версия `alt1.op6t1` |
+| `mutter.spec.diff`, `gnome-shell.spec.diff` | изменения spec из Sisyphus; mutter `alt1.op6t1`, gnome-shell `alt1.op6t2` |
 | `20_op6t-gnome.gschema.override` | `/usr/share/glib-2.0/schemas/`, затем `glib-compile-schemas`: кнопка питания не усыпляет телефон |
 
 **Исходники.** Архив выпуска 51.2 из src.rpm, поверх него файлы тега (`rsync -a --exclude=.git`), упаковано под прежним именем `*-51.2.tar.xz`.
-Так остаются подпроекты (gvc, libshew), которых нет в git. Сначала собрать и поставить mutter, потом gnome-shell: он требует ровно ту же мобильную версию.
+Так остаются подпроекты (gvc, libshew), которых нет в git.
+**Удалить из архива выпуска `data/theme/gnome-shell-*.css`:** meson берёт готовый CSS вместо scss, и телефонный вид остаётся без оформления (узкая шторка, мелкие значки; так было в op6t1). Теперь сборка на этом останавливается. Сначала собрать и поставить mutter, потом gnome-shell: он требует ровно ту же мобильную версию.
 Сборка на телефоне: `~/gsm/b.sh mutter`, `~/gsm/b.sh gnome-shell`. Готовые пакеты: `~/gnome-mobile/`.
 
 **Откат:** `sudo apt-get remove gnome-shell gdm libmutter-devel libmutter-gir-devel libmutter-gir`, затем `sudo rpm -Uvh --oldpackage ~/gsm/stock/*.rpm`. Phosh нужен пакет mutter (схемы), его не удалять.
@@ -19,3 +20,5 @@
 - Без GDM оболочка не создаёт экран блокировки (`canLock()` спрашивает `org.gnome.DisplayManager`): в этом сеансе нет ни PIN, ни отпечатка.
 - Мобильный gnome-settings-daemon не ставили, он общий с phosh. Без него нет погасания экрана по кнопке питания и фонарика в шторке.
 - Файл `10_org.gnome.shell.mobile.gschema.override` убран из пакета: он действует и на phosh.
+- Нужен пакет `gnome-backgrounds`, без него вместо обоев синий фон.
+- op6t2 проверен на виртуальном экране с масштабом 2,5: сетка программ 5x5, шторка во весь экран.
