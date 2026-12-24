@@ -3,6 +3,7 @@
 | Файл | Куда | Что |
 |---|---|---|
 | `oneplus,fajita.json` | `/usr/local/share/feedbackd/themes/` | узоры вибрации; перекрывает тему из пакета |
+| `vibro` | `/usr/local/bin/` | проиграть узоры: `vibro` все, `vibro 8` один, `vibro -l` список |
 | `73-op6t-flash.rules` | `/etc/udev/rules.d/` | вспышка доступна группе `video` |
 | `0001-…brake….patch` | ядро, поверх `kernel/0064` | активное торможение мотора |
 | `0002-…reset….patch` | ядро, поверх 0001 | сброс модуля перед каждым пуском |

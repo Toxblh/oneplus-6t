@@ -1,0 +1,12 @@
+#!/bin/bash
+# vibro      все узоры по очереди;  vibro 3  только третий;  vibro -l  список.  Остановить: Ctrl+C
+export XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus
+u=("key-pressed клавиша" "button-pressed кнопка" "window-close закрытие окна" "message-sent-instant сообщение отправлено"
+   "notification-new-generic уведомление" "message-new-instant сообщение в чате" "message-new-email письмо" "message-new-sms СМС"
+   "timeout-completed таймер" "alarm-clock-elapsed будильник" "phone-incoming-call входящий звонок")
+play() { echo "$1. ${u[$1-1]#* }"; fbcli -E "${u[$1-1]%% *}" >/dev/null; }
+case "$1" in
+  "") for i in $(seq ${#u[@]}); do play $i; sleep 1.5; done ;;
+  [1-9]|10|11) play "$1" ;;
+  *) for i in $(seq ${#u[@]}); do echo "$i. ${u[$i-1]#* }"; done ;;
+esac
