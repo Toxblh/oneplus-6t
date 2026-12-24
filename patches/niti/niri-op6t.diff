@@ -1,0 +1,41 @@
+diff --git a/src/niri.rs b/src/niri.rs
+index d40f5af..17d6fa5 100644
+--- a/src/niri.rs
++++ b/src/niri.rs
+@@ -6023,7 +6023,8 @@ impl Niri {
+         let mut best: Option<&Mapped> = None;
+         for (_, m) in self.layout.windows() {
+             let id = with_toplevel_role(m.toplevel(), |r| r.app_id.clone()).unwrap_or_default();
+-            if id.ends_with(".Locked") && (best.is_none() || id.starts_with("org.plafon.vid")) {
++            // Any program can choose this app id and would get input above the lock screen.
++            if false && id.ends_with(".Locked") && (best.is_none() || id.starts_with("org.plafon.vid")) {
+                 best = Some(m);
+             }
+         }
+diff --git a/src/phone/niri.rs b/src/phone/niri.rs
+index 608363e..7466323 100644
+--- a/src/phone/niri.rs
++++ b/src/phone/niri.rs
+@@ -107,6 +107,7 @@ impl Niri {
+             return;
+         }
+         self.phone_sync();
++        let was_moving = self.phone_moving || self.phone.shot.is_some();
+         self.phone_moving = self.phone.advance() | self.phone.shot_advance();
+         if self.phone.shot.is_none() {
+             self.phone_painter.shot.take();
+@@ -115,7 +116,13 @@ impl Niri {
+             self.phone_boost.hold();
+         }
+         self.phone_trace();
+-        self.phone_apply();
++        // phone_apply() always queues a redraw. This runs on every event loop turn, so calling it
++        // with nothing to do redraws a still screen at the refresh rate forever.
++        if was_moving || self.phone_moving || self.phone.shot.is_some() || !self.phone.effects.is_empty() {
++            self.phone_apply();
++        } else {
++            self.layout.phone_overview = self.phone.overview_open();
++        }
+         self.phone_tell();
+     }
+ 

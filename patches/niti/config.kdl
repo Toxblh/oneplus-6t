@@ -1,0 +1,74 @@
+// niri для сеанса niti на OnePlus 6T. Основа: cheetah/niri-mobile niri-phone.kdl; масштаб 2.25 = 480x1040, как у Pixel 7 Pro автора
+phone
+animations {
+    // Длина анимаций относительно Android: 0,5 — как на Pixel владельца, меняется в Настройках
+    slowdown 0.5
+}
+input {
+    touch { }
+    disable-power-key-handling
+}
+output "DSI-1" {
+    scale 2.25
+}
+layout {
+    // Зазор между карточками обзора; окна занимают экран целиком и его не видят
+    gaps 32.64
+    focus-ring { off; }
+    border { off; }
+    default-column-width { proportion 1.0; }
+    struts { top 0; bottom 0; }
+}
+prefer-no-csd
+hotkey-overlay {
+    skip-at-startup
+}
+window-rule {
+    open-maximized-to-edges true
+}
+spawn-at-startup "swaybg" "-i" "/usr/share/backgrounds/niti/phone-orbits.svg" "-m" "fill"
+// без этого logind на короткое нажатие кнопки питания выключает телефон (как GNOME: блокировка на время сессии)
+spawn-at-startup "systemd-inhibit" "--what=handle-power-key" "--who=NitiPhone" "--why=Кнопку питания обрабатывает niti-powerkey" "sleep" "infinity"
+// Клавиатура, шторка, громкость, стол и ручка. После автовхода — только за поднятым замком
+spawn-at-startup "niti-phone-start"
+binds {
+    Mod+Shift+E { quit skip-confirmation=true; }
+    Mod+O { toggle-overview; }
+    XF86AudioLowerVolume allow-when-locked=true { spawn "niti-volkey" "down"; }
+    XF86AudioRaiseVolume allow-when-locked=true { spawn "niti-volkey" "up"; }
+    XF86PowerOff allow-when-locked=true { spawn "niti-powerkey"; }
+}
+
+overview {
+    backdrop-color "#0c1521"
+}
+
+// Обои в фоне обзора (затемняет niri); на домашнем столе их рисует niti-phone-home
+layer-rule {
+    match namespace="^wallpaper$"
+    place-within-backdrop true
+}
+
+cursor {
+    hide-after-inactive-ms 50
+    hide-when-typing
+}
+
+
+// Погасание по таймауту сначала запирает экран Seni (как кнопка питания), потом гасит
+spawn-at-startup "swayidle" "-w" "timeout" "60" "pgrep -x -u $(id -u) seni-lockscreen >/dev/null || seni-lockscreen -f >/dev/null 2>&1; niri msg action power-off-monitors --fade || niri msg action power-off-monitors" "resume" "niri msg action power-on-monitors" "before-sleep" "pgrep -x -u $(id -u) seni-lockscreen >/dev/null || seni-lockscreen -f >/dev/null 2>&1"
+
+screenshot-path "~/Pictures/Screenshots/Снимок %Y-%m-%d %H-%M-%S.png"
+
+environment {
+    GSK_RENDERER "gl"
+    // на телефоне есть только Vulkan-драйвер lavapipe (CPU): GTK грузил его в каждый процесс, +70 МБ и 18 потоков llvmpipe
+    GDK_DISABLE "vulkan"
+    NITI_PHONE "1"
+}
+
+gestures {
+    hot-corners {
+        off
+    }
+}
