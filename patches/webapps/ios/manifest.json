@@ -1,3 +1,7 @@
-{"manifest_version":3,"name":"iPhone","version":"1","permissions":["declarativeNetRequest"],"host_permissions":["<all_urls>"],
+{"manifest_version":3,"name":"iPhone","version":"2","key":"MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAs3QmgcO0ZV9iTTUnGZAOJt/60pX6JjhFwJcGLD1Ifk10w8PJMwe0pMso57Hl8olLnxA/RJYtPbZ7jxMxhikYrckzMNOlR5fA596fDCglDsszVTyHINaOH1XdC57Gc5jtPUJ25CafOTl1/gX3VMuS6EIoTNpDLpvaeCSrH1k8H57SPPPXGi7pqG2+M6oxtXXUAFxZDDAorAUhaUuXRPCRmx2bIAmVxUaBPxRaJP33I3cbSAMYO685cGYvMKXr/IS6N/24yK6CAlOp1TXTojqa7I1HymTBA9Pclra+LUpQdkk16q0SUPo8mGhQterd+mmE9Q3D5EHmudEyJxnQBv1K5wIDAQAB",
+"permissions":["declarativeNetRequest","nativeMessaging"],"host_permissions":["<all_urls>"],
 "declarative_net_request":{"rule_resources":[{"id":"r","enabled":true,"path":"rules.json"}]},
-"content_scripts":[{"matches":["<all_urls>"],"css":["ios.css"],"js":["ios.js"],"run_at":"document_start","world":"MAIN","all_frames":true}]}
+"background":{"service_worker":"background.js"},
+"content_scripts":[
+{"matches":["<all_urls>"],"css":["ios.css"],"js":["ios.js"],"run_at":"document_start","world":"MAIN","all_frames":true},
+{"matches":["<all_urls>"],"js":["bridge.js"],"run_at":"document_start","all_frames":true}]}

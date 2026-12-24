@@ -15,6 +15,9 @@ APPS = os.path.join(GLib.get_user_data_dir(), "applications")
 IOS = os.path.join(os.path.dirname(os.path.realpath(__file__)), "../share/op6t-webapps/ios")
 PREFIX, UNIT, MAX = "webapp-", "op6t-webapps.service", 4 << 20
 GROUP = "Desktop Entry"
+ORIGIN = "chrome-extension://bighljflfkaajlolhgkdalehamnppemn/"    # follows from "key" in ios/manifest.json
+# "open in our app" links of sites that take us for an iPhone
+SCHEMES = ("yandexmaps", "yandexnavi", "yandextaxi", "yandexgo", "comgooglemaps", "googlemaps", "maps", "uber", "itms", "itms-apps", "itms-appss")
 
 
 def tidy(url):
@@ -171,15 +174,67 @@ def remove(id):
         systemctl("disable", "--now", UNIT)
 
 
+def prepare():
+    """Before Chromium starts: our extension, its way to GeoClue, and what the profile must not do"""
+    shutil.copytree(IOS, EXT, dirs_exist_ok=True)    # Chromium keeps its index of the rules beside them
+    hosts, prefs = os.path.join(PROFILE, "NativeMessagingHosts"), os.path.join(PROFILE, "Default", "Preferences")
+    os.makedirs(hosts, exist_ok=True)
+    os.makedirs(os.path.dirname(prefs), exist_ok=True)
+    with open(os.path.join(hosts, "ru.toxblh.webapps.json"), "w") as f:
+        json.dump({"name": "ru.toxblh.webapps", "description": "GeoClue", "path": os.path.realpath(__file__), "type": "stdio",
+                   "allowed_origins": [ORIGIN]}, f)
+    try:
+        with open(prefs) as f:
+            p = json.load(f)
+    except (OSError, ValueError):
+        p = {}
+    p.setdefault("translate", {})["enabled"] = False
+    p.setdefault("protocol_handler", {}).setdefault("excluded_schemes", {}).update(dict.fromkeys(SCHEMES, True))
+    with open(prefs + ".new", "w") as f:
+        json.dump(p, f)
+    os.replace(prefs + ".new", prefs)
+
+
 def chromium(*more):
-    prefs = os.path.join(PROFILE, "Default", "Preferences")
-    if not os.path.exists(prefs):
-        os.makedirs(os.path.dirname(prefs), exist_ok=True)
-        with open(prefs, "w") as f:
-            json.dump({"translate": {"enabled": False}}, f)
     os.execvp("chromium", ["chromium", "--ozone-platform=wayland", "--user-data-dir=" + PROFILE, "--user-agent=" + UA,
               "--load-extension=" + EXT, "--disable-features=DisableLoadExtensionCommandLineSwitch",
+              # the last --enable-features wins, so ALT's own from /etc/chromium/default are repeated
+              "--enable-features=AcceleratedVideoEncoder,AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,WebRtcPipeWireCamera",
               "--overscroll-history-navigation=1", "--no-first-run", "--hide-crash-restore-bubble", *more])
+
+
+def geo():
+    """Chromium's native messaging: places from GeoClue on stdout until stdin closes. Never logs them."""
+    gi.require_version("Geoclue", "2.0")
+    from gi.repository import Geoclue
+    loop = GLib.MainLoop()
+
+    def say(m):
+        b = json.dumps(m).encode()
+        sys.stdout.buffer.write(len(b).to_bytes(4, sys.byteorder) + b)
+        sys.stdout.buffer.flush()
+
+    def place(simple, *_):
+        if not (l := simple.get_location()):
+            return
+        known = lambda v, ok: v if ok else None
+        say({"coords": {"latitude": l.props.latitude, "longitude": l.props.longitude, "accuracy": l.props.accuracy,
+                        "altitude": known(l.props.altitude, l.props.altitude > -1e6), "altitudeAccuracy": None,
+                        "heading": known(l.props.heading, l.props.heading >= 0), "speed": known(l.props.speed, l.props.speed >= 0)},
+             "timestamp": int(time.time() * 1000)})
+
+    def ready(_, res):
+        try:
+            geo.simple = simple = Geoclue.Simple.new_finish(res)
+        except GLib.Error:
+            say({"error": 2})
+            return loop.quit()
+        simple.connect("notify::location", place)
+        place(simple)
+
+    GLib.io_add_watch(0, GLib.IO_HUP | GLib.IO_IN, lambda *_: bool(os.read(0, 4096)) or loop.quit())
+    Geoclue.Simple.new("ru.toxblh.WebApps", Geoclue.AccuracyLevel.EXACT, None, ready)
+    loop.run()
 
 
 def run(id):
@@ -312,6 +367,9 @@ def test():
     h.feed('<title>Имя</title><link rel="apple-touch-icon" href="/a.png" sizes="180x180"><meta property="og:site_name" content="Сайт">')
     assert (h.title, h.links, h.meta) == ("Имя", [("apple-touch-icon", "/a.png", "180x180")], {"og:site_name": "Сайт"})
     assert size("16x16 512x512") == 512 and size("any") == 0
+    import base64, hashlib
+    key = json.load(open(os.path.join(IOS if os.path.isdir(IOS) else "ios", "manifest.json")))["key"]
+    assert ORIGIN[19:-1] == "".join(chr(97 + int(c, 16)) for c in hashlib.sha256(base64.b64decode(key)).hexdigest()[:32])
     print("ok")
 
 
@@ -323,7 +381,8 @@ if __name__ == "__main__":
         case ["list"]: print(*("\t".join(a[:3]) for a in apps()), sep="\n")
         case ["run", id]: run(id)
         case ["host"]:
-            shutil.copytree(IOS, EXT, dirs_exist_ok=True)    # Chromium keeps its index of the rules beside them
+            prepare()
             chromium("--no-startup-window", "--keep-alive-for-test")
+        case [who, *_] if who == ORIGIN: geo()
         case ["test"]: test()
         case _: sys.exit(__doc__)
