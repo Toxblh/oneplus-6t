@@ -10,4 +10,4 @@
 
 Закрытых файлов OnePlus и Qualcomm (прошивки, калибровки, TA) здесь нет, только скрипты, которые берут их с самого телефона.
 
-Состояние железа: `docs/hardware-status.md`. Что проверить с человеком: `docs/human-checks.md`.
+**Карта железа, 94 строки с пределами и источниками: [docs/hardware/README.md](docs/hardware/README.md).** Прежний обзор функций: `docs/hardware-status.md`. Что проверить с человеком: `docs/human-checks.md`.
