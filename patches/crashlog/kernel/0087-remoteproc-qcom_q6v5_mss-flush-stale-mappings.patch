@@ -1,0 +1,37 @@
+Subject: [PATCH] remoteproc: qcom_q6v5_mss: flush stale mappings before handing
+ mpss memory to Q6
+
+EXPERIMENTAL, the effect is not proven. A RAM dump of an early boot crash on
+OnePlus 6T shows that TrustZone hit a fatal MEM_NOC error, most likely at
+0x8fe2e700 (modem BSS), 8 ms before Linux was told that the modem had died.
+Linux writes that area through memremap(MEMREMAP_WC) while loading the
+firmware. memunmap() defers the TLB flush, so do it explicitly before the
+region is given away.
+
+---
+diff --git a/drivers/remoteproc/qcom_q6v5_mss.c b/drivers/remoteproc/qcom_q6v5_mss.c
+index ae78f5c..6d43f6d 100644
+--- a/drivers/remoteproc/qcom_q6v5_mss.c
++++ b/drivers/remoteproc/qcom_q6v5_mss.c
+@@ -28,6 +28,7 @@
+ #include <linux/soc/qcom/mdt_loader.h>
+ #include <linux/iopoll.h>
+ #include <linux/slab.h>
++#include <linux/vmalloc.h>
+ 
+ #include "remoteproc_internal.h"
+ #include "qcom_common.h"
+@@ -1596,6 +1597,13 @@ static int q6v5_mpss_load(struct q6v5 *qproc)
+ 		}
+ 	}
+ 
++	/*
++	 * memunmap() leaves stale TLB entries behind until the next lazy purge.
++	 * The mappings are Normal-NC, so a CPU may still read through them
++	 * speculatively, which is an XPU violation once Q6 owns the region.
++	 */
++	vm_unmap_aliases();
++
+ 	/* Transfer ownership of modem ddr region to q6 */
+ 	ret = q6v5_xfer_mem_ownership(qproc, &qproc->mpss_perm, false, true,
+ 				      qproc->mpss_phys, qproc->mpss_size);
