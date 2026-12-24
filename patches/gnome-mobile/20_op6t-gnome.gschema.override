@@ -1,0 +1,3 @@
+# обычный gnome-settings-daemon усыпляет телефон по кнопке питания; phosh своё значение задаёт сам
+[org.gnome.settings-daemon.plugins.power:GNOME]
+power-button-action='nothing'

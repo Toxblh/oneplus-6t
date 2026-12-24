@@ -1,0 +1,28 @@
+--- mutter.spec
++++ mutter.spec
+@@ -15,13 +15,13 @@
+ %def_enable privatelib
+ %def_enable xwayland
+ %def_enable remote_desktop
+-%def_enable installed_tests
++%def_disable installed_tests
+ 
+ %define gvdb_ver b54bc5da
+ 
+ Name: mutter
+ Version: %ver_major.2
+-Release: alt1%beta
++Release: alt1.op6t1%beta
+ Epoch: 1
+ 
+ Summary: Clutter based compositing Window Manager
+@@ -304,6 +304,9 @@
+ %endif
+ 
+ %changelog
++* Thu Dec 24 2026 toxblh <toxblh@altlinux.org> 1:51.2-alt1.op6t1
++- GNOME Mobile 51.2.mobile.20 sources over the 51.2 release
++
+ * Wed Dec 02 2026 Yuri N. Sedunov <aris@altlinux.org> 1:51.2-alt1
+ - 51.2
+ 
