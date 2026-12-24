@@ -1,0 +1,79 @@
+diff --git a/src/gclue-modem-manager.c b/src/gclue-modem-manager.c
+index af064b1..d939ba0 100644
+--- a/src/gclue-modem-manager.c
++++ b/src/gclue-modem-manager.c
+@@ -54,6 +54,7 @@ struct _GClueModemManagerPrivate {
+         GCancellable *cancellable;
+ 
+         MMModemLocationSource caps; /* Caps we set or are going to set */
++        MMModemLocationSource foreign_caps; /* on before we asked: not ours to turn off */
+         GClueTowerTec tec;
+ 
+         guint time_threshold;
+@@ -632,6 +633,29 @@ out:
+         g_object_unref (task);
+ }
+ 
++/* The cached property lags behind our own last Setup () call */
++static MMModemLocationSource
++get_enabled_now (GClueModemManager *manager)
++{
++        MMModemLocation *location = manager->priv->modem_location;
++        g_autoptr(GVariant) reply = NULL;
++        g_autoptr(GVariant) value = NULL;
++
++        reply = g_dbus_proxy_call_sync (G_DBUS_PROXY (location),
++                                        "org.freedesktop.DBus.Properties.Get",
++                                        g_variant_new ("(ss)", "org.freedesktop.ModemManager1.Modem.Location", "Enabled"),
++                                        G_DBUS_CALL_FLAGS_NONE,
++                                        5000,
++                                        NULL,
++                                        NULL);
++        if (reply == NULL)
++                return mm_modem_location_get_enabled (location);
++
++        g_variant_get (reply, "(v)", &value);
++
++        return g_variant_get_uint32 (value);
++}
++
+ static void
+ enable_caps (GClueModemManager    *manager,
+              MMModemLocationSource caps,
+@@ -640,12 +664,15 @@ enable_caps (GClueModemManager    *manager,
+              gpointer              user_data)
+ {
+         GClueModemManagerPrivate *priv = manager->priv;
++        MMModemLocationSource enabled;
+         GTask *task;
+ 
++        enabled = get_enabled_now (manager);
++        priv->foreign_caps = (priv->foreign_caps & priv->caps) | (enabled & caps & ~priv->caps);
+         priv->caps |= caps;
+         task = g_task_new (manager, cancellable, callback, user_data);
+ 
+-        caps = mm_modem_location_get_enabled (priv->modem_location) | priv->caps;
++        caps = enabled | priv->caps;
+         mm_modem_location_setup (priv->modem_location,
+                                  caps,
+                                  TRUE,
+@@ -679,9 +706,10 @@ clear_caps (GClueModemManager    *manager,
+                 return TRUE;
+ 
+         priv->caps &= ~caps;
++        caps &= ~priv->foreign_caps;
+ 
+         return mm_modem_location_setup_sync (priv->modem_location,
+-                                             priv->caps,
++                                             get_enabled_now (manager) & ~caps,
+                                              TRUE,
+                                              cancellable,
+                                              error);
+@@ -968,6 +996,7 @@ on_mm_object_removed (GDBusObjectManager *object_manager,
+         g_clear_object (&priv->modem);
+ 
+         priv->caps = 0;
++        priv->foreign_caps = 0;
+ 
+         g_object_notify_by_pspec (G_OBJECT (manager), gParamSpecs[PROP_IS_3G_AVAILABLE]);
+         g_object_notify_by_pspec (G_OBJECT (manager), gParamSpecs[PROP_IS_CDMA_AVAILABLE]);

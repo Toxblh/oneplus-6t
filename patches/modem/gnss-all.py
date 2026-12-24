@@ -1,5 +1,5 @@
 """Keep every constellation's NMEA on while GPS is on, and help the modem find the first fix: predicted orbits (XTRA),
-UTC and the last satellite fix, given over QMI LOC when GPS is turned on. ModemManager keeps its own session.
+UTC, the last satellite fix and, if that is old, the rough place GeoClue has, given over QMI LOC when GPS is turned on. ModemManager keeps its own session.
 Journal: fix mode, satellites, what was given, time to first fix; never coordinates. Root, on the phone.
 No hints: touch /var/lib/gnss-assist/off"""
 import sys; sys.path.insert(0, "/home/toxblh/tuner-gnss")
@@ -14,6 +14,9 @@ RETRY = 4 * 3600                      # between downloads, whether they worked o
 MIN_M, CAP_M, MAX_AGE = 1000, 150_000, 3 * DAY  # 150 km: half a code millisecond; beyond it the hint stops helping
 SPEED = 15                            # m/s the owner may have moved away since the last fix
 MAX_HDOP = 5
+CELL_M, NET_MAX_M, NET_WAIT = 3000, 5000, 15      # GeoClue: a cell mast's 250 m is optimistic; worse than 5 km may be a guess by IP
+NEIGHBORHOOD = 5                      # GeoClue starts GPS only for level 8 (EXACT), so asking cannot turn GPS on
+HOME = Path("/home/toxblh")
 ERRORS = RuntimeError, OSError, ValueError, KeyError, struct.error
 log = lambda *a: print(*a, flush=True)
 mm = lambda *a: subprocess.run(["mmcli", "-m", "any", *a], capture_output=True, text=True).stdout
@@ -47,21 +50,42 @@ def positions(t, now):
             pass
 
 
-def real_fix(t, now, hint=None):
+def real_fix(t, now, hints=()):
     """A fix made from satellites, not our own hint handed back."""
     if not re.search(r"\$..GSA,.,[23]", t):
         return None
     return next((p for p in positions(t, now) if p[0] in (1, 2, 3, 4, 5) and p[1] >= 4 and p[2] <= MAX_HDOP
-                 and not same(p[3:], hint)), None)
+                 and not same(p[3:], hints)), None)
 
 
-def same(a, b):
-    return bool(b) and abs(a[0] - b[0]) < 2e-6 and abs(a[1] - b[1]) < 2e-6
+def same(p, hints):
+    return any(abs(p[0] - h[0]) < 2e-6 and abs(p[1] - h[1]) < 2e-6 for h in hints)
 
 
 def radius(age):
     """Uncertainty of a fix this old, metres; None: too old, or from the future."""
     return min(MIN_M + SPEED * age, CAP_M) if 0 <= age <= MAX_AGE else None
+
+
+def network_radius(acc, age):
+    """Uncertainty to give the modem for a GeoClue answer, metres; None: not good enough."""
+    r = max(CELL_M, acc) + SPEED * max(0, age)
+    return r if acc > 0 and r <= NET_MAX_M else None
+
+
+def ask_geoclue():
+    """Prints each place GeoClue has as JSON until killed. Runs as the phone's user: GeoClue wants that user's agent (phosh)."""
+    import gi
+    gi.require_version("Geoclue", "2.0")
+    from gi.repository import Geoclue, GLib
+
+    def show(client, *_):
+        p = client.get_location().props
+        print(json.dumps([p.latitude, p.longitude, p.accuracy, p.timestamp.unpack()[0]]), flush=True)
+    client = Geoclue.Simple.new_sync("gnss-all", NEIGHBORHOOD, None)
+    client.connect("notify::location", show)
+    show(client)
+    GLib.MainLoop().run()
 
 
 def clock_error():
@@ -107,8 +131,10 @@ def download(l):
 class Session:
     """One stretch of GPS being on."""
     def __init__(self):
-        self.t0, self.given, self.failed, self.hint, self.ttff, self.saved = boot(), {}, {}, None, None, 0
-        self.todo = {} if OFF.exists() else {"orbits": self.orbits, "time": self.utc, "position": self.position}
+        self.t0, self.given, self.failed, self.hints, self.ttff, self.saved = boot(), {}, {}, [], None, 0
+        self.geoclue = None
+        self.todo = {} if OFF.exists() else {"orbits": self.orbits, "time": self.utc, "position": self.position,
+                                                "network position": self.network}
         log("GPS on" + (", hints are switched off" if OFF.exists() else ""))
 
     def orbits(self, l):
@@ -120,23 +146,50 @@ class Session:
         l.call(0x38, tlv(1, "Q", time.time_ns() // 1_000_000) + tlv(2, "I", unc))
         return f"±{unc} ms"
 
-    def position(self, l):
-        if NOPOS.exists() or not FIX.exists():
-            return "none"
+    def place(self, l, lat, lon, r):
+        self.hints.append((lat, lon))   # before the call: it may be accepted even if the answer is lost
+        l.call(0x39, tlv(16, "d", lat) + tlv(17, "d", lon) + tlv(18, "f", r) + tlv(19, "B", 68) + tlv(29, "I", 6))
+
+    def last(self):
+        """The last satellite fix: (place, radius, age); None if there is none or it is too old."""
+        if not FIX.exists():
+            return None
         f = json.loads(FIX.read_text())
         age = time.time() - f["time"]
-        if not (r := radius(age)):
-            return "too old"
-        self.hint = f["lat"], f["lon"]  # before the call: it may be accepted even if the answer is lost
-        l.call(0x39, tlv(16, "d", f["lat"]) + tlv(17, "d", f["lon"]) + tlv(18, "f", r) + tlv(19, "B", 68) + tlv(29, "I", 6))
-        return f"±{r / 1000:.0f} km, {age / 3600:.1f} h old"
+        return radius(age) and ((f["lat"], f["lon"]), radius(age), age)
+
+    def position(self, l):
+        if NOPOS.exists() or not (last := self.last()):
+            return "none"
+        self.place(l, *last[0], last[1])
+        return f"±{last[1] / 1000:.0f} km, {last[2] / 3600:.1f} h old"
+
+    def network(self, l):
+        """None: no answer yet."""
+        if not self.geoclue:
+            if NOPOS.exists() or (last := self.last()) and last[1] <= NET_MAX_M:
+                return "not needed"
+            owner = HOME.stat()
+            # Runs until GPS is off: when the last client leaves, GeoClue 2.8.2 resets ModemManager's location sources
+            # to its own set, and that turns off GPS that GPS Test turned on.
+            self.geoclue = subprocess.Popen([sys.executable, __file__, "geoclue"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                            user=owner.st_uid, group=owner.st_gid, extra_groups=[], env={}, cwd="/")
+            os.set_blocking(self.geoclue.stdout.fileno(), False)
+        for line in (self.geoclue.stdout.read() or b"").splitlines():
+            lat, lon, acc, when = map(float, json.loads(line))
+            if (r := network_radius(acc, time.time() - when)) and abs(lat) <= 90 and abs(lon) <= 180:
+                self.place(l, lat, lon, r)
+                return f"±{r / 1000:.1f} km"
+        return f"no good answer in {NET_WAIT} s" if boot() - self.t0 > NET_WAIT or self.geoclue.poll() is not None else None
 
     def help(self, l):
         if self.ttff is not None or clock_error() is None:      # every hint needs the right time
             return
         for name, give in list(self.todo.items()):
             try:
-                self.given[name] = give(l)
+                if (what := give(l)) is None:
+                    continue
+                self.given[name] = what
                 del self.todo[name]
                 log(f"given {name}: {self.given[name]}, {boot() - self.t0:.1f} s after GPS on")
             except ERRORS as e:    # LOC 4: engine busy, again in 2 s
@@ -147,10 +200,10 @@ class Session:
 
     def look(self, t):
         now = time.time()
-        if self.hint and not NOPOS.exists() and any(same(p[3:], self.hint) and p[1] < 4 for p in positions(t, now)):
+        if not NOPOS.exists() and any(same(p[3:], self.hints) and p[1] < 4 for p in positions(t, now)):
             NOPOS.touch()
             log("the modem showed our position hint as a fix: position hints are off from now on")
-        if clock_error() is None or not (p := real_fix(t, now, self.hint)):
+        if clock_error() is None or not (p := real_fix(t, now, self.hints)):
             return
         if self.ttff is None:
             self.ttff = boot() - self.t0
@@ -162,6 +215,9 @@ class Session:
             tmp.replace(FIX)
 
     def end(self):
+        if self.geoclue:
+            self.geoclue.kill()
+            self.geoclue.wait()
         log(f"GPS off after {boot() - self.t0:.0f} s" + ("" if self.ttff is not None else f", no fix, given: {self.given or 'nothing'}"))
 
 
@@ -217,4 +273,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    ask_geoclue() if sys.argv[1:] == ["geoclue"] else main()
