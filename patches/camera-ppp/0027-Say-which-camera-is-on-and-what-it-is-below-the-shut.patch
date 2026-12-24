@@ -1,0 +1,111 @@
+From 4bed636f2a1aa3284f95cae13b9c618ef22fca48 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Thu, 24 Dec 2026 07:13:17 +0000
+Subject: [PATCH] Say which camera is on and what it is, below the shutter
+
+---
+ data/style.css  | 3 ++-
+ src/camera.c    | 7 +++++++
+ src/camera.h    | 1 +
+ src/ppp.vapi    | 2 ++
+ src/window.vala | 6 ++++++
+ 5 files changed, 18 insertions(+), 1 deletion(-)
+
+diff --git a/data/style.css b/data/style.css
+index 3ea7767..d1b12a5 100644
+--- a/data/style.css
++++ b/data/style.css
+@@ -14,7 +14,8 @@ window.camera, window.camera .viewfinder { background: #000; color: #fff; }
+ .modes button:checked > label { background: rgba(255,255,255,.18); }
+ .landscape .modes { padding: 0 2px; }
+ 
+-.controls { padding: 2px 32px 12px; }
++.controls { padding: 2px 32px 4px; }
++.about { padding: 0 16px 10px; font-size: 12px; font-feature-settings: "tnum"; color: rgba(255,255,255,.62); }
+ .landscape .controls { padding: 12px 14px 12px 6px; }
+ .shutter { min-width: 66px; min-height: 66px; padding: 0; margin: 9px; border-radius: 999px; background: #fff; box-shadow: none; transition: transform 110ms, background 110ms; }
+ .shutter:active { transform: scale(.88); background: #ddd; }
+diff --git a/src/camera.c b/src/camera.c
+index 775fe19..1213835 100644
+--- a/src/camera.c
++++ b/src/camera.c
+@@ -56,6 +56,13 @@ int ppp_films(int which) { return !is_op6t() ? 0 : which ? 1 : (int) G_N_ELEMENT
+ const char *ppp_film_name(int kind) { return FILMS[CLAMP(kind, 0, (int) G_N_ELEMENTS(FILMS) - 1)].name; }
+ void ppp_film_choose(int kind) { film_kind = CLAMP(kind, 0, (int) G_N_ELEMENTS(FILMS) - 1); }
+ int ppp_cameras(void) { return is_op6t() ? 3 : 2; }
++/* the sensors with four pixels under a filter are read 2x2: what the picture has stands beside what the sensor has */
++const char *ppp_about(int which)
++{
++	static const char *const OP[] = { "Основная · 16 Мп · f/1,7 · AF · OIS", "Фронтальная · 16 Мп, снимок 4 Мп · f/2,0 · без AF", "Вторая · 20 Мп, снимок 5 Мп · f/1,7 · AF" },
++		*const PP[] = { "Основная · 13 Мп · f/2,2 · AF", "Фронтальная · 8 Мп · f/2,4 · без AF" };
++	return is_op6t() ? OP[CLAMP(which, 0, 2)] : PP[CLAMP(which, 0, 1)];
++}
+ static int enumerate(int m, struct media_entity_desc *e, int max)
+ {
+ 	int n = 0; __u32 id = 0; memset(e, 0, sizeof *e * max);
+diff --git a/src/camera.h b/src/camera.h
+index e2b5d10..5b3dcd8 100644
+--- a/src/camera.h
++++ b/src/camera.h
+@@ -12,6 +12,7 @@ typedef void (*PppQuick)(GBytes *rgb, int w, int h, int orientation, gpointer da
+ 
+ PppCamera *ppp_camera_new(int which, gboolean video, GError **error);   /* 0 rear, 1 front, 2 second rear (OnePlus 6T) */
+ int ppp_cameras(void);
++const char *ppp_about(int which);                     /* name and data of a camera, a line for the eye */
+ int ppp_films(int which);                             /* kinds of film this camera can take; 0: no choice */
+ const char *ppp_film_name(int kind);
+ void ppp_film_choose(int kind);                       /* for the next ppp_camera_new */
+diff --git a/src/ppp.vapi b/src/ppp.vapi
+index c940c25..786d7ef 100644
+--- a/src/ppp.vapi
++++ b/src/ppp.vapi
+@@ -10,6 +10,8 @@ namespace Ppp {
+ 	public delegate void Quick (GLib.Bytes rgb, int w, int h, int orientation);
+ 	[CCode (cname = "ppp_cameras")]
+ 	public int cameras ();
++	[CCode (cname = "ppp_about")]
++	public unowned string about (int which);
+ 	[CCode (cname = "ppp_get_pending")]
+ 	public int pending ();
+ 	[Compact]
+diff --git a/src/window.vala b/src/window.vala
+index 9e4b630..b4ad58b 100644
+--- a/src/window.vala
++++ b/src/window.vala
+@@ -68,6 +68,7 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 	private bool front;
+ 	private int which;   /* 0 rear, 1 front, 2 second rear */
+ 	private Gtk.Button flip;
++	private Gtk.Label about; /* which camera this is, below the shutter */
+ 	private uint seen;
+ 	private uint tick;
+ 	private uint count_source;
+@@ -256,6 +257,7 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 		flip.clicked.connect (() => {
+ 			which = which == 0 ? (Ppp.cameras () > 2 ? 2 : 1) : which == 2 ? 1 : 0;   /* rear, second rear, front */
+ 			front = which == 1;
++			about.label = Ppp.about (which);
+ 			buzz ();
+ 			restart ();
+ 		});
+@@ -269,6 +271,9 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 		page.append (stack);
+ 		page.append (modes);
+ 		page.append (controls);
++		about = new Gtk.Label (Ppp.about (which)) { ellipsize = END };
++		about.add_css_class ("about");
++		page.append (about);
+ 		toasts = new Adw.ToastOverlay () { child = page };
+ 		content = toasts;
+ 		mode_buttons[mode].active = true;
+@@ -460,6 +465,7 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 		var along = landscape ? Gtk.Orientation.HORIZONTAL : Gtk.Orientation.VERTICAL;
+ 		var across = landscape ? Gtk.Orientation.VERTICAL : Gtk.Orientation.HORIZONTAL;
+ 		page.orientation = along;
++		about.visible = !landscape; /* no line to spare on its side */
+ 		tools.orientation = modes.orientation = controls.orientation = across;
+ 		/* On its side the right thumb has the shutter, and the zoom on the edge of the picture right
+ 		 * beside it. Modes go to the far side: a swipe over the picture changes them as well. */
+-- 
+2.50.1
+
