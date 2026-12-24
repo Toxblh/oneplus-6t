@@ -5,30 +5,33 @@
  # Capture Devices
  #  - Internal Bottom Mic : WCD934x driver : MultiMedia2 <-> SLIMBUS_0_TX (AIF1_CAP, ADC4, TX7)
 -#  - Internal Top Mic 	 : WCD934x driver : MultiMedia4 <-> SLIMBUS_1_TX (AIF2_CAP, ADC3, TX6)
-+#  - Top + Bottom Mic    : WCD934x driver : MultiMedia4 <-> SLIMBUS_1_TX (AIF2_CAP, ADC3, TX6 + ADC4, TX8)
++#  - Top + Bottom Mic    : WCD934x driver : MultiMedia4 <-> SLIMBUS_1_TX (AIF2_CAP, ADC3, TX5 + ADC4, TX6)
  #  - Headphones Mic      : WCD934x driver : MultiMedia6 <-> SLIMBUS_2_TX (AIF3_CAP, ADC2, TX0)
  
  SectionVerb {
-@@ -38,6 +38,10 @@
+@@ -34,7 +34,12 @@
+ 		cset "name='CDC_IF TX7 MUX' DEC7"
+ 		cset "name='AMIC4_5 SEL' AMIC4"
+ 
+-		# Top Mic
++		# Top Mic. TX5 before TX6: the channels follow the order of the ports
++		cset "name='AIF2_CAP Mixer SLIM TX5' 1"
++		cset "name='CDC_IF TX5 MUX' DEC5"
++
++		# Bottom Mic again, as the second channel next to the top one.
++		# Not on TX8, that port gives silence
  		cset "name='AIF2_CAP Mixer SLIM TX6' 1"
  		cset "name='CDC_IF TX6 MUX' DEC6"
  
-+		# Bottom Mic again, as the second channel next to the top one
-+		cset "name='AIF2_CAP Mixer SLIM TX8' 1"
-+		cset "name='CDC_IF TX8 MUX' DEC8"
-+
- 		# Headphones Mic
- 		cset "name='AIF3_CAP Mixer SLIM TX0' 1"
- 		cset "name='CDC_IF TX0 MUX' DEC0"
-@@ -52,6 +56,7 @@
+@@ -52,6 +57,7 @@
  		
  		cset "name='CDC_IF TX7 MUX' ZERO"
  		cset "name='CDC_IF TX6 MUX' ZERO"
-+		cset "name='CDC_IF TX8 MUX' ZERO"
++		cset "name='CDC_IF TX5 MUX' ZERO"
  		cset "name='CDC_IF TX0 MUX' ZERO"
  	]
  
-@@ -66,18 +71,22 @@
+@@ -66,18 +72,22 @@
  	EnableSequence [
  		cset "name='ADC MUX7' AMIC"
  		cset "name='AMIC MUX7' ADC4"
@@ -53,7 +56,7 @@
  	}
  }
  
-@@ -91,23 +100,31 @@
+@@ -91,23 +101,31 @@
  }
  
  SectionDevice."Mic2" {
@@ -61,21 +64,22 @@
 +	Comment "Stereo Microphones"
  
  	EnableSequence [
++		cset "name='ADC MUX5' AMIC"
++		cset "name='AMIC MUX5' ADC3"
  		cset "name='ADC MUX6' AMIC"
- 		cset "name='AMIC MUX6' ADC3"
-+		cset "name='ADC MUX8' AMIC"
-+		cset "name='AMIC MUX8' ADC4"
+-		cset "name='AMIC MUX6' ADC3"
++		cset "name='AMIC MUX6' ADC4"
 +		cset "name='ADC3 Volume' 6"
 +		cset "name='ADC4 Volume' 6"
++		cset "name='DEC5 Volume' 90"
 +		cset "name='DEC6 Volume' 90"
-+		cset "name='DEC8 Volume' 90"
  	]
  
  	DisableSequence [
++		cset "name='ADC MUX5' ZERO"
++		cset "name='AMIC MUX5' ZERO"
  		cset "name='ADC MUX6' ZERO"
  		cset "name='AMIC MUX6' ZERO"
-+		cset "name='ADC MUX8' ZERO"
-+		cset "name='AMIC MUX8' ZERO"
  	]
  
  	Value {
