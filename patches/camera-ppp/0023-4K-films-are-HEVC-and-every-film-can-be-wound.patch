@@ -1,0 +1,124 @@
+From 16e60b740fc17498f9eb988e216d2e392284c0a4 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Thu, 24 Dec 2026 00:11:32 +0000
+Subject: [PATCH] 4K films are HEVC, and every film can be wound
+
+The driver made only the first picture an IDR. A player that jumped into the
+film got pictures without their references. Ask for an IDR every 30 pictures.
+
+4K 30 in HEVC at 35 Mbit/s instead of H.264 at 50: 19.6 ms per frame, no
+frame lost out of 90.
+---
+ src/camera.c   |  4 ++--
+ src/video.c    | 22 +++++++++++++---------
+ tools/encode.c |  2 +-
+ 3 files changed, 16 insertions(+), 12 deletions(-)
+
+diff --git a/src/camera.c b/src/camera.c
+index 88dde26..82acc05 100644
+--- a/src/camera.c
++++ b/src/camera.c
+@@ -46,8 +46,8 @@ static gboolean is_op6t(void)
+ static const Film FILMS[] = {
+ 	{ "1080p 30", F519(ppp_imx519_film, 2328, 1746, 12, 8, 0), 1920, 1080, 30, 1, 20000000 },
+ 	{ "1080p 60", F519(ppp_imx519_film, 2328, 1746, 12, 8, 0), 1920, 1080, 60, 1, 30000000 },
+-	{ "4K 30", F519(ppp_imx519_4k, 4656, 2616, 8, 12, 0, .1236f, 1, .8719f), 3840, 2160, 30, 1, 50000000 },
+-	{ "4K 60", F519(ppp_imx519_4k, 4656, 2616, 8, 12, 0, .1236f, 1, .8719f), 3840, 2160, 60, 1, 80000000 },
++	{ "4K 30", F519(ppp_imx519_4k, 4656, 2616, 8, 12, 0, .1236f, 1, .8719f), 3840, 2160, 30, 1, 35000000 },
++	{ "4K 60", F519(ppp_imx519_4k, 4656, 2616, 8, 12, 0, .1236f, 1, .8719f), 3840, 2160, 60, 1, 40000000 },
+ 	{ "1080p 240", F519(ppp_imx519_240, 1920, 1080, 0, 12, .0464f, .1876f, .9536f, .8124f), 1920, 1080, 240, 8, 100000000 },
+ 	{ "720p 480", F519(ppp_imx519_480, 1288, 726, 4, 10, .0464f, .1876f, .9536f, .8124f), 1280, 720, 480, 16, 100000000 },
+ };
+diff --git a/src/video.c b/src/video.c
+index 85f1a84..2f2e274 100644
+--- a/src/video.c
++++ b/src/video.c
+@@ -205,30 +205,34 @@ static void warp_uniforms(guint p, const PppCamera *c, const Warp *w)
+ }
+ static const char *NFS = "#version 300 es\nprecision highp float;out vec4 o;uniform sampler2D ty,tuv;uniform bool chroma;uniform vec2 full;" WARP_GLSL
+ 	"void main(){vec2 s=at(gl_FragCoord.xy/full);o=chroma?vec4(texture(tuv,s).rg,0.,1.):vec4(texture(ty,s).r,0.,0.,1.);}";
+-/* The H.264 encoder, driven directly. The GPU draws into its input buffers, nothing is copied. */
++/* 4K goes out as HEVC: the encoder is as fast with it and 1-2 dB cleaner. The rest is H.264, that opens everywhere. */
++#define HEVC(w, h) ((w) * (h) > 1920 * 1088)
++/* The hardware encoder, driven directly. The GPU draws into its input buffers, nothing is copied. */
+ #define NF 6
+ #define NC 6
+ #define OUT V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE
+-typedef struct Encoder { int fd; int dma[NF]; gboolean busy[NF]; int stride, chroma, rate; guint size; guint8 *coded[NC]; size_t clen[NC]; int inside; gboolean on; } Encoder;
++typedef struct Encoder { int fd; int dma[NF]; gboolean busy[NF]; int stride, chroma, rate, fed; guint size; guint8 *coded[NC]; size_t clen[NC]; int inside; gboolean on; } Encoder;
+ static void enc_free(Encoder *e)
+ {
+ 	if (!e) return; int t = OUT; if (e->on) { ioctl(e->fd, VIDIOC_STREAMOFF, &t); t = CAPTURE; ioctl(e->fd, VIDIOC_STREAMOFF, &t); }
+ 	for (int i = 0; i < NC; i++) if (e->coded[i]) munmap(e->coded[i], e->clen[i]); for (int i = 0; i < NF; i++) if (e->dma[i] >= 0) close(e->dma[i]); if (e->fd >= 0) close(e->fd); g_free(e);
+ }
+ static gboolean enc_queue_coded(Encoder *e, int i) { struct v4l2_plane p = { .length = e->clen[i] }; struct v4l2_buffer b = { .index = i, .type = CAPTURE, .memory = V4L2_MEMORY_MMAP, .length = 1, .m.planes = &p }; return ioctl(e->fd, VIDIOC_QBUF, &b) == 0; }
++/* the driver makes only the first picture an IDR, and a film without them cannot be wound: ask for one every 30 pictures */
++static int enc_queue(Encoder *e, struct v4l2_buffer *b) { if (e->fed++ % 30 == 0) ppp_set_ctrl(e->fd, V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, 1); return ioctl(e->fd, VIDIOC_QBUF, b); }
+ static Encoder *enc_new(int w, int h, int fps, int bitrate)
+ {
+ 	Encoder *e = g_new0(Encoder, 1); e->fd = -1; e->rate = 30; for (int i = 0; i < NF; i++) e->dma[i] = -1; const char *step = "open";
+ 	for (int i = 0; i < 40 && e->fd < 0; i++) { g_autofree char *p = g_strdup_printf("/sys/class/video4linux/video%d/name", i), *n = NULL, *d = g_strdup_printf("/dev/video%d", i); if (g_file_get_contents(p, &n, NULL, NULL) && (strstr(n, "enc-h264") || strstr(n, "venus-encoder"))) e->fd = open(d, O_RDWR | O_CLOEXEC | O_NONBLOCK); }
+ 	if (e->fd < 0) goto bad;
+-	struct v4l2_format f = { .type = CAPTURE }; f.fmt.pix_mp.width = w; f.fmt.pix_mp.height = h; f.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_H264; f.fmt.pix_mp.num_planes = 1; f.fmt.pix_mp.plane_fmt[0].sizeimage = MAX(2 << 20, ((w + 31) & ~31) * ((h + 31) & ~31)); /* the firmware wants a byte a pixel; with less, 4K made it write out of bounds */ step = "coded format"; if (ioctl(e->fd, VIDIOC_S_FMT, &f)) goto bad;
++	struct v4l2_format f = { .type = CAPTURE }; f.fmt.pix_mp.width = w; f.fmt.pix_mp.height = h; f.fmt.pix_mp.pixelformat = HEVC(w, h) ? V4L2_PIX_FMT_HEVC : V4L2_PIX_FMT_H264; f.fmt.pix_mp.num_planes = 1; f.fmt.pix_mp.plane_fmt[0].sizeimage = MAX(2 << 20, ((w + 31) & ~31) * ((h + 31) & ~31)); /* the firmware wants a byte a pixel; with less, 4K made it write out of bounds */ step = "coded format"; if (ioctl(e->fd, VIDIOC_S_FMT, &f)) goto bad;
+ 	memset(&f, 0, sizeof f); f.type = OUT; f.fmt.pix_mp.width = w; f.fmt.pix_mp.height = h; f.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12; f.fmt.pix_mp.num_planes = 1; f.fmt.pix_mp.colorspace = V4L2_COLORSPACE_REC709; f.fmt.pix_mp.ycbcr_enc = V4L2_YCBCR_ENC_709; f.fmt.pix_mp.xfer_func = V4L2_XFER_FUNC_709; f.fmt.pix_mp.quantization = V4L2_QUANTIZATION_LIM_RANGE;
+ 	step = "raw format"; if (ioctl(e->fd, VIDIOC_S_FMT, &f) || f.fmt.pix_mp.height < h) goto bad; e->stride = f.fmt.pix_mp.plane_fmt[0].bytesperline; e->size = f.fmt.pix_mp.plane_fmt[0].sizeimage;
+ 	struct v4l2_capability cap = { 0 }; ioctl(e->fd, VIDIOC_QUERYCAP, &cap); e->chroma = e->stride * h;
+ 	if (strstr((char *) cap.driver, "venus")) { /* rows come in groups of 32, and without the cut-out the film has 1088 of them */
+ 		struct v4l2_selection cut = { .type = V4L2_BUF_TYPE_VIDEO_OUTPUT, .target = V4L2_SEL_TGT_CROP, .r = { 0, 0, w, h } }; step = "cut-out"; if (ioctl(e->fd, VIDIOC_S_SELECTION, &cut)) goto bad; e->chroma = e->stride * ((h + 31) & ~31); }
+ 	struct v4l2_streamparm sp = { .type = OUT }; sp.parm.output.timeperframe = (struct v4l2_fract) { 1, fps }; ioctl(e->fd, VIDIOC_S_PARM, &sp);
+-	ppp_set_ctrl(e->fd, V4L2_CID_MPEG_VIDEO_BITRATE, bitrate); ppp_set_ctrl(e->fd, V4L2_CID_MPEG_VIDEO_GOP_SIZE, 30); ppp_set_ctrl(e->fd, V4L2_CID_MPEG_VIDEO_H264_LEVEL, w * h * fps > 63000000 ? V4L2_MPEG_VIDEO_H264_LEVEL_5_1 : V4L2_MPEG_VIDEO_H264_LEVEL_4_0); ppp_set_ctrl(e->fd, V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, 1);
++	ppp_set_ctrl(e->fd, V4L2_CID_MPEG_VIDEO_BITRATE, bitrate); ppp_set_ctrl(e->fd, V4L2_CID_MPEG_VIDEO_GOP_SIZE, 300); if (HEVC(w, h)) ppp_set_ctrl(e->fd, V4L2_CID_MPEG_VIDEO_HEVC_LEVEL, V4L2_MPEG_VIDEO_HEVC_LEVEL_5_1); /* main tier: up to 40 Mbit/s */ else ppp_set_ctrl(e->fd, V4L2_CID_MPEG_VIDEO_H264_LEVEL, w * h * fps > 63000000 ? V4L2_MPEG_VIDEO_H264_LEVEL_5_1 : V4L2_MPEG_VIDEO_H264_LEVEL_4_0); ppp_set_ctrl(e->fd, V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, 1);
+ 	struct v4l2_requestbuffers q = { .count = NF, .type = OUT, .memory = V4L2_MEMORY_MMAP }; step = "raw buffers"; if (ioctl(e->fd, VIDIOC_REQBUFS, &q) || q.count < NF) goto bad;
+ 	for (int i = 0; i < NF; i++) { struct v4l2_exportbuffer x = { .type = OUT, .index = i, .flags = O_RDWR | O_CLOEXEC }; if (ioctl(e->fd, VIDIOC_EXPBUF, &x)) goto bad; e->dma[i] = x.fd; }
+ 	q = (struct v4l2_requestbuffers) { .count = NC, .type = CAPTURE, .memory = V4L2_MEMORY_MMAP }; step = "coded buffers"; if (ioctl(e->fd, VIDIOC_REQBUFS, &q) || q.count < NC) goto bad;
+@@ -269,7 +273,7 @@ static gpointer film(gpointer p)
+ 			for (int k = 0; k < 2; k++) { glBindFramebuffer(GL_FRAMEBUFFER, fb[o][k]); glViewport(0, 0, FW >> k, FH >> k); glUniform1i(glGetUniformLocation(prog, "chroma"), k); glUniform2f(glGetUniformLocation(prog, "full"), FW >> k, FH >> k); glDrawArrays(GL_TRIANGLES, 0, 3); }
+ 			glFinish();
+ 			struct v4l2_plane q = { .bytesused = r->size, .length = r->size }; struct v4l2_buffer b = { .index = o, .type = OUT, .memory = V4L2_MEMORY_MMAP, .length = 1, .m.planes = &q, .flags = V4L2_BUF_FLAG_TIMESTAMP_COPY }; b.timestamp.tv_sec = (now - base) / GST_SECOND; b.timestamp.tv_usec = (now - base) % GST_SECOND / 1000;
+-			if (ioctl(r->fd, VIDIOC_QBUF, &b)) { if (!v->lost++) g_warning("encoder: %s", g_strerror(errno)); } else { r->busy[o] = TRUE; r->inside++; v->frames++; } busy += (g_get_monotonic_time() - t0) / 1e3;
++			if (enc_queue(r, &b)) { if (!v->lost++) g_warning("encoder: %s", g_strerror(errno)); } else { r->busy[o] = TRUE; r->inside++; v->frames++; } busy += (g_get_monotonic_time() - t0) / 1e3;
+ 		} else if (ok || !ready || o == NF) { if (base && now > base) v->lost++; }
+ 		g_mutex_lock(&c->lock); give(c, i); g_mutex_unlock(&c->lock); g_free(j);
+ 	}
+@@ -409,7 +413,7 @@ static gpointer film_raw(gpointer p)
+ 			for (int l = 0; l < 2; l++) { glBindFramebuffer(GL_FRAMEBUFFER, fb[o][l]); glViewport(0, 0, w >> l, h >> l); glUniform1i(uk, l); glUniform2f(uf, w >> l, h >> l); glDrawArrays(GL_TRIANGLES, 0, 3); } }
+ 			glFinish(); const GstClockTime at = (now - base) * f->slow;
+ 			struct v4l2_plane pl = { .bytesused = r->size, .length = r->size }; struct v4l2_buffer b = { .index = o, .type = OUT, .memory = V4L2_MEMORY_MMAP, .length = 1, .m.planes = &pl, .flags = V4L2_BUF_FLAG_TIMESTAMP_COPY }; b.timestamp.tv_sec = at / GST_SECOND; b.timestamp.tv_usec = at % GST_SECOND / 1000;
+-			if (ioctl(r->fd, VIDIOC_QBUF, &b)) { if (!v->lost++) g_warning("encoder: %s", g_strerror(errno)); } else { r->busy[o] = TRUE; r->inside++; v->frames++; } busy += (g_get_monotonic_time() - t0) / 1e3;
++			if (enc_queue(r, &b)) { if (!v->lost++) g_warning("encoder: %s", g_strerror(errno)); } else { r->busy[o] = TRUE; r->inside++; v->frames++; } busy += (g_get_monotonic_time() - t0) / 1e3;
+ 		} else { if (!v->lost++) g_warning("film: %s", e ? e->message : "no room in the encoder"); g_clear_error(&e); }
+ 		g_free(j);
+ 	}
+@@ -465,12 +469,12 @@ gboolean ppp_camera_record(PppCamera *c, const char *path, int orient, GError **
+ {
+ 	Video *v = c->v; if (!v || v->pipe) { g_set_error(error, G_IO_ERROR, G_IO_ERROR_BUSY, "Запись уже идёт"); return FALSE; } if (!gst_init_check(NULL, NULL, error)) return FALSE;
+ 	const Film *f = c->film; int w = f ? f->w : FW, h = f ? f->h : FH; if (f) { /* players on the phone pass over the note of a turn in the file: these are drawn the right way up */ v->orient = orient; if (orient == 6 || orient == 8) { w = f->h; h = f->w; } orient = 1; }
+-	Encoder *enc = enc_new(w, h, f ? f->fps : 30, f ? f->bitrate : 17000000); if (!enc) { g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "Аппаратный кодер H.264 недоступен"); return FALSE; }
++	Encoder *enc = enc_new(w, h, f ? f->fps : 30, f ? f->bitrate : 17000000); if (!enc) { g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "Аппаратный кодер видео недоступен"); return FALSE; }
+ 	/* EXIF orientation -> container rotation */
+ 	const char *turn = orient == 6 ? "rotate-90" : orient == 3 ? "rotate-180" : orient == 8 ? "rotate-270" : "rotate-0";
+ 	/* slowed films have no sound; every kind plays at 30 or 60 pictures a second */
+-	g_autofree char *d = g_strdup_printf("appsrc name=v is-live=true do-timestamp=false format=time caps=\"video/x-h264,stream-format=byte-stream,alignment=au,width=%d,height=%d,framerate=%d/1\" ! h264parse ! queue max-size-time=4000000000 max-size-bytes=0 ! mux. "
+-		"%s mp4mux name=mux ! filesink name=out async=false", w, h, f ? f->fps / f->slow : 30, f && f->slow > 1 ? "" :
++	g_autofree char *d = g_strdup_printf("appsrc name=v is-live=true do-timestamp=false format=time caps=\"%s,stream-format=byte-stream,alignment=au,width=%d,height=%d,framerate=%d/1\" ! %s ! queue max-size-time=4000000000 max-size-bytes=0 ! mux. "
++		"%s mp4mux name=mux ! filesink name=out async=false", HEVC(w, h) ? "video/x-h265" : "video/x-h264", w, h, f ? f->fps / f->slow : 30, HEVC(w, h) ? "h265parse ! video/x-h265,stream-format=hvc1" : "h264parse", f && f->slow > 1 ? "" :
+ 		"pulsesrc do-timestamp=true ! audioconvert ! audioresample ! audio/x-raw,rate=48000 ! queue ! fdkaacenc bitrate=128000 ! aacparse ! queue max-size-time=4000000000 ! mux.");
+ 	GstElement *p = gst_parse_launch(d, error); if (!p) { enc_free(enc); return FALSE; } if (error && *error) { enc_free(enc); gst_object_unref(p); return FALSE; } GstElement *o = gst_bin_get_by_name(GST_BIN(p), "out"); g_object_set(o, "location", path, NULL); gst_object_unref(o);
+ 	/* picture and sound against one clock that never starts from zero */
+diff --git a/tools/encode.c b/tools/encode.c
+index e956f6a..4d95fa9 100644
+--- a/tools/encode.c
++++ b/tools/encode.c
+@@ -10,7 +10,7 @@ int main(int argc, char **argv)
+ 		gint64 due = t0 + (gint64) i * 1000000 / fps, now = g_get_monotonic_time(); if (due > now) g_usleep(due - now);
+ 		int o = NF; for (int k = 0; k < 3; k++) { enc_drain(e, src, k ? 20 : 0); for (o = 0; o < NF && e->busy[o]; o++); if (o < NF) break; } if (o == NF) { late++; continue; }
+ 		struct v4l2_plane pl = { .bytesused = e->size, .length = e->size }; struct v4l2_buffer b = { .index = o, .type = OUT, .memory = V4L2_MEMORY_MMAP, .length = 1, .m.planes = &pl, .flags = V4L2_BUF_FLAG_TIMESTAMP_COPY }; b.timestamp.tv_sec = i / fps; b.timestamp.tv_usec = i % fps * 1000000LL / fps;
+-		if (ioctl(e->fd, VIDIOC_QBUF, &b)) { perror("queue"); break; } e->busy[o] = TRUE; e->inside++; sent++;
++		if (enc_queue(e, &b)) { perror("queue"); break; } e->busy[o] = TRUE; e->inside++; sent++;
+ 	}
+ 	for (int k = 0; k < 40 && e->inside > 0; k++) enc_drain(e, src, 50); printf("%dx%d at %d: sent %d of %d, no room %d, left inside %d, %.1f s\n", w, h, fps, sent, n, late, e->inside, (g_get_monotonic_time() - t0) / 1e6); enc_free(e); return 0;
+ }
+-- 
+2.50.1
+
