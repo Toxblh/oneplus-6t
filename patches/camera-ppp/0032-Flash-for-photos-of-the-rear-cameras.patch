@@ -1,0 +1,352 @@
+From 8dd421bb701ccd2c4fe79424cd3d42d94236f10a Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Thu, 24 Dec 2026 22:53:27 +0000
+Subject: [PATCH 32/32] Flash for photos of the rear cameras
+
+Off, when it is dark, always, or a steady light. A torch finds exposure, focus and colour, one pulse of 1 A lights a burst of four frames.
+---
+ data/style.css       |  2 +-
+ src/camera-private.h |  4 ++--
+ src/camera.c         | 55 ++++++++++++++++++++++++++++++++++++++++----
+ src/camera.h         |  1 +
+ src/ppp.vapi         |  1 +
+ src/settings.vala    |  6 ++++-
+ src/window.vala      | 35 ++++++++++++++++++++++++++--
+ tools/shots.c        |  4 ++--
+ tools/ui-fake.c      |  1 +
+ 9 files changed, 97 insertions(+), 12 deletions(-)
+
+diff --git a/data/style.css b/data/style.css
+index 31d4c59..345b83b 100644
+--- a/data/style.css
++++ b/data/style.css
+@@ -5,7 +5,7 @@ window.camera, window.camera .viewfinder { background: #000; color: #fff; }
+ .tools { padding: 2px 8px; }
+ .landscape .tools { padding: 8px 2px; }
+ .tools button { min-width: 44px; min-height: 44px; padding: 0; border-radius: 999px; background: none; color: #fff; font-size: 13px; font-weight: 600; }
+-.tools button:checked { background: #ffd95a; color: #000; }
++.tools button:checked, .tools button.lit { background: #ffd95a; color: #000; }
+ .tools button.on { color: #ffd95a; }
+ 
+ .modes button { min-height: 44px; min-width: 0; padding: 0 3px; border-radius: 0; background: none; box-shadow: none; color: rgba(255,255,255,.72); font-size: 14px; font-weight: 500; }
+diff --git a/src/camera-private.h b/src/camera-private.h
+index a4f5068..9f7889f 100644
+--- a/src/camera-private.h
++++ b/src/camera-private.h
+@@ -54,7 +54,7 @@ typedef struct { guint8 *map; size_t len; int fd; guint8 *raw; /* CAMSS: the dri
+ #define PPP_PIXEL_FILTER (V4L2_CID_USER_BASE + 0x1f00)   /* front, only with the driver from driver/ */
+ #define NBLACK 6            /* frames without light that a long shot takes along */
+ #define PATCHES (32 * 24)
+-typedef struct Shot { guint8 *f[32]; int n, target; int nlong; float ratio; gint parts; /* the last nlong frames have ratio times the light; parts: threads still filling f[] */ gboolean dark, plain; gboolean fixed; /* exposure chosen for this burst */ float us, gain; double rg, bg, ev, zoom; char *path; int orient; gboolean raw; PppDone done; gpointer data; gint64 t0; char *error; int used; double secs; float ease; /* gain the engine's noise is told for, of the real one */ const Model *m; int mb; float (*seen)[32 * 24][4]; /* patches of every frame, against the table's black level */ float bk[32 * 24][4]; int nbk; float over[4]; /* the same of frames without light, see black_frame; astro: what they said */ struct Shot *next; struct Astro *astro; GAsyncQueue *q; gint64 limit; PppQuick quick; gpointer quick_data; } Shot;
++typedef struct Shot { guint8 *f[32]; int n, target; int nlong; float ratio; gint parts; /* the last nlong frames have ratio times the light; parts: threads still filling f[] */ gboolean dark, plain; gboolean fixed; /* exposure chosen for this burst */ float us, gain; double rg, bg, ev, zoom; char *path; int orient; gboolean raw; PppDone done; gpointer data; gint64 t0; char *error; int used; double secs; int flash, calm; float dark_ev; gint64 fired; /* see flash_step */ float ease; /* gain the engine's noise is told for, of the real one */ const Model *m; int mb; float (*seen)[32 * 24][4]; /* patches of every frame, against the table's black level */ float bk[32 * 24][4]; int nbk; float over[4]; /* the same of frames without light, see black_frame; astro: what they said */ struct Shot *next; struct Astro *astro; GAsyncQueue *q; gint64 limit; PppQuick quick; gpointer quick_data; } Shot;
+ 
+ /* what the viewfinder needs of the newest frame, under a lock of its own */
+ enum { TILES = 16 * 12 };
+@@ -82,7 +82,7 @@ struct _PppCamera {
+ 	float tile[TILES], track, rgoal, bgoal;       /* parts of the last picture, its brightness as the exposure moves it; where the white balance is going */ float hpath[3], hmap[6]; float crop; /* part of the picture a steadied film shows, 0: all */ gboolean rolling; /* a film from RAW is being recorded */ /* path at the picture in the history */
+ 	float fcol[1024], frow[768]; guint16 prow[192], pcol[256]; gboolean pvalid; float speed; int calm; float tmax; float px, py, sx, sy, step; /* path of the picture and its smoothed copy, sensor px */   /* hand movement, sensor px per ms */
+ 	double fps; gint64 last; int rot;            /* quarter turns of the picture: 1 portrait, 0 and 2 landscape */ double zoom, ev;
+-	int steadiness;
++	int steadiness, flash; /* 0 off, 1 when dark, 2 always */
+ 	PppQuick quick; gpointer quick_data;
+ 	/* GL */
+ 	float lookm[9]; gboolean looked; int drawn; gint64 drawn_at; guint cells, cfb, develop, hist[2], hfb[2], ntex, nfb, clean, dark; int hw, hh, hnow, hrot; float hzoom; guint tex[NBUF], prog, lens, tone, vao; EGLImage img[NBUF]; gboolean gl;
+diff --git a/src/camera.c b/src/camera.c
+index 4d7ba99..4aa3215 100644
+--- a/src/camera.c
++++ b/src/camera.c
+@@ -531,10 +531,10 @@ static GByteArray *exif(const Shot *s)
+ {
+ 	GByteArray *a = g_byte_array_new(); g_autoptr(GDateTime) t = g_date_time_new_now_local(); g_autofree char *d = g_date_time_format(t, "%Y:%m:%d %c->h:%M:%S");
+ 	g_byte_array_append(a, (const guint8 *) "Exif\0\0II*\0", 10); put(a, 8, 4);
+-	enum { DATA = 8 + 2 + 5 * 12 + 4, SUB = DATA + 8 + 16 + 20, SDATA = SUB + 2 + 5 * 12 + 4 };
++	enum { DATA = 8 + 2 + 5 * 12 + 4, SUB = DATA + 8 + 16 + 20, SDATA = SUB + 2 + 6 * 12 + 4 };
+ 	put(a, 5, 2); entry(a, 0x10f, 2, 7, DATA); entry(a, 0x110, 2, 14, DATA + 8); entry(a, 0x112, 3, 1, s->orient); entry(a, 0x132, 2, 20, DATA + 24); entry(a, 0x8769, 4, 1, SUB); put(a, 0, 4);
+ 	char mk[8] = "PINE64", md[16] = "PinePhone Pro"; if (s->m->camss) { memcpy(mk, "OnePlus", 8); memcpy(md, "OnePlus 6T\0\0\0\0\0", 16); } g_byte_array_append(a, (guint8 *) mk, 8); g_byte_array_append(a, (guint8 *) md, 16); g_byte_array_append(a, (guint8 *) d, 20);
+-	put(a, 5, 2); entry(a, 0x829a, 5, 1, SDATA); entry(a, 0x829d, 5, 1, SDATA + 8); entry(a, 0x8827, 3, 1, MIN(65535, lrint(s->gain * 100))); entry(a, 0x9003, 2, 20, SDATA + 24); entry(a, 0x920a, 5, 1, SDATA + 16); put(a, 0, 4);
++	put(a, 6, 2); entry(a, 0x829a, 5, 1, SDATA); entry(a, 0x829d, 5, 1, SDATA + 8); entry(a, 0x8827, 3, 1, MIN(65535, lrint(s->gain * 100))); entry(a, 0x9003, 2, 20, SDATA + 24); entry(a, 0x9209, 3, 1, s->flash ? 1 : 0); entry(a, 0x920a, 5, 1, SDATA + 16); put(a, 0, 4);
+ 	put(a, lrint(s->us), 4); put(a, 1000000, 4); put(a, s->m->fnumber, 4); put(a, 10, 4); put(a, s->m->focal, 4); put(a, 100, 4); g_byte_array_append(a, (guint8 *) d, 20); return a;
+ }
+ /* one JPEG in memory: channels 3 (colour, full detail, with the photo's data) or 1 */
+@@ -628,6 +628,44 @@ static void quick(PppCamera *c, const Shot *s, const guint8 *frame, const Buf *b
+ }
+ void ppp_camera_set_quick(PppCamera *c, PppQuick fn, gpointer data) { c->quick = fn; c->quick_data = data; }
+ 
++/* ---- flash ---- */
++/* The white LED: first a torch, by which exposure, focus and colour are found, then one pulse that lights a whole burst. The exposure
++ * under the pulse follows from the light before, the light of the torch and how much stronger the pulse is. The kernel driver and
++ * the chip end the pulse by themselves and lower the current of a hot LED. */
++#define TORCH 153                /* of 255: 300 mA, as OxygenOS has it */
++#define FLASH_UA 1000000         /* OxygenOS too; the chip could do half as much again */
++#define FLASH_US 280000
++#define FLASH_FRAMES 4
++#define FLASH_POWER 3.f          /* pulse over torch, measured 2.9 to 3.3; PPP_FLASH_POWER */
++#define FLASH_DARK 150000        /* light (time x gain) from which on `auto` flashes: where a photo would become a night shot */
++enum { FLASH_NONE, FLASH_METER, FLASH_SET, FLASH_FIRE, FLASH_LIT, FLASH_LATE };
++static gboolean led(const char *knob, int v)
++{
++	g_autofree char *p = g_strconcat("/sys/class/leds/white:flash/", knob, NULL), *s = g_strdup_printf("%d", v); const int fd = open(p, O_WRONLY | O_CLOEXEC); const gboolean ok = fd >= 0 && write(fd, s, strlen(s)) > 0; if (fd >= 0) close(fd); return ok;
++}
++static void flash_off(void) { led("flash_strobe", 0); led("brightness", 0); }
++/* one step a frame, under the lock; TRUE: this frame is lit from its first row to its last */
++static gboolean flash_step(PppCamera *c, Shot *s, gint64 t)
++{
++	const gint64 now = g_get_monotonic_time();
++	switch (s->flash) {
++	case FLASH_METER: { /* the torch is on: until exposure and lens have been at rest for some frames */
++		s->calm = c->settle || c->fwait || c->climb || c->fstate == PPP_FOCUS_SEEKING ? 0 : s->calm + 1;
++		if (now - s->t0 < 400000 || (s->calm < 4 && now - s->t0 < 1800000)) return FALSE;
++		const char *k = g_getenv("PPP_FLASH_POWER"); const float ev = 1 / (1 / s->dark_ev + (k ? atof(k) : FLASH_POWER) * MAX(1 / MAX(c->tev, 1) - 1 / s->dark_ev, 0)), us = CLAMP(ev / PPP_LEAST_GAIN(c), 100, 20000);
++		g_message("flash: light %.0f, with the torch %.0f (mean %.0f at %.0f), for the pulse %.0f", s->dark_ev, c->tev, c->level, c->us * c->gain, ev); s->fixed = TRUE; ppp_expose(c, us, CLAMP(ev / us, PPP_LEAST_GAIN(c), 16)); s->flash = FLASH_SET; return FALSE; }
++	case FLASH_SET: if (!c->settle) { led("brightness", 0); s->flash = FLASH_FIRE; } return FALSE; /* the LED core switches the torch off a little later, on a thread of its own */
++	case FLASH_FIRE: { const char *k = g_getenv("PPP_FLASH_UA"); const int ua = k ? CLAMP(atoi(k), 25000, FLASH_UA) : FLASH_UA;
++		if (led("flash_brightness", ua) && led("flash_timeout", FLASH_US) && led("flash_strobe", 1)) s->flash = FLASH_LIT; else { s->flash = FLASH_LATE; g_message("flash: %s", g_strerror(errno)); }
++		s->fired = g_get_monotonic_time(); return FALSE; }
++	case FLASH_LIT: { const gint64 read = c->rh * c->line_us; /* t is somewhere in the readout: keep all of one away on both sides */
++		if (t - read - c->us > s->fired && t + read < s->fired + FLASH_US) return TRUE;
++		if (now > s->fired + FLASH_US + 100000) { flash_off(); if (s->n) { s->target = s->n; ppp_expose(c, 0, s->gain); } else { s->flash = FLASH_LATE; g_message("flash: no frame was lit"); } }
++		return FALSE; }
++	default: return TRUE;
++	}
++}
++void ppp_camera_set_flash(PppCamera *c, int mode) { g_mutex_lock(&c->lock); c->flash = mode; g_mutex_unlock(&c->lock); }
+ typedef struct { PppCamera *c; Shot *s; int id[HOLD]; } Copy;
+ static gpointer run(gpointer p)
+ {
+@@ -650,6 +688,7 @@ static gpointer run(gpointer p)
+ 		if (c->settle && t > c->asked && --c->settle == 0) { c->us = c->tus; c->gain = c->tgain; } /* frames that waited in the queue while a burst was copied are older than the change: a lit one passed for black, and night photos turned green */
+ 		q->us = c->us; q->gain = c->gain; q->focus = c->fpos; q->steady = !c->settle && !c->fwait; q->seq = ++c->seq;
+ 		Shot *w = c->want;
++		if (w && w->flash && w->n < w->target && !flash_step(c, w, t)) w = NULL;
+ 		if (w) { if (c->settle || c->fwait || (!w->n && (c->fstate == PPP_FOCUS_SEEKING || c->climb) && g_get_monotonic_time() - w->t0 < 1500000) /* a burst stops the lens where it is: not halfway up */) w = NULL; else if (c->wskip) { c->wskip--; w = NULL; } }
+ 		g_mutex_unlock(&c->lock);
+ 		if (w && q->raw && !q->whole) unpack(c, q);
+@@ -665,9 +704,11 @@ static gpointer run(gpointer p)
+ 			black_frame(w, q->map, c->stride, q->gain); if (w->nbk == NBLACK) { g_mutex_lock(&c->lock); c->want = w->next; ppp_expose(c, c->saved_us, c->saved_gain); g_mutex_unlock(&c->lock); submit(w); }
+ 			w = NULL;
+ 		}
++		if (w && w->flash && !w->n) { float rg, bg; c->m->eng->scene(q->gain, q->us * q->gain); c->m->eng->estimate_light(q->map + (size_t) c->m->oy * c->stride + c->m->ox * 2, c->stride, PPP_LIVE, &rg, &bg); w->rg = rg; w->bg = bg; } /* the colour of the pulse and the room together */
+ 		if (w) { /* tripod: copy while the next frame is being exposed */
+ 			if (w->dark) { w->f[w->n] = g_malloc((size_t) c->m->eng->w * c->m->eng->h); pack(c->m, q->map, c->stride, w->f[w->n]); } else { w->f[w->n] = take(c, w, q, q->gain); if (w->fixed) { if (!w->seen) w->seen = g_malloc(sizeof *w->seen * 32); patches(c->m, q->map, c->stride, q->gain, w->seen[w->n]); } } if (!w->n && !w->dark) quick(c, w, w->f[0], q, c->white); w->n++; if (w->nlong) w->ratio = q->us / w->us; else { w->us = q->us; w->gain = q->gain; }
+ 			if (w->dark && w->n == w->target / 2) { g_mutex_lock(&c->lock); ppp_expose(c, 60000, 6); g_mutex_unlock(&c->lock); }
++			if (w->flash && w->n == w->target) { flash_off(); g_message("flash: %d frames lit, the last %.0f ms after the start, mean %.0f at %.0f", w->n, (t - w->fired) / 1e3, q->mean, q->us * q->gain); }
+ 			if (w->n == w->target) { const gboolean more = w->fixed && !w->dark && !w->nlong; g_mutex_lock(&c->lock); if (more) ppp_expose(c, 0, w->gain); else { c->want = w->next; if (w->fixed) ppp_expose(c, c->saved_us, c->saved_gain); } g_mutex_unlock(&c->lock); if (!more && (!w->nlong || g_atomic_int_dec_and_test(&w->parts))) submit(w); }
+ 		}
+ 		/* To the screen before focusing, which takes up to 20 ms: the picture used to wait for it, now less, now more. Metering
+@@ -714,12 +755,17 @@ void ppp_camera_shoot(PppCamera *c, const char *path, int orient, PppMode mode,
+ 	const gboolean fast = mode == PPP_MODE_FAST; if (fast) mode = PPP_MODE_PHOTO;
+ 	Shot *s = g_new0(Shot, 1); s->m = c->m; s->plain = c->plain; s->path = g_strdup(path); s->orient = orient; s->raw = raw; s->done = done; s->data = data; s->t0 = g_get_monotonic_time(); g_atomic_int_inc(&pending);
+ 	g_mutex_lock(&c->lock); s->rg = c->rg; s->bg = c->bg; s->ev = c->ev; s->zoom = c->zoom; if (mode == PPP_MODE_PHOTO && front_whole(c)) s->m = &FRONT_WHOLE; s->ease = c->m == s->m ? PPP_EASE(c) : 1;
+-	if (mode == PPP_MODE_PHOTO && c->want && (!c->want->fixed || c->want->nlong) && !c->failure) { /* a second tap while the first burst is still coming in: next in line */
++	if (mode == PPP_MODE_PHOTO && c->want && !c->want->flash && (!c->want->fixed || c->want->nlong) && !c->failure) { /* a second tap while the first burst is still coming in: next in line */
+ 		s->mb = (s->zoom >= 1.95 ? HOLD : BURST) * ((s->m->eng->w * s->m->eng->h) >> 19); s->target = s->zoom >= 1.95 ? HOLD : BURST; Shot *l = c->want; int k = 0; while (l->next) { l = l->next; k++; }
+ 		if (k < 3 && g_atomic_int_add(&pending_mb, s->mb) + s->mb <= 1300) { l->next = s; g_mutex_unlock(&c->lock); return; }
+ 		s->error = g_strdup("Очередь снимков полна, подождите немного"); g_mutex_unlock(&c->lock); g_idle_add(finished, s); return;
+ 	}
+ 	if (c->video || c->failure || c->want || !c->nheld) { s->error = g_strdup(c->failure ? c->failure : "Камера ещё занята предыдущим снимком"); g_mutex_unlock(&c->lock); g_idle_add(finished, s); return; }
++	if (mode == PPP_MODE_PHOTO && c->flash && c->m->camss && c->lfd >= 0 && (c->flash == 2 || c->tev > FLASH_DARK)) {
++		s->mb = FLASH_FRAMES * ((c->m->eng->w * c->m->eng->h) >> 19); if (g_atomic_int_add(&pending_mb, s->mb) + s->mb > 1300) { s->error = g_strdup("Очередь снимков полна, подождите немного"); g_mutex_unlock(&c->lock); g_idle_add(finished, s); return; }
++		s->flash = FLASH_METER; s->target = FLASH_FRAMES; s->dark_ev = MAX(c->tev, 1); c->saved_us = c->tus; c->saved_gain = c->tgain; led("brightness", TORCH);
++		if (!c->tapped || c->fstate == PPP_FOCUS_FAILED) { c->fstate = PPP_FOCUS_SEEKING; c->fiter = c->sweep = c->foff = c->climb = 0; } /* now it can see */ c->want = s; g_mutex_unlock(&c->lock); return;
++	}
+ 	/* In the dark an ordinary photo is taken the night way: a second or two of light instead of a quarter. Nothing else, no
+ 	 * filter and no network, came close on the yard at night. Not for the front camera (faces move) and not for zoom. */
+ 	if (mode == PPP_MODE_PHOTO && !fast && !c->m->front && s->zoom < 1.95 && c->tev > 150000 && !g_getenv("PPP_BRACKET")) { mode = PPP_MODE_NIGHT; g_message("dark: taken as a night photo"); }
+@@ -969,7 +1015,7 @@ void ppp_camera_set_rotation(PppCamera *c, int quarter_turns) { g_mutex_lock(&c-
+ void ppp_camera_move_lens(PppCamera *c, int pos) { g_mutex_lock(&c->lock); ppp_lens(c, pos); c->foff = 0; c->climb = 0; c->fstart = g_get_monotonic_time(); g_mutex_unlock(&c->lock); }
+ void ppp_camera_set_zoom(PppCamera *c, double z) { g_mutex_lock(&c->lock); c->zoom = CLAMP(z, 1, 8); g_mutex_unlock(&c->lock); }
+ void ppp_camera_set_brightness(PppCamera *c, double ev) { g_mutex_lock(&c->lock); c->ev = CLAMP(ev, -3, 3); g_mutex_unlock(&c->lock); }
+-double ppp_camera_get_progress(PppCamera *c) { if (g_mutex_trylock(&c->lock)) { c->progress = c->want && c->want->fixed ? c->want->n / (double) c->want->target : -1; /* ordinary photos queue up, the button stays free */ g_mutex_unlock(&c->lock); } return c->progress; }
++double ppp_camera_get_progress(PppCamera *c) { if (g_mutex_trylock(&c->lock)) { c->progress = c->want && (c->want->fixed || c->want->flash) ? c->want->n / (double) c->want->target : -1; /* ordinary photos queue up, the button stays free */ g_mutex_unlock(&c->lock); } return c->progress; }
+ char *ppp_camera_describe(PppCamera *c)
+ {
+ 	if (!c->said || g_mutex_trylock(&c->lock)) { gboolean first = !c->said; g_free(c->said); if (first) g_mutex_lock(&c->lock); c->said = g_strdup_printf("%.0f к/с  1/%.0f  ISO %.0f  фокус %d  рука %.1f", c->fps, 1e6 / MAX(c->us, 1), c->gain * 100, c->fpos, c->speed * 10); g_mutex_unlock(&c->lock); } return g_strdup(c->said);
+@@ -996,6 +1042,7 @@ void ppp_camera_free(PppCamera *c)
+ 	if (!c) return; g_atomic_int_set(&c->quit, 1); if (c->thread) g_thread_join(c->thread);
+ 	for (;;) { g_mutex_lock(&c->lock); int k = c->nfrozen; g_mutex_unlock(&c->lock); if (!k) break; g_usleep(5000); }
+ 	if (c->want && c->want->astro) { c->want->quick = NULL; g_async_queue_push(c->want->q, c->want); c->want = NULL; } /* its frames live in the sums, not in f[]: finish with what there is */
++	if (c->want && c->want->flash) flash_off();
+ 	for (Shot *w = c->want, *next; w; w = next) { next = w->next; if (w->nlong) { /* the short frames are a photo already */ const int n = w->target - w->nlong; while (w->n > n) g_free(w->f[--w->n]); w->nlong = 0; if (g_atomic_int_dec_and_test(&w->parts)) submit(w); continue; } for (int i = 0; i < w->n; i++) g_free(w->f[i]); w->n = 0; g_free(w->seen); w->seen = NULL; w->error = g_strdup("Съёмка прервана"); g_idle_add(finished, w); }
+ 	if (c->lfd >= 0) last_focus = c->fpos; ppp_phase_free(c); /* first: nobody takes its lines while a film is being closed */ ppp_video_free(c); ppp_isp_free(c); if (c->ifd >= 0) close(c->ifd); if (c->phfd >= 0) close(c->phfd);
+ 	int t = CAPTURE; if (c->vfd >= 0) ioctl(c->vfd, VIDIOC_STREAMOFF, &t);
+diff --git a/src/camera.h b/src/camera.h
+index 141a562..5a0e168 100644
+--- a/src/camera.h
++++ b/src/camera.h
+@@ -27,6 +27,7 @@ void ppp_camera_set_rotation(PppCamera *c, int quarter_turns);            /* 1 p
+ void ppp_camera_move_lens(PppCamera *c, int position);
+ PppFocus ppp_camera_get_focus(PppCamera *c);
+ void ppp_camera_set_zoom(PppCamera *c, double zoom);                      /* 1..8, centre crop */
++void ppp_camera_set_flash(PppCamera *c, int mode);                        /* photos of the rear cameras: 0 off, 1 when it is dark, 2 always */
+ void ppp_camera_set_brightness(PppCamera *c, double stops);
+ double ppp_camera_get_progress(PppCamera *c);                             /* 0..1 while a night or tripod burst is exposed, else -1 */
+ char *ppp_camera_describe(PppCamera *c);
+diff --git a/src/ppp.vapi b/src/ppp.vapi
+index c9be59e..1e1955e 100644
+--- a/src/ppp.vapi
++++ b/src/ppp.vapi
+@@ -33,6 +33,7 @@ namespace Ppp {
+ 		public void set_rotation (int quarter_turns);
+ 		public void set_zoom (double zoom);
+ 		public void set_brightness (double stops);
++		public void set_flash (int mode);
+ #if PPP_LOCK
+ 		public void set_lock (bool on);
+ #endif
+diff --git a/src/settings.vala b/src/settings.vala
+index e5521cc..22429bd 100644
+--- a/src/settings.vala
++++ b/src/settings.vala
+@@ -9,6 +9,8 @@ public class CameraPpp.Settings : Object {
+ 	public int film { get; set; }              /* see Ppp.film_name */
+ 	public bool fast { get; set; }             /* photos: no night shot by itself in the dark */
+ 
++	public int flash { get; set; }             /* photos: 0 off, 1 when it is dark, 2 always */
++
+ 	private string path = Path.build_filename (Environment.get_user_config_dir (), "camera-ppp.ini");
+ 
+ 	construct {
+@@ -22,7 +24,8 @@ public class CameraPpp.Settings : Object {
+ 			steadiness = f.get_integer ("camera", "steadiness").clamp (0, 2);
+ 			volume_keys = f.get_boolean ("camera", "volume-keys");
+ 			film = f.get_integer ("camera", "film").clamp (0, 9);
+-			fast = f.get_boolean ("camera", "fast"); /* new keys last: an older file ends the reading here */
++			fast = f.get_boolean ("camera", "fast");
++			flash = f.get_integer ("camera", "flash").clamp (0, 2); /* new keys last: an older file ends the reading here */
+ 		} catch (Error e) {
+ 			/* first start */
+ 		}
+@@ -43,6 +46,7 @@ public class CameraPpp.Settings : Object {
+ 		f.set_boolean ("camera", "volume-keys", volume_keys);
+ 		f.set_integer ("camera", "film", film);
+ 		f.set_boolean ("camera", "fast", fast);
++		f.set_integer ("camera", "flash", flash);
+ 		try {
+ 			DirUtils.create_with_parents (Environment.get_user_config_dir (), 0700);
+ 			f.save_to_file (path);
+diff --git a/src/window.vala b/src/window.vala
+index fb737c5..a9dc18f 100644
+--- a/src/window.vala
++++ b/src/window.vala
+@@ -54,6 +54,7 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 	private Gtk.Button shutter;
+ 	private Gtk.DrawingArea shutter_ring;
+ 	private Gtk.ToggleButton torch;
++	private Gtk.Button flash; /* photos: off, when it is dark, always, a steady light; elsewhere `torch` */
+ 	private Gtk.Button timer;
+ 	private Gtk.Label details;
+ 	private Gtk.Label hint;
+@@ -194,6 +195,16 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 		torch = new Gtk.ToggleButton () { tooltip_text = "Подсветка" };
+ 		glyph (torch, "ppp-flash-symbolic");
+ 		torch.toggled.connect (() => light (torch.active));
++		flash = new Gtk.Button () { tooltip_text = "Вспышка" };
++		flash.clicked.connect (() => {
++			/* off, auto, on, torch, off */
++			var was = torch.active ? 3 : settings.flash;
++			torch.active = was == 2;
++			settings.flash = was >= 2 ? 0 : was + 1;
++			say (torch.active ? "Подсветка" : settings.flash == 0 ? "Без вспышки" : settings.flash == 1 ? "Вспышка в темноте" : "Вспышка всегда", 2);
++		});
++		settings.notify["flash"].connect (show_flash);
++		torch.notify["active"].connect (show_flash);
+ 		timer = new Gtk.Button () { tooltip_text = "Таймер" };
+ 		timer.clicked.connect (() => settings.timer = (settings.timer + 1) % 3);
+ 		settings.notify["timer"].connect (show_timer);
+@@ -217,7 +228,7 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 		menu.clicked.connect (open_settings);
+ 		tools = new Gtk.Box (HORIZONTAL, 0) { homogeneous = true };
+ 		tools.add_css_class ("tools");
+-		foreach (var b in new Gtk.Button[] { torch, timer, ev_button, grid, menu }) {
++		foreach (var b in new Gtk.Button[] { torch, flash, timer, ev_button, grid, menu }) {
+ 			b.halign = b.valign = CENTER;
+ 			tools.append (b);
+ 		}
+@@ -282,6 +293,7 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 		toasts = new Adw.ToastOverlay () { child = page };
+ 		content = toasts;
+ 		mode_buttons[mode].active = true;
++		show_flash ();
+ 		place_dials ();
+ 
+ 		/* volume keys: see grab_keys */
+@@ -379,6 +391,7 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 		/* the same things a finger can do, for tools/act.sh */
+ 		add_action (new PropertyAction ("volume-keys", settings, "volume-keys"));
+ 		add_action (new PropertyAction ("timer", settings, "timer"));
++		add_action (new PropertyAction ("flash", settings, "flash"));
+ 		add_action (new PropertyAction ("torch", torch, "active"));
+ 		a = new SimpleAction ("ev", VariantType.DOUBLE);
+ 		a.activate.connect ((v) => view.set_stops (v.get_double ()));
+@@ -551,6 +564,7 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 		mode = m;
+ 		for (int i = 0; i < mode_buttons.length; i++)
+ 			mode_buttons[i].active = i == m;
++		show_flash ();
+ 		if (pipeline)
+ 			restart ();
+ 		else
+@@ -631,6 +645,23 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 			timer.remove_css_class ("on");
+ 	}
+ 
++	private void show_flash () {
++		flash.visible = mode == PHOTO;
++		torch.visible = mode != PHOTO;
++		flash.sensitive = torch.sensitive = !front;
++		glyph (flash, !torch.active && settings.flash == 1 ? null : "ppp-flash-symbolic", "Авто");
++		if (torch.active)
++			flash.add_css_class ("lit");
++		else
++			flash.remove_css_class ("lit");
++		if (settings.flash > 0 && !torch.active)
++			flash.add_css_class ("on");
++		else
++			flash.remove_css_class ("on");
++		if (camera != null)
++			camera.set_flash (torch.active ? 0 : settings.flash);
++	}
++
+ 	private void show_ev () {
+ 		var e = view.ev;
+ 		bright.value = e;
+@@ -722,7 +753,7 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 			shutter.add_css_class ("video");
+ 		else
+ 			shutter.remove_css_class ("video");
+-		torch.sensitive = !front;
++		show_flash ();
+ 		arrange ();
+ 		turn ();
+ 		stack.visible_child_name = "view";
+diff --git a/tools/shots.c b/tools/shots.c
+index dee5e62..d8f37ec 100644
+--- a/tools/shots.c
++++ b/tools/shots.c
+@@ -1,9 +1,9 @@
+-/* One photo with each camera, without the window: shots DIR [CAMERA]; FAST=1: no night shot by itself */
++/* One photo with each camera, without the window: shots DIR [CAMERA]; FAST=1: no night shot by itself; FLASH=1, 2: when dark, always */
+ #include "../src/camera.h"
+ #include <stdio.h>
+ #include <stdlib.h>
+ static GMainLoop *loop; static void done(const char *p, const char *e, double s, int n, gpointer d) { printf("%s %s, %d frames, %.1f s\n", p, e ? e : "ok", n, s); g_main_loop_quit(loop); }
+ int main(int argc, char **argv)
+ {
+-	loop = g_main_loop_new(NULL, FALSE); const char *name[3] = { "rear", "front", "rear2" }; for (int k = 0; k < ppp_cameras(); k++) { if (argc > 2 && atoi(argv[2]) != k) continue; GError *e = NULL; PppCamera *c = ppp_camera_new(k, FALSE, &e); if (!c) { puts(e->message); return 1; } if (g_getenv("TAP")) { double x, y; sscanf(g_getenv("TAP"), "%lf,%lf", &x, &y); g_usleep(1000000); ppp_camera_focus_at(c, x, y); } /* metering on that spot */ if (g_getenv("ZOOM")) ppp_camera_set_zoom(c, atof(g_getenv("ZOOM"))); g_usleep(3500000); puts(ppp_camera_describe(c)); g_autofree char *p = g_strdup_printf("%s/%s.jpg", argv[1], name[k]); ppp_camera_shoot(c, p, 1, g_getenv("FAST") ? PPP_MODE_FAST : PPP_MODE_PHOTO, g_getenv("PPP_RAW") != NULL, done, NULL); g_main_loop_run(loop); ppp_camera_free(c); } return 0;
++	loop = g_main_loop_new(NULL, FALSE); const char *name[3] = { "rear", "front", "rear2" }; for (int k = 0; k < ppp_cameras(); k++) { if (argc > 2 && atoi(argv[2]) != k) continue; GError *e = NULL; PppCamera *c = ppp_camera_new(k, FALSE, &e); if (!c) { puts(e->message); return 1; } if (g_getenv("TAP")) { double x, y; sscanf(g_getenv("TAP"), "%lf,%lf", &x, &y); g_usleep(1000000); ppp_camera_focus_at(c, x, y); } /* metering on that spot */ if (g_getenv("FLASH")) ppp_camera_set_flash(c, atoi(g_getenv("FLASH"))); if (g_getenv("ZOOM")) ppp_camera_set_zoom(c, atof(g_getenv("ZOOM"))); g_usleep(3500000); puts(ppp_camera_describe(c)); g_autofree char *p = g_strdup_printf("%s/%s.jpg", argv[1], name[k]); ppp_camera_shoot(c, p, 1, g_getenv("FAST") ? PPP_MODE_FAST : PPP_MODE_PHOTO, g_getenv("PPP_RAW") != NULL, done, NULL); g_main_loop_run(loop); ppp_camera_free(c); } return 0;
+ }
+diff --git a/tools/ui-fake.c b/tools/ui-fake.c
+index ef12083..d3ed8cd 100644
+--- a/tools/ui-fake.c
++++ b/tools/ui-fake.c
+@@ -45,6 +45,7 @@ void ppp_camera_move_lens(PppCamera *c, int p) { (void) c; (void) p; }
+ PppFocus ppp_camera_get_focus(PppCamera *c) { return g_get_monotonic_time() - c->focused < 400000 ? PPP_FOCUS_SEEKING : PPP_FOCUS_LOCKED; }
+ void ppp_camera_set_zoom(PppCamera *c, double z) { c->zoom = CLAMP(z, 1, 8); }
+ void ppp_camera_set_brightness(PppCamera *c, double ev) { c->ev = ev; }
++void ppp_camera_set_flash(PppCamera *c, int mode) { (void) c; (void) mode; }
+ double ppp_camera_get_progress(PppCamera *c) { if (!c->shot) return -1; double p = (g_get_monotonic_time() - c->shot) / 1e6 / c->took; if (p < 1) return p; c->shot = 0; g_idle_add(finish, c); return -1; }
+ char *ppp_camera_describe(PppCamera *c) { return g_strdup_printf("29 к/с  1/50  ISO 200  фокус 240  рука 0.3  зум %.2f", c->zoom); }
+ void ppp_camera_shoot(PppCamera *c, const char *path, int orientation, PppMode mode, gboolean raw, PppDone done, gpointer data)
+-- 
+2.50.1
+

@@ -1,0 +1,201 @@
+From e659f2033b2f6a3528bc0f43a812df180ea91e60 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Thu, 24 Dec 2026 22:53:19 +0000
+Subject: [PATCH 31/32] Front photos of the IMX371 have all 16 megapixels, down
+ to ISO 800 of light
+
+The sensor runs in its full 4-cell mode, binned here for the viewfinder; the photo takes every sample. Above gain 8 it is binned as before.
+---
+ src/camera-private.h      |  4 +++-
+ src/camera.c              | 47 +++++++++++++++++++++++++++------------
+ src/process-imx371-full.c |  7 +++---
+ 3 files changed, 40 insertions(+), 18 deletions(-)
+
+diff --git a/src/camera-private.h b/src/camera-private.h
+index 0bb7a31..a4f5068 100644
+--- a/src/camera-private.h
++++ b/src/camera-private.h
+@@ -44,6 +44,8 @@ typedef struct { const char *name; Model m; int w, h, fps, slow, bitrate; } Film
+ #define PD_STEP 62.f            /* lens steps per pixel of phase shift */
+ #define PD_GOOD .14f
+ #define PPP_DIGITAL(c) ((c)->m->digital ? (c)->m->digital : (c)->m->front ? 512 : 1024)   /* the drivers' digital gain, 256 being one; see ppp_expose */
++/* IMX371 binned here and not by the sensor: half the light and half the noise at the same gain (measured) */
++#define PPP_EASE(c) ((c)->bin == 2 && (c)->m->front ? .5f : 1.f)
+ #define PPP_LEAST_GAIN(c) (256.f / PPP_DIGITAL(c))
+ /* read noise of a sample in 8-bit units, measured (tools/noise.c); with a fixed 1.5 noise passed for texture in the dark and the focus chased it */
+ #define NOISE_FLOOR(c, g) ((c)->m->camss ? .03f + .0024f * (g) * (g) : (c)->m->front ? .3f + .015f * (g) * (g) : .04f + .105f * (g) * (g))
+@@ -52,7 +54,7 @@ typedef struct { guint8 *map; size_t len; int fd; guint8 *raw; /* CAMSS: the dri
+ #define PPP_PIXEL_FILTER (V4L2_CID_USER_BASE + 0x1f00)   /* front, only with the driver from driver/ */
+ #define NBLACK 6            /* frames without light that a long shot takes along */
+ #define PATCHES (32 * 24)
+-typedef struct Shot { guint8 *f[32]; int n, target; int nlong; float ratio; gint parts; /* the last nlong frames have ratio times the light; parts: threads still filling f[] */ gboolean dark, plain; gboolean fixed; /* exposure chosen for this burst */ float us, gain; double rg, bg, ev, zoom; char *path; int orient; gboolean raw; PppDone done; gpointer data; gint64 t0; char *error; int used; double secs; const Model *m; int mb; float (*seen)[32 * 24][4]; /* patches of every frame, against the table's black level */ float bk[32 * 24][4]; int nbk; float over[4]; /* the same of frames without light, see black_frame; astro: what they said */ struct Shot *next; struct Astro *astro; GAsyncQueue *q; gint64 limit; PppQuick quick; gpointer quick_data; } Shot;
++typedef struct Shot { guint8 *f[32]; int n, target; int nlong; float ratio; gint parts; /* the last nlong frames have ratio times the light; parts: threads still filling f[] */ gboolean dark, plain; gboolean fixed; /* exposure chosen for this burst */ float us, gain; double rg, bg, ev, zoom; char *path; int orient; gboolean raw; PppDone done; gpointer data; gint64 t0; char *error; int used; double secs; float ease; /* gain the engine's noise is told for, of the real one */ const Model *m; int mb; float (*seen)[32 * 24][4]; /* patches of every frame, against the table's black level */ float bk[32 * 24][4]; int nbk; float over[4]; /* the same of frames without light, see black_frame; astro: what they said */ struct Shot *next; struct Astro *astro; GAsyncQueue *q; gint64 limit; PppQuick quick; gpointer quick_data; } Shot;
+ 
+ /* what the viewfinder needs of the newest frame, under a lock of its own */
+ enum { TILES = 16 * 12 };
+diff --git a/src/camera.c b/src/camera.c
+index c5d8d7a..4d7ba99 100644
+--- a/src/camera.c
++++ b/src/camera.c
+@@ -36,6 +36,9 @@ static const Model MODELS[2] = {
+ 	{ "imx371", &ppp_imx371, TRUE, 2304, 1728, 0, 0, MEDIA_BUS_FMT_SRGGB10_1X10, V4L2_PIX_FMT_SRGGB10P, 56, 10, 0, 0, 0, 0, 300, 20, TRUE, 256, 0, { 0 }, 0 },
+ 	{ "imx376", &ppp_imx376, FALSE, 2592, 1940, 0, 2, MEDIA_BUS_FMT_SRGGB10_1X10, V4L2_PIX_FMT_SRGGB10P, 75, 10, 0, 0, 0, 0, 425, 17, TRUE, 256, 0, { 0 }, 2 },
+ };
++/* the front camera with all samples of its 4-cell mosaic: photos in good light, see front_whole */
++static const Model FRONT_WHOLE = { "imx371", &ppp_imx371_full, TRUE, 4608, 3456, 0, 0, MEDIA_BUS_FMT_SRGGB10_1X10, V4L2_PIX_FMT_SRGGB10P, 56, 10, 0, 0, 0, 0, 300, 20, TRUE, 256, 0, { 0 }, 0 };
++#define WHOLE_GAIN 8.f          /* above it the samples have too little light each: added by fours */
+ static gboolean is_op6t(void)
+ {
+ 	static int k = -1; if (k < 0) { g_autofree char *d = NULL; gsize n = 0; k = 0; if (g_file_get_contents("/proc/device-tree/compatible", &d, &n, NULL)) for (gsize i = 0; i < n; i += strlen(d + i) + 1) k |= !strcmp(d + i, "oneplus,fajita") || !strcmp(d + i, "oneplus,enchilada"); }
+@@ -60,7 +63,7 @@ int ppp_cameras(void) { return is_op6t() ? 3 : 2; }
+ /* the sensors with four pixels under a filter are read 2x2: what the picture has stands beside what the sensor has */
+ const char *ppp_about(int which)
+ {
+-	static const char *const OP[] = { "Основная · 16 Мп · f/1,7 · AF · OIS", "Фронтальная · 16 Мп, снимок 4 Мп · f/2,0 · без AF", "Вторая · 20 Мп, снимок 5 Мп · f/1,7 · AF" },
++	static const char *const OP[] = { "Основная · 16 Мп · f/1,7 · AF · OIS", "Фронтальная · 16 Мп, в темноте 4 Мп · f/2,0 · без AF", "Вторая · 20 Мп, снимок 5 Мп · f/1,7 · AF" },
+ 		*const PP[] = { "Основная · 13 Мп · f/2,2 · AF", "Фронтальная · 8 Мп · f/2,4 · без AF" };
+ 	return is_op6t() ? OP[CLAMP(which, 0, 2)] : PP[CLAMP(which, 0, 1)];
+ }
+@@ -96,13 +99,14 @@ static gboolean camss_setup(PppCamera *c, int m, struct media_entity_desc *e, in
+ 	if (!ok) { close(m); errno = err; FAIL(err == EBUSY ? "Камера занята другим приложением" : "Не удалось соединить блоки камеры"); }
+ 	int fp = node(phy), fc = node(csid), fr = node(rdi); c->sfd = node(s); c->vfd = node(v); c->lfd = vcm ? node(vcm) : -1;
+ 	if (fp < 0 || fc < 0 || fr < 0 || c->sfd < 0 || c->vfd < 0) { close(m); FAIL("Нет доступа к камере"); }
+-	/* the binned mode when the driver has it, else the full one */
++	/* the binned mode when the driver has it, else the full one; front photos want the full one, binned here for all but the photo itself */
++	const gboolean whole = k->eng == &ppp_imx371 && !c->film && !g_getenv("PPP_BINNED");
+ 	c->rw = k->w; c->rh = k->h; c->bin = 1; c->bx = c->by = 0; guint32 in = k->mbus;
+-	if (!fmt_set(c->sfd, 0, in, c->rw, c->rh)) {
++	if (whole || !fmt_set(c->sfd, 0, in, c->rw, c->rh)) {
+ 		struct v4l2_subdev_format f = { .which = V4L2_SUBDEV_FORMAT_ACTIVE, .pad = 0, .format = { .width = 2 * k->w + 64, .height = 2 * k->h + 64, .code = in } }; ioctl(c->sfd, VIDIOC_SUBDEV_S_FMT, &f);
+ 		if ((int) f.format.width < 2 * k->w || (int) f.format.height < 2 * k->h || f.format.code != in) { close(m); close(fp); close(fc); close(fr); errno = EINVAL; FAIL("Камера не приняла режим %dx%d", k->w, k->h); }
+ 		c->rw = f.format.width; c->rh = f.format.height; c->bin = 2; c->bx = (c->rw / 2 - k->w) / 2 & ~1; c->by = (c->rh / 2 - k->h) / 2 & ~1;
+-		g_message("%s: no %dx%d mode, %dx%d binned 2x2 here", k->sensor, k->w, k->h, c->rw, c->rh);
++		g_message("%s: %dx%d binned 2x2 to %dx%d here", k->sensor, c->rw, c->rh, k->w, k->h);
+ 	}
+ 	ok = fmt_set(fp, 0, in, c->rw, c->rh) && fmt_set(fc, 0, in, c->rw, c->rh) && fmt_set(fc, 1, in, c->rw, c->rh) && fmt_set(fr, 0, in, c->rw, c->rh); err = errno;
+ 	if (ok && c->film && !k->lens[2] && c->bin == 1 && k->eng == &ppp_imx519_film && !g_getenv("PPP_NO_ISP")) { /* finished pictures beside RAW, uncut */
+@@ -244,7 +248,7 @@ void ppp_program(PppCamera *c, float ev, float tmax, float *us, float *gain)
+ {
+ 	const float least = PPP_LEAST_GAIN(c);
+ 	/* in daylight take more light at a lower gain, as long as the time stays short */
+-	if (ev < 10000) *us = MAX(MIN(ev / least, 100 * sqrtf(ev)), 40); else { *us = 10000; while (*us < tmax && ev / *us > 6) *us += 10000; if (ev / *us > 28) *us = MIN(ceilf(ev / 28 / 10000) * 10000, 60000); }
++	if (ev < 10000) *us = MAX(MIN(ev / least, 100 * sqrtf(ev)), 40); else { *us = 10000; while (*us < tmax && ev / *us > 6) *us += 10000; if (ev / *us > 28 / PPP_EASE(c)) *us = MIN(ceilf(ev * PPP_EASE(c) / 28 / 10000) * 10000, 60000); }
+ 	/* Whole pulses of the lamps while they fit between two pictures. At 60 a second 1/62 s took more light in the dark, but stripes crept
+ 	 * over the picture and the past could not be used to clean it: that cost more than the light gave. */
+ 	if (c->film) *us = MIN(*us, c->film->fps > 60 ? 940000.f / c->film->fps : c->film->fps > 30 ? 10000 : 30000);
+@@ -497,6 +501,18 @@ static guint8 *pack10(const Model *m, const guint8 *map, int stride, float gain,
+ 	}
+ 	return (guint8 *) dst;
+ }
++/* every sample of the driver's packed 4-cell frame, the area the binned photo shows */
++static guint8 *pack_whole(const PppCamera *c, const guint8 *raw)
++{
++	const int w = FRONT_WHOLE.w, h = FRONT_WHOLE.h; guint16 *d = g_malloc((size_t) w * h * 2); guint8 row[6000];
++	for (int y = 0; y < h; y++) {
++		memcpy(row, raw + (size_t) (y + 2 * c->by) * c->rstride + c->bx / 2 * 5, w / 4 * 5); const guint8 *s = row; guint16 *o = d + (size_t) y * w;
++		for (int x = 0; x < w; x += 4, s += 5) for (int k = 0; k < 4; k++) o[x + k] = s[k] << 2 | (s[4] >> 2 * k & 3);
++	}
++	return (guint8 *) d;
++}
++/* one frame for a photo */
++static guint8 *take(const PppCamera *c, const Shot *s, const Buf *b, float gain) { return s->m == &FRONT_WHOLE ? pack_whole(c, b->raw) : pack10(c->m, b->map, c->stride, gain, NULL); }
+ static void pack(const Model *m, const guint8 *map, int stride, guint8 *dst)
+ {
+ 	const int w = m->eng->w, h = m->eng->h; const guint8 *src = map + (size_t) m->oy * stride + m->ox * 2;
+@@ -577,7 +593,7 @@ static void calibrate(Shot *s)
+ }
+ static void work(gpointer p, gpointer data)
+ {
+-	(void) data; Shot *s = p; if (s->dark) { calibrate(s); for (int i = 0; i < s->n; i++) g_free(s->f[i]); g_idle_add(finished, s); return; } const PppEngine *e = s->m->eng; guint8 *rgb = g_try_malloc((size_t) e->out_w * e->out_h * 3); PppShot in = { s->gain, s->rg, s->bg, s->ev, s->zoom >= 1.95 ? 2 : 0, 10, s->plain, s->nlong, s->ratio, s->gain }; PppReport r = { 0 };
++	(void) data; Shot *s = p; if (s->dark) { calibrate(s); for (int i = 0; i < s->n; i++) g_free(s->f[i]); g_idle_add(finished, s); return; } const PppEngine *e = s->m->eng; guint8 *rgb = g_try_malloc((size_t) e->out_w * e->out_h * 3); PppShot in = { s->gain * s->ease, s->rg, s->bg, s->ev, s->zoom >= 1.95 ? 2 : 0, 10, s->plain, s->nlong, s->ratio, s->gain * s->ease }; PppReport r = { 0 };
+ 	black_fix(s); g_free(s->seen); s->seen = NULL;
+ 	if (s->raw) { /* the burst itself, for tools/develop and the lab scripts */
+ 		g_autofree char *dir = g_strconcat(s->path, ".raw", NULL); g_mkdir_with_parents(dir, 0755); g_autofree char *m = g_strdup_printf("%s/00.txt", dir), *t = g_strdup_printf("focus 0\nexposure_us %.1f\ngain %.4f\ncount %d\nbits 10\nlong %d %.3f\n", s->us, s->gain, s->n, s->nlong, s->ratio); g_file_set_contents(m, t, -1, NULL);
+@@ -597,9 +613,10 @@ static void submit(Shot *s)
+ /* what the photo will roughly look like, long before it is developed */
+ typedef struct { GBytes *rgb; int w, h, orient; PppQuick fn; gpointer data; } Quick;
+ static gboolean quick_done(gpointer p) { Quick *q = p; q->fn(q->rgb, q->w, q->h, q->orient, q->data); g_bytes_unref(q->rgb); g_free(q); return G_SOURCE_REMOVE; }
+-static void quick(PppCamera *c, const Shot *s, const guint8 *frame, float white)
++static void quick(PppCamera *c, const Shot *s, const guint8 *frame, const Buf *b, float white)
+ {
+-	if (!c->quick) return; const guint16 *raw = (const guint16 *) frame; const PppEngine *e = s->m->eng; const int d = 16; int zw = e->w / s->zoom, zh = e->h / s->zoom, st = MAX(2, (int) (d / s->zoom) & ~1), w = zw / st, h = zh / st, x0 = (e->w - zw) / 2 & ~1, y0 = (e->h - zh) / 2 & ~1;
++	if (!c->quick) return; g_autofree guint8 *small = s->m == c->m ? NULL : pack10(c->m, b->map, c->stride, s->gain, NULL); /* the mosaic of fours is no picture yet */
++	const guint16 *raw = (const guint16 *) (small ? small : frame); const PppEngine *e = c->m->eng; const int d = 16; int zw = e->w / s->zoom, zh = e->h / s->zoom, st = MAX(2, (int) (d / s->zoom) & ~1), w = zw / st, h = zh / st, x0 = (e->w - zw) / 2 & ~1, y0 = (e->h - zh) / 2 & ~1;
+ 	guint8 *o = g_malloc(w * h * 3), *q = o; float m[9], g[3], k = exp2f(s->ev) / MAX(white, .015f) / 239; e->color(s->rg, s->bg, m, g);
+ 	for (int y = 0; y < h; y++) for (int x = 0; x < w; x++, q += 3) {
+ 		float v[3] = { 0 }; for (int i = 0; i < 2; i++) for (int j = 0; j < 2; j++) { const guint16 *r = raw + (size_t) MIN(y0 + y * st + i * (st / 2 & ~1), e->h - 2) * e->w + MIN(x0 + x * st + j * (st / 2 & ~1), e->w - 2); v[0] += r[0]; v[1] += (r[1] + r[e->w]) * .5f; v[2] += r[e->w + 1]; }
+@@ -649,7 +666,7 @@ static gpointer run(gpointer p)
+ 			w = NULL;
+ 		}
+ 		if (w) { /* tripod: copy while the next frame is being exposed */
+-			if (w->dark) { w->f[w->n] = g_malloc((size_t) c->m->eng->w * c->m->eng->h); pack(c->m, q->map, c->stride, w->f[w->n]); } else { w->f[w->n] = pack10(c->m, q->map, c->stride, q->gain, NULL); if (w->fixed) { if (!w->seen) w->seen = g_malloc(sizeof *w->seen * 32); patches(c->m, q->map, c->stride, q->gain, w->seen[w->n]); } } if (!w->n && !w->dark) quick(c, w, w->f[0], c->white); w->n++; if (w->nlong) w->ratio = q->us / w->us; else { w->us = q->us; w->gain = q->gain; }
++			if (w->dark) { w->f[w->n] = g_malloc((size_t) c->m->eng->w * c->m->eng->h); pack(c->m, q->map, c->stride, w->f[w->n]); } else { w->f[w->n] = take(c, w, q, q->gain); if (w->fixed) { if (!w->seen) w->seen = g_malloc(sizeof *w->seen * 32); patches(c->m, q->map, c->stride, q->gain, w->seen[w->n]); } } if (!w->n && !w->dark) quick(c, w, w->f[0], q, c->white); w->n++; if (w->nlong) w->ratio = q->us / w->us; else { w->us = q->us; w->gain = q->gain; }
+ 			if (w->dark && w->n == w->target / 2) { g_mutex_lock(&c->lock); ppp_expose(c, 60000, 6); g_mutex_unlock(&c->lock); }
+ 			if (w->n == w->target) { const gboolean more = w->fixed && !w->dark && !w->nlong; g_mutex_lock(&c->lock); if (more) ppp_expose(c, 0, w->gain); else { c->want = w->next; if (w->fixed) ppp_expose(c, c->saved_us, c->saved_gain); } g_mutex_unlock(&c->lock); if (!more && (!w->nlong || g_atomic_int_dec_and_test(&w->parts))) submit(w); }
+ 		}
+@@ -672,7 +689,7 @@ static gpointer copy_run(gpointer p)
+ {
+ 	Copy *k = p; PppCamera *c = k->c; Shot *s = k->s;
+ 	const int n = c->nfrozen; /* a bracketed shot goes on growing meanwhile */
+-	for (int i = 0; i < n; i++) { if (c->b[k->id[i]].raw && !c->b[k->id[i]].whole) unpack(c, &c->b[k->id[i]]); s->f[i] = pack10(c->m, c->b[k->id[i]].map, c->stride, s->gain, NULL); if (!i) quick(c, s, s->f[0], c->white); g_mutex_lock(&c->lock); queue(c, k->id[i]); c->nfrozen--; g_mutex_unlock(&c->lock); }
++	for (int i = 0; i < n; i++) { if (c->b[k->id[i]].raw && !c->b[k->id[i]].whole) unpack(c, &c->b[k->id[i]]); s->f[i] = take(c, s, &c->b[k->id[i]], s->gain); if (!i) quick(c, s, s->f[0], &c->b[k->id[i]], c->white); g_mutex_lock(&c->lock); queue(c, k->id[i]); c->nfrozen--; g_mutex_unlock(&c->lock); }
+ 	if (g_atomic_int_dec_and_test(&s->parts)) submit(s); g_free(k); return NULL;
+ }
+ /* Astro: frames of up to 0.7 s for a minute, added up on a thread of their own as they come (astro.c). The lens stays where
+@@ -690,13 +707,15 @@ static gpointer astro_run(gpointer p)
+ 	g_message("astro: %d of %d frames added, %d tracked, %d stars, turn %.3f, k1 %.3f, sky %.0f %%, %d hot, %.0f ms a frame", added, s->n, st.aligned, st.stars, st.turn, st.k1, st.sky_part * 100, st.hot, st.ms_mean);
+ 	astro_free(s->astro); g_free(rgb); g_async_queue_unref(s->q); s->used = added; s->secs = (g_get_monotonic_time() - s->t0) / 1e6; g_idle_add(finished, s); return NULL;
+ }
++/* zoomed photos stay with the finer grid made of the binned samples */
++static gboolean front_whole(const PppCamera *c) { return c->m->eng == &ppp_imx371 && c->bin == 2 && c->zoom < 1.95 && (c->gain <= WHOLE_GAIN || g_getenv("PPP_WHOLE") /* tests in the dark */); }
+ void ppp_camera_shoot(PppCamera *c, const char *path, int orient, PppMode mode, gboolean raw, PppDone done, gpointer data)
+ {
+ 	const gboolean fast = mode == PPP_MODE_FAST; if (fast) mode = PPP_MODE_PHOTO;
+ 	Shot *s = g_new0(Shot, 1); s->m = c->m; s->plain = c->plain; s->path = g_strdup(path); s->orient = orient; s->raw = raw; s->done = done; s->data = data; s->t0 = g_get_monotonic_time(); g_atomic_int_inc(&pending);
+-	g_mutex_lock(&c->lock); s->rg = c->rg; s->bg = c->bg; s->ev = c->ev; s->zoom = c->zoom;
++	g_mutex_lock(&c->lock); s->rg = c->rg; s->bg = c->bg; s->ev = c->ev; s->zoom = c->zoom; if (mode == PPP_MODE_PHOTO && front_whole(c)) s->m = &FRONT_WHOLE; s->ease = c->m == s->m ? PPP_EASE(c) : 1;
+ 	if (mode == PPP_MODE_PHOTO && c->want && (!c->want->fixed || c->want->nlong) && !c->failure) { /* a second tap while the first burst is still coming in: next in line */
+-		s->mb = (s->zoom >= 1.95 ? HOLD : BURST) * ((c->m->eng->w * c->m->eng->h) >> 19); s->target = s->zoom >= 1.95 ? HOLD : BURST; Shot *l = c->want; int k = 0; while (l->next) { l = l->next; k++; }
++		s->mb = (s->zoom >= 1.95 ? HOLD : BURST) * ((s->m->eng->w * s->m->eng->h) >> 19); s->target = s->zoom >= 1.95 ? HOLD : BURST; Shot *l = c->want; int k = 0; while (l->next) { l = l->next; k++; }
+ 		if (k < 3 && g_atomic_int_add(&pending_mb, s->mb) + s->mb <= 1300) { l->next = s; g_mutex_unlock(&c->lock); return; }
+ 		s->error = g_strdup("Очередь снимков полна, подождите немного"); g_mutex_unlock(&c->lock); g_idle_add(finished, s); return;
+ 	}
+@@ -704,7 +723,7 @@ void ppp_camera_shoot(PppCamera *c, const char *path, int orient, PppMode mode,
+ 	/* In the dark an ordinary photo is taken the night way: a second or two of light instead of a quarter. Nothing else, no
+ 	 * filter and no network, came close on the yard at night. Not for the front camera (faces move) and not for zoom. */
+ 	if (mode == PPP_MODE_PHOTO && !fast && !c->m->front && s->zoom < 1.95 && c->tev > 150000 && !g_getenv("PPP_BRACKET")) { mode = PPP_MODE_NIGHT; g_message("dark: taken as a night photo"); }
+-	s->mb = mode == PPP_MODE_ASTRO ? 220 : (mode == PPP_MODE_PHOTO ? s->zoom >= 1.95 ? HOLD : BURST : 20) * ((c->m->eng->w * c->m->eng->h) >> 19);
++	s->mb = mode == PPP_MODE_ASTRO ? 220 : (mode == PPP_MODE_PHOTO ? s->zoom >= 1.95 ? HOLD : BURST : 20) * ((s->m->eng->w * s->m->eng->h) >> 19);
+ 	if (g_atomic_int_add(&pending_mb, s->mb) + s->mb > 1300) { s->error = g_strdup("Очередь снимков полна, подождите немного"); g_mutex_unlock(&c->lock); g_idle_add(finished, s); return; }
+ 	/* stars need a dark sky: a lit yard comes out better as a tripod shot */
+ 	if (mode == PPP_MODE_ASTRO && c->tev < 900000 && !g_getenv("PPP_STARS")) { mode = PPP_MODE_TRIPOD; g_message("too light for stars, taken as a tripod shot"); }
+@@ -888,7 +907,7 @@ gboolean ppp_camera_render(PppCamera *c, int w, int h, GError **error)
+ 	float room = CLAMP((z - 1.3f) * .5f, 0, 1) * .5f * (1 - 1 / z) * .5f, ox = CLAMP((v.px - v.sx) / c->w, -room, room), oy = CLAMP((v.py - v.sy) / c->h, -room, room); if (c->film) ox = oy = 0; ppp_mapping(c, z, ox, oy, map); if (c->film) ppp_sway(map, v.sway, 1, c->m->eng);
+ 	glViewport(0, 0, w, h); if (i < 0) { glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT); return TRUE; }
+ 	glActiveTexture(GL_TEXTURE0); if (!c->isp && !c->tex[i] && !ppp_import(c, i, error)) return FALSE;
+-	float gain = v.gain; GLint screen; glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &screen); float fresh = CLAMP(.1f + v.step * .07f, .16f, .9f); /* past pictures help a still hand; in motion they would leave trails */
++	float gain = v.gain * PPP_EASE(c); GLint screen; glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &screen); float fresh = CLAMP(.1f + v.step * .07f, .16f, .9f); /* past pictures help a still hand; in motion they would leave trails */
+ 	if (c->hw != w || c->hh != h) { if (c->hist[0]) { glDeleteTextures(2, c->hist); glDeleteFramebuffers(2, c->hfb); glDeleteTextures(1, &c->ntex); glDeleteFramebuffers(1, &c->nfb); } glGenTextures(2, c->hist); glGenFramebuffers(2, c->hfb); glGenTextures(1, &c->ntex); glGenFramebuffers(1, &c->nfb); for (int k = 0; k < 3; k++) { glBindTexture(GL_TEXTURE_2D, k < 2 ? c->hist[k] : c->ntex); glTexStorage2D(GL_TEXTURE_2D, 1, k < 2 ? GL_RGB10_A2 : GL_RGBA8, w, h); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR); glBindFramebuffer(GL_FRAMEBUFFER, k < 2 ? c->hfb[k] : c->nfb); glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, k < 2 ? c->hist[k] : c->ntex, 0); } c->hw = w; c->hh = h; fresh = 1; }
+ 	/* where in the past picture a point of this one was: here -> scene -> where the camera had it then -> there; GL counts from the bottom */
+ 	float past[6] = { 1, 0, 0, 1, 0, 0 }; if (c->m->camss) {
+diff --git a/src/process-imx371-full.c b/src/process-imx371-full.c
+index 00b33a3..3218179 100644
+--- a/src/process-imx371-full.c
++++ b/src/process-imx371-full.c
+@@ -9,9 +9,10 @@
+ #define OP_M CAL_IMX371_M
+ #define OP_M_DAY CAL_IMX371_M_DAY
+ #define OP_LIGHTS { { .894f, .382f }, { .540f, .591f }, { .444f, .783f } }   /* A, D50, D75: com.qti.tuned.oflim_imx371 0x21779c */
+-/* a mean of four has a quarter of the variance: four times process-imx371.c, not measured yet (tools/noise.c) */
+-#define OP_NOISE_A .088f
++/* measured on the phone at gain 16: binned here the samples have half the light, and half the noise, of the binned mode at the same gain;
++ * one alone has four times the variance of their mean */
++#define OP_NOISE_A .044f
+ #define OP_NOISE_B .08f
+-#define OP_NOISE_C .004f
++#define OP_NOISE_C .002f
+ #define OP_ENGINE ppp_imx371_full
+ #include "process.c"
+-- 
+2.50.1
+
