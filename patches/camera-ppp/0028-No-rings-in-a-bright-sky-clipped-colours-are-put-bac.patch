@@ -1,0 +1,116 @@
+From 2ef41a236f607be726e2e1db5ba61b354b59b2ea Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Thu, 24 Dec 2026 10:11:32 +0000
+Subject: [PATCH] No rings in a bright sky: clipped colours are put back by the
+ sky beside them, the viewfinder cuts off after the lens correction
+
+---
+ src/camera.c  |  5 +++--
+ src/process.c | 29 +++++++++++++++++++++++++----
+ src/video.c   |  3 ++-
+ 3 files changed, 30 insertions(+), 7 deletions(-)
+
+diff --git a/src/camera.c b/src/camera.c
+index 1213835..57176c1 100644
+--- a/src/camera.c
++++ b/src/camera.c
+@@ -602,7 +602,7 @@ static void quick(PppCamera *c, const Shot *s, const guint8 *frame, float white)
+ 	guint8 *o = g_malloc(w * h * 3), *q = o; float m[9], g[3], k = exp2f(s->ev) / MAX(white, .015f) / 239; e->color(s->rg, s->bg, m, g);
+ 	for (int y = 0; y < h; y++) for (int x = 0; x < w; x++, q += 3) {
+ 		float v[3] = { 0 }; for (int i = 0; i < 2; i++) for (int j = 0; j < 2; j++) { const guint16 *r = raw + (size_t) MIN(y0 + y * st + i * (st / 2 & ~1), e->h - 2) * e->w + MIN(x0 + x * st + j * (st / 2 & ~1), e->w - 2); v[0] += r[0]; v[1] += (r[1] + r[e->w]) * .5f; v[2] += r[e->w + 1]; }
+-		int li = (y0 + y * st) * 16 / e->h * 17 + (x0 + x * st) * 16 / e->w; for (int i = 0; i < 3; i++) v[i] = MAX(v[i] / 16 - e->black10 / 4, 0) * g[i] * e->lens_table(i)[li] * k;
++		int li = (y0 + y * st) * 16 / e->h * 17 + (x0 + x * st) * 16 / e->w; for (int i = 0; i < 3; i++) v[i] = MIN(MAX(v[i] / 16 - e->black10 / 4, 0) * g[i] * e->lens_table(i)[li], 239) * k;
+ 		float p[3]; for (int i = 0; i < 3; i++) p[i] = MAX(m[3*i] * v[0] + m[3*i+1] * v[1] + m[3*i+2] * v[2], 0); float l = .2126f * p[0] + .7152f * p[1] + .0722f * p[2] + 1e-4f, t = CLAMP((log2f(l) + 12) * 10, 0, 159.9f), f = exp2f(CAL_TONE[(int) t]) / l;
+ 		for (int i = 0; i < 3; i++) q[i] = CLAMP(powf(MIN(p[i] * f, 1), 1 / 2.2f) * 255, 0, 255);
+ 	}
+@@ -767,7 +767,8 @@ static const char *FSRC = "#version 310 es\nprecision highp float;precision high
+ 	"\n#define S(x,y) g=textureGatherOffset(raw,at,ivec2(x,y));v+=g;hi=max(hi,g);lo=min(lo,g);\n#endif\n"
+ 	"S(-4,0)S(-2,0)S(2,0)S(4,0)"
+ 	"v=(v-hi-lo)*(255./3.)-black;vec3 c=vec3(v.w,.5*(v.x+v.z),v.y);"
+-	"c=max(c,0.)/239.;c=min(c*wb,vec3(1.))*texture(lens,s*(16./17.)+.5/17.).rgb;"
++	/* cut off after the lens correction, as in PPP_CELLS */
++	"c=max(c,0.)/239.;c=min(c*wb*texture(lens,s*(16./17.)+.5/17.).rgb,vec3(1.));"
+ 	"c=texture(look,sqrt(sqrt(min(c*k*.125,1.)))*(32./33.)+.5/33.).rgb;"
+ 	/* alpha: how much noise to expect here, from the sensor's noise and the slope of the curve */
+ 	"float sg=.5*(v.x+v.z);sg=max(sg,1.);float dy=dot(c,vec3(.299,.587,.114))*sqrt(noise.x*sg+noise.y)/sg*.32;o=vec4(c,clamp(dy*4.,0.,1.));}";
+diff --git a/src/process.c b/src/process.c
+index ff7ead9..d138600 100644
+--- a/src/process.c
++++ b/src/process.c
+@@ -355,7 +355,7 @@ typedef struct {
+ 	float light[MAXN], shots[MAXN], reads[MAXN];   /* of each frame: light over the short ones, noise when brought down to them */
+ 	float fu[MAXN][TY][TX], fv[MAXN][TY][TX];   /* flow, half-size pixels */
+ 	float (*trust)[BY][BX]; float shake[MAXN], drop[MAXN], sharp[MAXN];
+-	float wb[3], m[9]; Rows *rows;
++	float wb[3], m[9], rim[2]; Rows *rows;
+ 	uint16_t *mrg[3], *clean[3]; float power[BY][BX], clear[BY][BX], width[BY][BX], means[BY][BX][4];
+ 	float tone[161], head;      /* tone curve of this photo; how far its lights reach over white, stops */
+ 	uint8_t *gain; float gain_max;
+@@ -921,6 +921,27 @@ static void merge_tile(int task, void *p)
+ 	}
+ }
+ 
++/* Red and blue against green in what is only just darker than the clipped parts of the picture: most often the same sky, where the
++ * lens takes more of the light. A clipped channel is put back by it. Without it the sky came out in rings: grey where all
++ * was clipped, violet where only green was. Only pale colours count, and none is told from a few places. */
++static void rim_colour(Job *j)
++{
++	enum { GX = 64, GY = 48 }; static uint8_t full[GY][GX]; static float c[GY][GX][3]; double sum[2] = { 0 }; int n = 0; j->rim[0] = j->rim[1] = 1;
++	for (int y = 0; y < GY; y++) for (int x = 0; x < GX; x++) {
++		const int px = (2 * x + 1) * W / (2 * GX), py = (2 * y + 1) * H / (2 * GY); float v[3] = { 0 };
++		for (int k = 0; k < 3; k++) for (int a = -4; a < 4; a++) for (int b = -4; b < 4; b++) v[k] += (j->mrg[k][(size_t) (py + a) * W + px + b] / SCALE - j->black) / 64;
++		full[y][x] = v[1] > 228; const float gy = (j->fine ? RY0 + .5f * py - .25f : py) * 16.f / (H - 1); const int yi = MIN((int) gy, 15);
++		for (int k = 0; k < 3; k++) c[y][x][k] = v[k] < 222 ? v[k] * (j->rows->lens[k][yi][px] * (1 - gy + yi) + j->rows->lens[k][yi + 1][px] * (gy - yi)) : 0;
++		if (v[1] < 165) c[y][x][1] = 0;
++	}
++	for (int y = 0; y < GY; y++) for (int x = 0; x < GX; x++) {
++		const float *v = c[y][x]; if (v[0] <= 0 || v[1] <= 0 || v[2] <= 0) continue; const float a = logf(v[0] / v[1]), b = logf(v[2] / v[1]); if (fabsf(a) > .3f || fabsf(b) > .3f) continue;
++		int near = 0; for (int q = MAX(y - 5, 0); q <= MIN(y + 5, GY - 1); q++) for (int p = MAX(x - 5, 0); p <= MIN(x + 5, GX - 1); p++) near += full[q][p];
++		if (near >= 4) { sum[0] += a; sum[1] += b; n++; }
++	}
++	if (n >= 12) for (int k = 0; k < 2; k++) j->rim[k] = expf(sum[k] / n);
++}
++
+ /* The different CFA lattices leave correlated errors in colour differences.
+  * Share high frequencies across channels only where the local chroma
+  * variance is consistent with noise.
+@@ -990,11 +1011,11 @@ static void reconstruct(int t, void *p)
+ 				l = CLAMP(l,MIN(lo,b[0][q]),MAX(hi,b[0][q]));
+ 				float g = l-.25f*(u+v), r = g+u, blue = g+v;
+ 				/* Both unsaturated colours must support lifting a clipped green. */
+-				g += CLAMP((b[5][q]-222.f)/16.f,0.f,1.f)*MAX(MIN(r,blue)-g,0.f);
++				g += CLAMP((b[5][q]-222.f)/16.f,0.f,1.f)*MAX(MIN(r/j->rim[0],blue/j->rim[1])-g,0.f);
+ 				/* Ratios are unreliable once two channels hit the sensor ceiling.
+ 				 * Taper their differences instead of producing a coloured rim. */
+ 				float clip = CLAMP((MIN(b[5][q],b[6][q])-205.f)/30.f,0.f,1.f);
+-				r += clip*(g-r); blue += clip*(g-blue);
++				r += clip*(g*j->rim[0]-r); blue += clip*(g*j->rim[1]-blue);
+ 				int i = (y-2)*W+x0+x;
+ 				j->clean[0][i] = CLAMP(r*SCALE+512.5f,0.f,65535.f);
+ 				j->clean[1][i] = CLAMP(g*SCALE+512.5f,0.f,65535.f);
+@@ -1313,7 +1334,7 @@ static int merge(Job *j)
+ 	if (!j->rows) return -1;
+ 	rows_init(j->rows, j->wb, j->fine);
+ 	par(j->fine ? 4*((BY+1)/2) : BY, merge_tile, j);
+-	par((H+31)/32, reconstruct, j);
++	rim_colour(j); par((H+31)/32, reconstruct, j);
+ 	/* Mean inverse effective frame count: the finish scales the sensor's
+ 	 * noise model by it. Measuring noise in the picture instead mistook
+ 	 * fine texture for noise and noise without its finest part for none. */
+diff --git a/src/video.c b/src/video.c
+index cabb571..6449060 100644
+--- a/src/video.c
++++ b/src/video.c
+@@ -307,7 +307,8 @@ const char *PPP_CELLS = "layout(location=0) out vec4 o;uniform sampler2D lens;un
+ 	"vec4 v=vec4(P(q.x,q.y),P(q.x+1,q.y),P(q.x,q.y+1),P(q.x+1,q.y+1));"
+ 	/* phase pixels of the IMX376, see unpack_rows */
+ 	"\n#ifdef PHASE\nint r=c.y*2+1;if((r&3)==3){int x=q.x+1;if((x&7)==((r&8)!=0?1:5))v.w=.5*(P(x-2,q.y+1)+P(x+2,q.y+1));}\n#endif\n"
+-	"vec3 l=texture(lens,(vec2(c)*2.+1.)/size*(16./17.)+.5/17.).rgb;o=min(max(v*255.-black,0.)/239.*wb.rggb,1.)*l.rggb;}";
++	/* cut off after the lens correction, not before: a sky at the sensor's limit would be darker and of another colour in a circle in the middle */
++	"vec3 l=texture(lens,(vec2(c)*2.+1.)/size*(16./17.)+.5/17.).rgb;o=min(max(v*255.-black,0.)/239.*wb.rggb*l.rggb,1.);}";
+ /* SCREEN: alpha tells how much noise to expect, for the pass that cleans; wants a line of precision and version before it */
+ const char *PPP_DEVELOP = "precision highp float;out vec4 o;uniform vec2 noise;uniform sampler2D cells;uniform highp sampler3D look;uniform mat3x2 map;uniform vec2 full,size,half1;uniform float k,crisp;uniform bool chroma;"
+ 	"void main(){vec2 u=clamp(map*vec3(gl_FragCoord.xy/full,1.),0.,1.)*size;"
+-- 
+2.50.1
+

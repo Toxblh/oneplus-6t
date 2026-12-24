@@ -1,0 +1,39 @@
+Subject: [PATCH] Input: qcom-spmi-haptics - reset the module before every play
+
+With the brake working the module stays enabled after STOP. After some
+hours of use it hung there: HAP_STATUS_1 busy for good, PLAY ignored, no
+interrupts, no vibration until reboot. Switching the module off and on
+clears it. Do that before each PLAY; the brake after STOP is not touched.
+Reset it at probe too, or the busy bit fails it with -EBUSY.
+Goes on top of 0001.
+---
+--- a/drivers/input/misc/qcom-spmi-haptics.c	2026-12-24 10:20:18.400037064 +0000
++++ b/drivers/input/misc/qcom-spmi-haptics.c	2026-12-24 10:20:18.404037128 +0000
+@@ -522,6 +522,12 @@
+ 	u8 val, mask;
+ 	u16 play_rate;
+ 
++	/* it may still be on, and busy, from before */
++	ret = spmi_haptics_module_enable(haptics, false);
++	if (ret < 0)
++		return ret;
++	usleep_range(1000, 2000);
++
+ 	ret = spmi_haptics_write_masked(haptics, haptics->base + HAP_CFG1_REG,
+ 		HAP_ACT_TYPE_MASK, haptics->actuator_type);
+ 	if (ret < 0)
+@@ -647,7 +653,13 @@
+ 		goto out;
+ 	}
+ 
+-	ret = spmi_haptics_module_enable(haptics, true);
++	/*
++	 * The module stays enabled after STOP for the brake, and at times hangs
++	 * there: busy for good, deaf to PLAY. Switching it off resets it.
++	 */
++	ret = spmi_haptics_module_enable(haptics, false);
++	if (!ret)
++		ret = spmi_haptics_module_enable(haptics, true);
+ 	if (ret < 0) {
+ 		dev_err(haptics->dev, "Error enabling module, ret=%d\n", ret);
+ 		goto out;

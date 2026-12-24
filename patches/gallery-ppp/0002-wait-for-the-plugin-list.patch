@@ -1,0 +1,36 @@
+diff --git a/src/viewer.c b/src/viewer.c
+index 496ebb2..c99d8d0 100644
+--- a/src/viewer.c
++++ b/src/viewer.c
+@@ -527,7 +527,8 @@ static void click_released(GtkGestureClick *c, int n, double x, double y, GpView
+ }
+ 
+ /* ---------- video ---------- */
+-static gpointer gst_warm(gpointer d) { if (!gst_is_initialized()) gst_init(NULL, NULL); GstElementFactory *f = gst_element_factory_find("playbin3"); if (f) gst_object_unref(f); return NULL; }
++/* gst_init() every time, never gst_is_initialized(): that says yes before the list of plug-ins is loaded, and a video opened then finds no playbin */
++static gpointer gst_warm(gpointer d) { gst_init(NULL, NULL); GstElementFactory *f = gst_element_factory_find("playbin3"); if (f) gst_object_unref(f); return NULL; }
+ void gp_viewer_prewarm_video(void) { static gsize once; if (g_once_init_enter(&once)) { g_thread_unref(g_thread_new("gp-gst", gst_warm, NULL)); g_once_init_leave(&once, 1); } }
+ gboolean gp_viewer_is_video(GpViewer *v) { return v->state != CLOSED && v->s[1].pos >= 0 && v->s[1].kind == GP_VIDEO; }
+ gboolean gp_viewer_video_playing(GpViewer *v) { return v->playing; }
+@@ -587,7 +588,7 @@ static void video_start(GpViewer *v) {
+ 	g_clear_pointer(&v->verror, g_free);
+ 	{ GStatBuf sb; const char *p = gp_lib_path(v->lib, li); /* an empty or vanished file: say so instead of a spinner that never ends */
+ 	  if (g_stat(p, &sb) || !sb.st_size) { v->verror = g_strdup(g_file_test(p, G_FILE_TEST_EXISTS) ? "Файл пуст (0 байт): запись не состоялась" : "Файл не найден"); v->video_id = v->s[1].id; gtk_widget_queue_draw(GTK_WIDGET(v)); g_signal_emit(v, sig[SIG_VIDEO], 0); return; } }
+-	if (!gst_is_initialized()) gst_init(NULL, NULL);
++	gst_init(NULL, NULL);
+ 	GstElement *sink = gst_element_factory_make("gtk4paintablesink", NULL);
+ 	v->play = gst_element_factory_make("playbin3", NULL);
+ 	if (!v->play) v->play = gst_element_factory_make("playbin", NULL);
+diff --git a/src/lib.c b/src/lib.c
+index 129af6e..e21141f 100644
+--- a/src/lib.c
++++ b/src/lib.c
+@@ -291,7 +292,7 @@ static gboolean thumb_video_try(GpLib *l, Job *j, GpItem *it, gboolean software)
+ static gboolean thumb_video(GpLib *l, Job *j, GpItem *it) {
+ 	if (!j->size) return FALSE; /* an empty file: nothing to try */
+ 	g_mutex_lock(&l->video_lock); /* one at a time: there is one hardware decoder */
+-	if (!gst_is_initialized()) gst_init(NULL, NULL);
++	gst_init(NULL, NULL);
+ 	gboolean ok = thumb_video_try(l, j, it, FALSE) || thumb_video_try(l, j, it, TRUE);
+ 	g_mutex_unlock(&l->video_lock);
+ 	return ok;

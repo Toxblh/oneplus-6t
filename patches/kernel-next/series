@@ -65,6 +65,7 @@ kernel/0062-nfc-nci-ndef-type4-listen.patch
 kernel/0063-Input-rmi4-f12-wake-on-double-tap.patch
 kernel/0064-Input-qcom-spmi-haptics-cap-at-2088-mV.patch
 haptics/0001-Input-qcom-spmi-haptics-make-the-brake-work.patch
+haptics/0002-Input-qcom-spmi-haptics-reset-before-play.patch
 kernel/0065-drm-panel-s6e3fc2x01-no-brightness-while-off.patch
 display/kernel/0066-drm-panel-s6e3fc2x01-hbm-aod-color-modes.patch
 echo/kernel/0001-ASoC-qdsp6-q6core-register-custom-topologies-from-a-.patch

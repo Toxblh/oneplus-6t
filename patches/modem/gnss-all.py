@@ -241,7 +241,7 @@ def main():
     os.umask(0o077)
     # tells at once when GPS is turned on or off; the timeouts below do not wake a sleeping phone
     bus = subprocess.Popen(["gdbus", "monitor", "--system", "--dest", "org.freedesktop.ModemManager1"], stdout=subprocess.PIPE)
-    session, masked, checked = None, 0, -RETRY
+    session, masked, checked, mode = None, 0, -RETRY, ""
     while True:
         try:
             if "gps-" in "".join(re.findall(r"modem\.location\.enabled\.value.*", mm("-K", "--location-status"))):
@@ -251,6 +251,10 @@ def main():
                     session.help(l)
                     t = mm("--location-get")
                     session.look(t)
+                    if (m := summary(t)[:5]) != mode:   # a fix may last 2 s: every change goes to the journal, no coordinates
+                        mode = m
+                        q = [g.split(",")[5:8] for g in re.findall(r"\$..GGA,([^*\r\n]*)", t)]
+                        log(f"now {summary(t)}, GGA quality/used/HDOP {q}")
                     if boot() - masked >= 10:       # ModemManager sets its own mask each time GPS is turned on
                         masked = boot()
                         l.call(0x3e, tlv(1, "I", 0x3ffff))
@@ -263,7 +267,7 @@ def main():
                 checked = boot()
         except ERRORS as e:                 # the modem is starting, restarting or busy
             log(f"LOC: {type(e).__name__}")
-        end = boot() + (60 if not session else 2 if session.ttff is None else 10)
+        end = boot() + (60 if not session else 2)
         while (left := end - boot()) > 0 and select.select([bus.stdout], [], [], left)[0]:
             data = os.read(bus.stdout.fileno(), 65536)
             if not data:

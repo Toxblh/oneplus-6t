@@ -1,0 +1,32 @@
+--- a/sys/v4l2/gstv4l2bufferpool.c	2026-12-24 09:57:45.740361868 +0000
++++ b/sys/v4l2/gstv4l2bufferpool.c	2026-12-24 09:58:09.874146872 +0000
+@@ -772,11 +772,19 @@
+ {
+   GstBufferPoolClass *pclass = GST_BUFFER_POOL_CLASS (parent_class);
+   GstV4l2Object *obj = pool->obj;
++  const gboolean capture = !V4L2_TYPE_IS_OUTPUT (obj->type);
+   gint i;
+ 
+   if (!pool->streaming)
+     return;
+ 
++  /* The callers hold the object lock. Releasing a buffer below may free it and
++   * give its memory back to the allocator, whose signal handler would queue it
++   * again and wait for that same lock forever. streamon() resurrects what was
++   * lost. */
++  if (capture && pool->group_released_handler > 0)
++    g_signal_handler_block (pool->vallocator, pool->group_released_handler);
++
+   switch (obj->mode) {
+     case GST_V4L2_IO_MMAP:
+     case GST_V4L2_IO_USERPTR:
+@@ -818,6 +826,9 @@
+       g_atomic_int_add (&pool->num_queued, -1);
+     }
+   }
++
++  if (capture && pool->group_released_handler > 0)
++    g_signal_handler_unblock (pool->vallocator, pool->group_released_handler);
+ }
+ 
+ static void

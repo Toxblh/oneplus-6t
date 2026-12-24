@@ -17,6 +17,7 @@ BATCH_S = int(os.environ.get("MOTION_BATCH_S", 30))    # how long the SLPI may h
 PROX_S = float(os.environ.get("MOTION_PROX_S", 1.0))   # how long after a pickup "far" still counts
 DPMS = os.environ.get("MOTION_DPMS", "/sys/class/drm/card0-DSI-1/dpms")
 FILE = os.environ.get("MOTION_FILE", "/var/lib/motiond/steps.csv")  # "YYYY-MM-DD,steps" per line
+RENEW_S = 60, 600   # ask for the pedometer anew if it was silent that long: when the phone is lifted, and at any time
 ON_CHANGE, DISABLE = 514, 10
 EV_KEY, KEY_WAKEUP = 1, 143
 
@@ -42,8 +43,9 @@ def add_steps(n):
 class Logic:
     """handle() takes SEE events; tick() must run at self.deadline."""
 
-    def __init__(self, prox, screen_off, wake, steps):
+    def __init__(self, prox, screen_off, wake, steps, renew=lambda: None):
         self.prox, self.screen_off, self.wake, self.steps = prox, screen_off, wake, steps
+        self.renew, self.heard = renew, 0   # when the pedometer last counted or was asked
         self.count = 0          # last cumulative value from the pedometer
         self.deadline = None    # proximity is on until then
         self.lifted = False
@@ -52,6 +54,7 @@ class Logic:
         pb = see.parse(payload)
         if kind == "pedometer" and mid in (775, 1028):   # config event carries the base value
             n = dict(pb)[1]
+            self.heard = now if mid == 1028 else self.heard
             if mid == 1028 and n != self.count:
                 self.steps(n - self.count if n > self.count else n)
             self.count = n
@@ -60,13 +63,23 @@ class Logic:
             if up and not self.lifted and self.deadline is None and self.screen_off():
                 self.deadline = now + PROX_S
                 self.prox(True)
+            if up:
+                self.check(now, RENEW_S[0])
             self.lifted = up
         elif kind == "proximity" and mid == 769 and self.deadline and dict(pb)[1] == 0:
             self.stop()
             if self.screen_off():
                 self.wake()
 
+    def check(self, now, silent):
+        """The pedometer sleeps until "amd" sees motion, and amd at times never leaves "at rest" (2026-12-24: 0 of 2500 steps).
+        A new request makes the SLPI start both afresh."""
+        if now - self.heard >= silent:
+            self.heard = now
+            self.renew()
+
     def tick(self, now):
+        self.check(now, RENEW_S[1])
         if self.deadline and now >= self.deadline:
             print("motiond: lifted, but proximity is covered", flush=True)
             self.stop()
@@ -108,14 +121,19 @@ def main():
         for c, v in ((KEY_WAKEUP, 1), (0, 0), (KEY_WAKEUP, 0), (0, 0)):
             os.write(ufd, struct.pack("llHHi", 0, 0, EV_KEY if c else 0, c, v))
 
-    logic = Logic(lambda on: s.request(uid["proximity"], ON_CHANGE if on else DISABLE), screen_off, wake, add_steps)
+    def pedometer():
+        if "pedometer" in uid:
+            s.request(uid["pedometer"], DISABLE)
+            time.sleep(0.5)
+            s.request(uid["pedometer"], ON_CHANGE, batch_us=BATCH_S * 1_000_000)
+
+    logic = Logic(lambda on: s.request(uid["proximity"], ON_CHANGE if on else DISABLE), screen_off, wake, add_steps, pedometer)
     if "pickup" in uid:
         s.request(uid["pickup"], ON_CHANGE, wakeup=True)
-    if "pedometer" in uid:
-        s.request(uid["pedometer"], ON_CHANGE, batch_us=BATCH_S * 1_000_000)
+    logic.check(time.monotonic(), 0)
     print("motiond: watching", *want, flush=True)
     while True:
-        left = None if logic.deadline is None else max(0.01, logic.deadline - time.monotonic())
+        left = RENEW_S[1] if logic.deadline is None else max(0.01, logic.deadline - time.monotonic())
         for u, mid, _, payload in s.recv(left) or []:
             if u in kind:
                 logic.handle(kind[u], mid, payload, time.monotonic())
@@ -147,6 +165,12 @@ def selftest():
     for mid, n in ((775, 0), (1028, 3), (1028, 10), (1028, 2)):
         lg.handle("pedometer", mid, b"\x08" + bytes([n]), 0)
     assert got() == [3, 7, 2], "cumulative count, survives a counter reset"
+    lg = Logic(lambda on: None, lambda: False, lambda: None, lambda n: None, lambda: log.append("renew"))
+    lg.heard = 100
+    pick(1, 130); assert got() == [], "too soon"
+    pick(1, 161); assert got() == ["renew"], "silent for a minute and lifted"
+    lg.handle("pedometer", 1028, b"\x08\x05", 500); lg.tick(1000); pick(1, 550); assert got() == [], "it counts"
+    lg.tick(1100); assert got() == ["renew"], "silent for ten minutes"
     import tempfile
     global FILE
     with tempfile.TemporaryDirectory() as d:
