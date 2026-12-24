@@ -50,6 +50,7 @@ typedef struct {
 typedef struct { uint32_t node; float p; } CtxEnt;
 
 struct _Te {
+  Te             *user;     /* слова человека; чужой, не освобождаем */
   uint8_t        *map;
   size_t          size;
   uint32_t        n, np, ns;
@@ -131,9 +132,72 @@ te_free (Te *te)
 {
   if (!te)
     return;
-  munmap (te->map, te->size);
+  if (te->size)
+    munmap (te->map, te->size);
+  else
+    free (te->map);
   free (te->ctx);
   free (te);
+}
+
+Te *
+te_new_words (const uint32_t *const *words, const float *cost, const int *flag, int n)
+{
+  size_t cap = 2;
+  uint32_t *lo, *hi, *child, *parent, nn = 1;
+  uint16_t *ch, *mass, *word, *best, *fl;
+  Te *te;
+
+  if (n < 1)
+    return NULL;
+  for (int i = 0; i < n; i++)
+    for (const uint32_t *p = words[i]; *p; p++)
+      cap++;
+  te = calloc (1, sizeof *te);
+  te->map = calloc (cap, 4 * 4 + 5 * 2);
+  child = (uint32_t *) te->map, parent = child + cap, lo = parent + cap, hi = lo + cap;
+  ch = (uint16_t *) (hi + cap), mass = ch + cap, word = mass + cap, best = word + cap, fl = best + cap;
+  hi[0] = n;
+  /* в ширину: дети каждого узла идут подряд, как в файле */
+  for (uint32_t i = 0, d = 0, level = 1; i < nn; i++) {
+    float sum = 0, min = 60;
+    uint32_t j = lo[i];
+
+    if (i == level)
+      d++, level = nn;
+    for (uint32_t k = lo[i]; k < hi[i]; k++)
+      sum += expf (-cost[k]), min = fminf (min, cost[k]);
+    mass[i] = SC * fminf (60, fmaxf (0, -logf (sum)));
+    best[i] = SC * min;
+    word[i] = NOWORD;
+    if (!words[j][d]) {
+      word[i] = SC * cost[j], fl[i] = flag[j];
+      j++;
+    }
+    child[i] = nn;
+    while (j < hi[i]) {
+      uint32_t c = words[j][d];
+
+      ch[nn] = c, parent[nn] = i, lo[nn] = j;
+      while (j < hi[i] && words[j][d] == c)
+        j++;
+      hi[nn++] = j;
+    }
+  }
+  child[nn] = nn;
+  te->n = nn, te->child = child, te->parent = parent;
+  te->ch = ch, te->mass = mass, te->word = word, te->best = best, te->flag = fl;
+  te_set_context (te, NULL);
+  te_set_keys (te, NULL, 0);
+  return te;
+}
+
+void
+te_set_user (Te *te, Te *user)
+{
+  te->user = user;
+  if (user)
+    te_set_keys (user, te->keys, te->nk);
 }
 
 static uint32_t
@@ -161,7 +225,7 @@ te_known (Te *te, const uint32_t *w)
 {
   uint32_t node = find_word (te, w);
 
-  return node && te->word[node] != NOWORD;
+  return (node && te->word[node] != NOWORD) || (te->user && te_known (te->user, w));
 }
 
 static float *
@@ -238,6 +302,12 @@ te_set_keys (Te *te, const TeKey *keys, int n)
 {
   int nl = 0;
 
+  if (te->user) {
+    te_set_keys (te->user, keys, n);
+    memcpy (te->user->off_n, te->off_n, sizeof te->off_n);
+    memcpy (te->user->off_x, te->off_x, sizeof te->off_x);
+    memcpy (te->user->off_y, te->off_y, sizeof te->off_y);
+  }
   te->nk = n = n > MAXKEYS ? MAXKEYS : n;
   memset (te->keyof, -1, sizeof te->keyof);
   te->kw = te->kh = 0;
@@ -578,8 +648,8 @@ complete (Te *te, uint32_t node, float sp, TeResult *out, int n, int max)
   return n;
 }
 
-int
-te_suggest (Te *te, const TeTouch *t, int n, TeResult *out, int max)
+static int
+suggest (Te *te, const TeTouch *t, int n, TeResult *out, int max)
 {
   TeResult lit;
   float new;
@@ -621,6 +691,30 @@ te_suggest (Te *te, const TeTouch *t, int n, TeResult *out, int max)
     m--;
   out[m++] = lit;           /* всегда в списке, даже если дорогое */
   return m;
+}
+
+/* То же вместе со словами человека */
+int
+te_suggest (Te *te, const TeTouch *t, int n, TeResult *out, int max)
+{
+  TeResult r[TE_MAX_RESULTS], lit;
+  int m = suggest (te, t, n, out, max), k, i;
+
+  if (!te->user || m < 1 || max < 2)
+    return m;
+  k = suggest (te->user, t, n, r, max < TE_MAX_RESULTS ? max : TE_MAX_RESULTS);
+  for (i = 0; out[i].kind != 2; i++);
+  lit = out[i];
+  memmove (out + i, out + i + 1, (--m - i) * sizeof *out);
+  for (int j = 0; j < k; j++)
+    if (r[j].kind != 2)
+      m = add_result (out, m, max - 1, &r[j]);
+    else if (te_known (te->user, lit.word))
+      lit.cost = fminf (lit.cost, r[j].cost), lit.flag = r[j].flag;
+  for (i = m; i > 0 && out[i - 1].cost > lit.cost; i--);
+  memmove (out + i + 1, out + i, (m - i) * sizeof *out);
+  out[i] = lit;
+  return m + 1;
 }
 
 int
@@ -723,8 +817,8 @@ tok_cmp (const void *a, const void *b)
   return d < 0 ? -1 : d > 0;
 }
 
-int
-te_swipe (Te *te, const float *xy, int n, TeResult *out, int max)
+static int
+swipe (Te *te, const float *xy, int n, TeResult *out, int max)
 {
   enum { HS = 8192 };
   float px[SMAX], py[SMAX], dx[SMAX], dy[SMAX], len = 0, step, u = unit (te), acc = 0;
@@ -855,6 +949,17 @@ te_swipe (Te *te, const float *xy, int n, TeResult *out, int max)
     memcpy (a, b, keep * sizeof *a);
     na = keep;
   }
+  return m;
+}
+
+int
+te_swipe (Te *te, const float *xy, int n, TeResult *out, int max)
+{
+  TeResult r[TE_MAX_RESULTS];
+  int m = swipe (te, xy, n, out, max);
+
+  for (int i = 0, k = te->user ? swipe (te->user, xy, n, r, TE_MAX_RESULTS) : 0; i < k; i++)
+    m = add_result (out, m, max, &r[i]);
   return m;
 }
 

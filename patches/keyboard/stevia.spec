@@ -19,7 +19,7 @@
 
 Name: %_name
 Version: %ver_major.0
-Release: alt1.op6t2%beta
+Release: alt1.op6t3%beta
 
 Summary: Stevia is a default keyboard for Phosh
 Group: Graphical desktop/GNOME
@@ -176,6 +176,12 @@ POS_TOUCH_DICT_DIR=$PWD/touch xvfb-run %__meson_test
 
 
 %changelog
+* Thu Dec 24 2026 OnePlus 6T <op6t@localhost> 0.59.0-alt1.op6t3
+- holding backspace: letters faster and faster, then whole words
+- backspace takes back a picked suggestion too
+- undo and double space work in web pages that don't tell their text
+- learn new words: typed twice, or once when the correction was undone
+
 * Thu Dec 24 2026 OnePlus 6T <op6t@localhost> 0.59.0-alt1.op6t2
 - tapping a text field brings a folded keyboard back
 - detect words typed with the wrong layout (Russian/English)

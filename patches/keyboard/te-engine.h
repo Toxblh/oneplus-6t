@@ -39,6 +39,10 @@ typedef struct _Te Te;
 
 Te  *te_new         (const char *dict_path);
 void te_free        (Te *te);
+/* Словарь из своих слов человека: по возрастанию кодов, без повторов; cost: -ln p, flag как в TeResult */
+Te  *te_new_words   (const uint32_t *const *words, const float *cost, const int *flag, int n);
+/* Искать и среди них; NULL: только в основном. user принадлежит вызвавшему */
+void te_set_user    (Te *te, Te *user);
 void te_set_keys    (Te *te, const TeKey *keys, int n);
 /* prev: предыдущее слово; NULL: неизвестно; "": начало фразы */
 void te_set_context (Te *te, const uint32_t *prev);

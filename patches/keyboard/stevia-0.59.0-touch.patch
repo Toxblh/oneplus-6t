@@ -238,10 +238,10 @@ index bccccb8..b46ba74 100644
    if (default_ == NULL) {
 diff --git a/src/pos-completer-touch.c b/src/pos-completer-touch.c
 new file mode 100644
-index 0000000..6e66234
+index 0000000..c54a1ef
 --- /dev/null
 +++ b/src/pos-completer-touch.c
-@@ -0,0 +1,955 @@
+@@ -0,0 +1,1209 @@
 +/*
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -255,10 +255,14 @@ index 0000000..6e66234
 +
 +#include <gio/gio.h>
 +#include <glib/gstdio.h>
++#include <math.h>
 +
 +#define N_COMPLETIONS 3
 +#define DOUBLE_SPACE_US (700 * 1000)
 +#define LEARN_SAVE_EVERY 200
++#define BLIND_US (5 * G_USEC_PER_SEC)
++#define OWN_MAX 2000            /* words */
++#define OWN_SURE 2              /* typed that often it's a word like any other */
 +
 +enum {
 +  PROP_0,
@@ -282,8 +286,15 @@ index 0000000..6e66234
 + * were picked. Corrects whole words based on that, predicts the next
 + * word and decodes swipes. See `te-engine.h` for the model.
 + *
-+ * Nothing typed is ever stored. Only the average offset of the finger is.
++ * What is stored: the average offset of the finger and words the
++ * dictionary doesn't have, each on its own. Both never leave the device
++ * and nothing is stored while inactive (passwords, private fields).
 + */
++typedef struct {
++  int n;                        /* times typed */
++  int flag;                     /* as in TeResult */
++} OwnWord;
++
 +struct _PosCompleterTouch {
 +  PosCompleterBase parent;
 +
@@ -306,6 +317,9 @@ index 0000000..6e66234
 +  GString         *before;
 +  gboolean         fresh;         /* `before` is what the application told us */
 +  gboolean         supported;     /* the application handles surrounding text */
++  char            *stale;         /* `before` prior to our last commit */
++  gint64           sent_at;
++  gboolean         nbsp;          /* its last space is a no-break one (web pages) */
 +  gboolean         word_after;    /* there's a letter right after the cursor */
 +
 +  gboolean         have_point;
@@ -314,7 +328,13 @@ index 0000000..6e66234
 +  /* Undo of the last correction */
 +  char            *undo_typed;
 +  char            *undo_sent;
-+  GHashTable      *accepted;      /* words the user insisted on, in memory only */
++  gboolean         undo_insists;  /* undoing means that `undo_typed` is a word */
++
++  GHashTable      *own;           /* lower case word -> OwnWord */
++  char            *own_path;
++  Te              *own_te;        /* (nullable): those that are sure */
++  char            *pending_own;   /* new word, kept when the next one starts */
++  int              pending_flag;
 +
 +  gboolean         auto_space;    /* the trailing space is ours, not the user's */
 +  gint64           last_space;
@@ -373,6 +393,156 @@ index 0000000..6e66234
 +    p = q;
 +  }
 +  return p;
++}
++
++
++/* Is `p` the start of a sentence in the text from `start` on? */
++static gboolean
++at_sentence_start (const char *start, const char *p)
++{
++  if (p == start || p[-1] == '\n')
++    return TRUE;
++  if (p[-1] != ' ')
++    return FALSE;
++  while (p > start && p[-1] == ' ')
++    p--;
++  return p == start || strchr (".!?\n", p[-1]) != NULL;
++}
++
++
++static gboolean
++is_own (PosCompleterTouch *self, const char *lower)
++{
++  OwnWord *w = g_hash_table_lookup (self->own, lower);
++
++  return w && w->n >= OWN_SURE;
++}
++
++
++static void
++rebuild_own (PosCompleterTouch *self)
++{
++  g_autoptr (GPtrArray) words = g_ptr_array_new_with_free_func (g_free);
++  g_autoptr (GArray) costs = g_array_new (FALSE, FALSE, sizeof (float));
++  g_autoptr (GArray) flags = g_array_new (FALSE, FALSE, sizeof (int));
++  g_autoptr (GList) keys = g_list_sort (g_hash_table_get_keys (self->own), (GCompareFunc) strcmp);
++
++  for (GList *l = keys; l; l = l->next) {
++    OwnWord *w = g_hash_table_lookup (self->own, l->data);
++    float cost = 11 - logf (MIN (w->n, 20));    /* like a not so frequent word */
++
++    if (w->n < OWN_SURE)
++      continue;
++    g_ptr_array_add (words, g_utf8_to_ucs4_fast (l->data, -1, NULL));
++    g_array_append_val (costs, cost);
++    g_array_append_val (flags, w->flag);
++  }
++  te_free (self->own_te);
++  self->own_te = te_new_words ((const uint32_t * const *) words->pdata, (float *)(void *) costs->data,
++                               (int *)(void *) flags->data, words->len);
++  if (self->te)
++    te_set_user (self->te, self->own_te);
++}
++
++
++static gboolean
++is_storable (const char *word)
++{
++  glong len = g_utf8_strlen (word, -1);
++
++  for (const char *p = word; *p; p = g_utf8_next_char (p)) {
++    if (!g_unichar_isalpha (g_utf8_get_char (p)) || g_utf8_get_char (p) > 0xffff)
++      return FALSE;
++  }
++  return len >= 2 && len < TE_MAX_WORD;
++}
++
++
++static void
++load_own (PosCompleterTouch *self)
++{
++  g_autofree char *text = NULL;
++  g_auto (GStrv) lines = NULL;
++
++  if (g_file_get_contents (self->own_path, &text, NULL, NULL) && g_utf8_validate (text, -1, NULL))
++    lines = g_strsplit (text, "\n", OWN_MAX + 1);
++  for (int i = 0; lines && lines[i] && i < OWN_MAX; i++) {
++    g_auto (GStrv) f = g_strsplit (lines[i], " ", 3);
++    OwnWord *w;
++
++    if (g_strv_length (f) != 3 || !is_storable (f[0]))
++      continue;
++    w = g_new0 (OwnWord, 1);
++    w->n = CLAMP (atoi (f[1]), 1, 1000);
++    w->flag = CLAMP (atoi (f[2]), 0, 2);
++    g_hash_table_replace (self->own, g_utf8_strdown (f[0], -1), w);
++  }
++  rebuild_own (self);
++}
++
++
++static void
++save_own (PosCompleterTouch *self)
++{
++  g_autoptr (GString) text = g_string_new (NULL);
++  g_autoptr (GError) err = NULL;
++  GHashTableIter iter;
++  gpointer key, value;
++
++  g_hash_table_iter_init (&iter, self->own);
++  while (g_hash_table_iter_next (&iter, &key, &value))
++    g_string_append_printf (text, "%s %d %d\n", (char *) key, ((OwnWord *) value)->n,
++                            ((OwnWord *) value)->flag);
++  if (!g_file_set_contents_full (self->own_path, text->str, text->len,
++                                 G_FILE_SET_CONTENTS_CONSISTENT, 0600, &err))
++    g_warning ("Can't save words: %s", err->message);
++}
++
++/* flag as in TeResult, -1: can't tell, it's the first word of a sentence */
++static int
++get_flag (const char *word, gboolean start)
++{
++  g_autofree char *upper = g_utf8_strup (word, -1);
++
++  if (g_utf8_strlen (word, -1) > 1 && g_str_equal (upper, word))
++    return 2;
++  if (!g_unichar_isupper (g_utf8_get_char (word)))
++    return 0;
++  return start ? -1 : 1;
++}
++
++
++static void
++add_own (PosCompleterTouch *self, const char *word, int n, int flag)
++{
++  g_autofree char *lower = g_utf8_strdown (word, -1);
++  OwnWord *w;
++
++  if (!self->active || !is_storable (lower))
++    return;
++  w = g_hash_table_lookup (self->own, lower);
++  if (!w) {
++    if (g_hash_table_size (self->own) >= OWN_MAX) {
++      GHashTableIter iter;
++      gpointer key, value, rare = NULL;
++      int least = G_MAXINT;
++
++      g_hash_table_iter_init (&iter, self->own);
++      while (g_hash_table_iter_next (&iter, &key, &value)) {
++        if (((OwnWord *) value)->n < least)
++          least = ((OwnWord *) value)->n, rare = key;
++      }
++      g_hash_table_remove (self->own, rare);
++    }
++    w = g_new0 (OwnWord, 1);
++    g_hash_table_insert (self->own, g_strdup (lower), w);
++  }
++  w->n = MIN (w->n + n, 1000);
++  if (flag >= 0)
++    w->flag = flag;
++  save_own (self);
++  if (w->n >= OWN_SURE)
++    rebuild_own (self);
 +}
 +
 +
@@ -495,14 +665,13 @@ index 0000000..6e66234
 +  n = te_suggest (self->te, &g_array_index (self->touches, TeTouch, 0), self->touches->len,
 +                  res, N_COMPLETIONS + 1);
 +  fix = te_autocorrect (res, n);
-+  if (g_hash_table_contains (self->accepted, lower))
++  if (is_own (self, lower))
 +    fix = -1;
 +
 +  for (int i = 0; i < n; i++) {
 +    if (res[i].kind == 2) {
 +      /* Keep what was typed, but capitalize i, moscow, … when it is a word */
-+      if (fix < 0 && te_known (self->te, res[i].word) && res[i].flag &&
-+          !g_hash_table_contains (self->accepted, lower))
++      if (fix < 0 && te_known (self->te, res[i].word) && res[i].flag)
 +        fix = i;
 +      words[i] = fix == i ? result_to_utf8 (&res[i], first_upper, all_upper)
 +        : g_strdup (self->preedit->str);
@@ -515,7 +684,7 @@ index 0000000..6e66234
 +    }
 +  }
 +
-+  if (self->other && !g_hash_table_contains (self->accepted, lower)) {
++  if (self->other && !is_own (self, lower)) {
 +    wrong_layout = te_wrong_layout (self->other, self->keys, self->n_keys,
 +                                    &g_array_index (self->touches, TeTouch, 0),
 +                                    self->touches->len, res, n, &alien);
@@ -593,15 +762,49 @@ index 0000000..6e66234
 +      te_learn_save (self->te, self->offsets_path);
 +  }
 +  g_array_set_size (self->pending, 0);
++  if (self->pending_own)
++    add_own (self, self->pending_own, 1, self->pending_flag);
++  g_clear_pointer (&self->pending_own, g_free);
++}
++
++
++/* Can we change what's before the cursor? Some applications (web pages in
++ * Chromium) don't say what's there, then only what we just sent is certain. */
++static gboolean
++can_edit (PosCompleterTouch *self)
++{
++  return self->supported || g_get_monotonic_time () - self->sent_at < BLIND_US;
++}
++
++
++static void
++forget_pending (PosCompleterTouch *self)
++{
++  g_array_set_size (self->pending, 0);
++  g_clear_pointer (&self->pending_own, g_free);
 +}
 +
 +
 +static void
 +commit (PosCompleterTouch *self, const char *text, int before)
 +{
++  g_set_str (&self->stale, self->before->str);
++  if (before && !self->supported) {
++    /* it's typed away letter by letter then, see `is_blind` */
++    before = MIN ((gsize) before, self->before->len);
++    g_string_truncate (self->before, self->before->len - before);
++    before = g_utf8_strlen (self->stale + self->before->len, -1);
++    g_string_append (self->before, text);
++    self->sent_at = g_get_monotonic_time ();
++    g_signal_emit_by_name (self, "commit-string", text, before, 0);
++    return;
++  }
 +  g_string_truncate (self->before, self->before->len - MIN ((gsize) before, self->before->len));
 +  g_string_append (self->before, text);
++  if (before && self->fresh && self->nbsp)
++    before++;                   /* two bytes instead of one */
 +  self->fresh = FALSE;
++  self->sent_at = g_get_monotonic_time ();
 +  g_signal_emit_by_name (self, "commit-string", text, before, 0);
 +}
 +
@@ -623,9 +826,10 @@ index 0000000..6e66234
 +  if (!g_str_equal (word, typed)) {
 +    self->undo_typed = g_strconcat (typed, sep, NULL);
 +    self->undo_sent = g_strdup (text);
++    self->undo_insists = TRUE;
 +  }
 +
-+  g_array_set_size (self->pending, 0);
++  forget_pending (self);
 +  if (learn) {
 +    glong len;
 +    g_autofree gunichar *u = g_utf8_to_ucs4_fast (lower, -1, &len);
@@ -634,6 +838,10 @@ index 0000000..6e66234
 +      g_array_append_vals (self->pending, self->touches->data, len);
 +      for (glong i = 0; i < len; i++)
 +        g_array_index (self->pending, TeTouch, i).ch = u[i];
++    } else if (!te_known (self->te, u)) {
++      self->pending_own = g_strdup (word);
++      self->pending_flag = get_flag (word, at_sentence_start (self->before->str, self->before->str +
++                                                              self->before->len));
 +    }
 +  }
 +
@@ -691,7 +899,7 @@ index 0000000..6e66234
 +  if (g_str_equal (symbol, "KEY_BACKSPACE")) {
 +    self->last_space = 0;
 +    self->auto_space = FALSE;
-+    g_array_set_size (self->pending, 0);
++    forget_pending (self);
 +    if (self->preedit->len) {
 +      if (self->swiped) {
 +        reset_word (self);
@@ -704,7 +912,7 @@ index 0000000..6e66234
 +      queue_suggestions (self);
 +      return TRUE;
 +    }
-+    if (self->supported && self->undo_sent && g_str_has_suffix (self->before->str, self->undo_sent)) {
++    if (can_edit (self) && self->undo_sent && g_str_has_suffix (self->before->str, self->undo_sent)) {
 +      g_autofree char *typed = g_steal_pointer (&self->undo_typed);
 +      g_autofree char *sent = g_steal_pointer (&self->undo_sent);
 +      const char *end = typed;
@@ -712,9 +920,12 @@ index 0000000..6e66234
 +      while (*end && !g_unichar_isspace (g_utf8_get_char (end)) &&
 +             !g_unichar_ispunct (g_utf8_get_char (end)))
 +        end = g_utf8_next_char (end);
-+      {
++      if (self->undo_insists) {
 +        g_autofree char *word = g_strndup (typed, end - typed);
-+        g_hash_table_add (self->accepted, g_utf8_strdown (word, -1));
++        const char *start = self->before->str;
++
++        add_own (self, word, OWN_SURE,
++                 get_flag (word, at_sentence_start (start, start + self->before->len - strlen (sent))));
 +      }
 +      commit (self, typed, strlen (sent));
 +      show_predictions (self);
@@ -728,6 +939,8 @@ index 0000000..6e66234
 +  }
 +
 +  if (g_str_has_prefix (symbol, "KEY_")) {
++    if (g_str_equal (symbol, "KEY_ENTER"))
++      learn_pending (self);
 +    /* Enter sends what is visible, a late correction would go unnoticed */
 +    if (self->preedit->len)
 +      finish_word (self, "", FALSE);
@@ -777,13 +990,13 @@ index 0000000..6e66234
 +    return TRUE;
 +  }
 +
-+  if (self->supported && c == ' ' && self->last_space && now - self->last_space < DOUBLE_SPACE_US) {
++  if (can_edit (self) && c == ' ' && self->last_space && now - self->last_space < DOUBLE_SPACE_US) {
 +    self->last_space = 0;
 +    commit (self, ". ", 1);
 +    show_predictions (self);
 +    return TRUE;
 +  }
-+  if (self->supported && self->auto_space && single && strchr (".,!?;:)", symbol[0])) {
++  if (can_edit (self) && self->auto_space && single && strchr (".,!?;:)", symbol[0])) {
 +    g_autofree char *text = g_strconcat (symbol, " ", NULL);
 +
 +    commit (self, text, 1);           /* "word ." -> "word. " */
@@ -810,10 +1023,22 @@ index 0000000..6e66234
 +  PosCompleterTouch *self = POS_COMPLETER_TOUCH (iface);
 +  g_autofree char *text = g_strconcat (selected, " ", NULL);
 +
-+  if (!strcmp (selected, self->preedit->str))
-+    g_hash_table_add (self->accepted, g_utf8_strdown (selected, -1));
++  forget_pending (self);
++  g_clear_pointer (&self->undo_typed, g_free);
 +  g_clear_pointer (&self->undo_sent, g_free);
-+  g_array_set_size (self->pending, 0);
++  if (g_str_equal (selected, self->preedit->str)) {
++    g_autofree char *lower = g_utf8_strdown (selected, -1);
++    g_autofree gunichar *u = g_utf8_to_ucs4_fast (lower, -1, NULL);
++
++    if (self->correction || !te_known (self->te, u))
++      add_own (self, selected, OWN_SURE,
++               get_flag (selected, at_sentence_start (self->before->str, self->before->str +
++                                                      self->before->len)));
++  } else if (self->preedit->len && !self->swiped) {
++    self->undo_typed = g_strdup (self->preedit->str);
++    self->undo_sent = g_strdup (text);
++    self->undo_insists = FALSE;
++  }
 +  reset_word (self);
 +  commit (self, text, 0);
 +  self->auto_space = TRUE;
@@ -905,12 +1130,29 @@ index 0000000..6e66234
 +
 +  self->active = active;
 +  reset_word (self);
-+  g_array_set_size (self->pending, 0);
++  forget_pending (self);
 +  g_clear_pointer (&self->undo_sent, g_free);
 +  g_string_truncate (self->before, 0);
 +  self->supported = self->fresh = self->word_after = self->auto_space = FALSE;
 +  self->last_space = 0;
 +  te_set_context (self->te, NULL);
++}
++
++
++/* The application doesn't tell its text: deletions are counted in letters */
++gboolean
++pos_completer_touch_is_blind (PosCompleterTouch *self)
++{
++  return !self->supported;
++}
++
++/* The rest of the word before the cursor is gone */
++void
++pos_completer_touch_word_deleted (PosCompleterTouch *self)
++{
++  while (self->before->len && self->before->str[self->before->len - 1] == ' ')
++    g_string_truncate (self->before, self->before->len - 1);
++  g_string_truncate (self->before, last_word (self->before->str) - self->before->str);
 +}
 +
 +
@@ -926,15 +1168,7 @@ index 0000000..6e66234
 +{
 +  const char *start = self->before->str, *p = start + self->before->len;
 +
-+  if (!self->active || self->preedit->len)
-+    return FALSE;
-+  if (p == start || p[-1] == '\n')
-+    return TRUE;
-+  if (p[-1] != ' ')
-+    return FALSE;
-+  while (p > start && p[-1] == ' ')
-+    p--;
-+  return p == start || strchr (".!?\n", p[-1]) != NULL;
++  return self->active && !self->preedit->len && at_sentence_start (start, p);
 +}
 +
 +
@@ -969,12 +1203,25 @@ index 0000000..6e66234
 +                                          const char   *after)
 +{
 +  PosCompleterTouch *self = POS_COMPLETER_TOUCH (iface);
++  g_autofree char *spaced = NULL;
 +  gboolean changed;
 +
 +  if (!before)
 +    return;
 +
++  self->nbsp = g_str_has_suffix (before, "\u00a0");
++  if (self->nbsp) {
++    g_autofree char *text = g_strndup (before, strlen (before) - 2);
++    before = spaced = g_strconcat (text, " ", NULL);
++  }
 +  changed = !g_str_equal (before, self->before->str);
++  /* Chromium is late by one step: that's the text without what we just sent */
++  if (changed && !self->fresh && g_strcmp0 (before, self->stale) == 0) {
++    g_clear_pointer (&self->stale, g_free);
++    self->supported = TRUE;
++    return;
++  }
++  g_clear_pointer (&self->stale, g_free);
 +  g_string_assign (self->before, before);
 +  self->supported = self->fresh = TRUE;
 +  self->word_after = after && g_unichar_isalpha (g_utf8_get_char (after));
@@ -1025,9 +1272,10 @@ index 0000000..6e66234
 +      te_learn_load (self->other, self->offsets_path);
 +  }
 +  te_learn_load (te, self->offsets_path);
++  te_set_user (te, self->own_te);
 +  g_set_str (&self->lang, lang);
 +  reset_word (self);
-+  g_array_set_size (self->pending, 0);
++  forget_pending (self);
 +  if (self->active)
 +    show_predictions (self);
 +
@@ -1097,6 +1345,10 @@ index 0000000..6e66234
 +    te_learn_save (self->te, self->offsets_path);
 +  te_free (self->te);
 +  te_free (self->other);
++  te_free (self->own_te);
++  g_free (self->own_path);
++  g_free (self->pending_own);
++  g_free (self->stale);
 +  g_clear_handle_id (&self->suggest_id, g_source_remove);
 +  g_free (self->lang);
 +  g_free (self->offsets_path);
@@ -1108,7 +1360,7 @@ index 0000000..6e66234
 +  g_string_free (self->before, TRUE);
 +  g_array_unref (self->touches);
 +  g_array_unref (self->pending);
-+  g_hash_table_unref (self->accepted);
++  g_hash_table_unref (self->own);
 +
 +  G_OBJECT_CLASS (pos_completer_touch_parent_class)->finalize (object);
 +}
@@ -1180,7 +1432,9 @@ index 0000000..6e66234
 +  self->before = g_string_new (NULL);
 +  self->touches = g_array_new (FALSE, TRUE, sizeof (TeTouch));
 +  self->pending = g_array_new (FALSE, TRUE, sizeof (TeTouch));
-+  self->accepted = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
++  self->own = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, g_free);
++  self->own_path = g_build_filename (dir, "words", NULL);
++  load_own (self);
 +}
 +
 +
@@ -1199,10 +1453,10 @@ index 0000000..6e66234
 +}
 diff --git a/src/pos-completer-touch.h b/src/pos-completer-touch.h
 new file mode 100644
-index 0000000..e9f5499
+index 0000000..2ca458b
 --- /dev/null
 +++ b/src/pos-completer-touch.h
-@@ -0,0 +1,34 @@
+@@ -0,0 +1,36 @@
 +/*
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -1223,6 +1477,8 @@ index 0000000..e9f5499
 +/* The instance if there is one. The OSK widget asks it which key was meant */
 +PosCompleterTouch *pos_completer_touch_peek       (void);
 +void               pos_completer_touch_set_active (PosCompleterTouch *self, gboolean active);
++gboolean           pos_completer_touch_is_blind   (PosCompleterTouch *self);
++void               pos_completer_touch_word_deleted (PosCompleterTouch *self);
 +gboolean           pos_completer_touch_can_swipe  (PosCompleterTouch *self);
 +int                pos_completer_touch_resolve    (PosCompleterTouch *self,
 +                                                   const TeKey       *keys,
@@ -1537,7 +1793,7 @@ index 92c1a8f..7f70cae 100644
     * PosInputMethod::done:
     *
 diff --git a/src/pos-input-surface.c b/src/pos-input-surface.c
-index 374f33f..e5d34a2 100644
+index 374f33f..9294ab1 100644
 --- a/src/pos-input-surface.c
 +++ b/src/pos-input-surface.c
 @@ -17,6 +17,7 @@
@@ -1548,7 +1804,23 @@ index 374f33f..e5d34a2 100644
  #include "pos-completer-manager.h"
  #include "pos-completion-bar.h"
  #include "pos-input-surface.h"
-@@ -151,6 +152,7 @@ struct _PosInputSurface {
+@@ -47,9 +48,12 @@
+ 
+ #define MIN_Y_VELOCITY 1000
+ 
+-#define BS_KEY_REPEAT_DELAY 700
+-#define BS_KEY_REPEAT_INTERVAL_CHAR 50
+-#define BS_KEY_REPEAT_INTERVAL_WORD 150
++/* Holding backspace: letters, faster and faster, then whole words */
++#define BS_KEY_REPEAT_DELAY 400
++#define BS_KEY_REPEAT_INTERVAL_FIRST 80
++#define BS_KEY_REPEAT_INTERVAL_CHAR 40
++#define BS_KEY_REPEAT_INTERVAL_WORD 120
++#define BS_KEY_REPEAT_CHARS 18
+ 
+ /**
+  * POS_INPUT_SURFACE_IS_LANG_LAYOUT:
+@@ -151,6 +155,7 @@ struct _PosInputSurface {
    PosCompleterManager        *completer_manager;
    GtkWidget                  *completion_bar;
    gboolean                    completion_enabled;
@@ -1556,7 +1828,94 @@ index 374f33f..e5d34a2 100644
    PhoshOskCompletionModeFlags completion_mode;
    GBinding                   *mode_symbol_binding;
    GBinding                   *mode_menu_binding;
-@@ -337,8 +339,14 @@ on_swipe (GtkGestureSwipe *swipe, double velocity_x, double velocity_y, gpointer
+@@ -171,6 +176,7 @@ struct _PosInputSurface {
+   /* Backspace handling */
+   guint                       bs_repeat_id;
+   PosBackspaceMode            bs_mode;
++  guint                       bs_repeats;
+   char                       *surround_before;
+   /* layout-override */
+   gboolean                    layout_overriden;
+@@ -259,35 +265,32 @@ pos_input_surface_delete_last_word (PosInputSurface *self)
+ }
+ 
+ 
+-static gboolean
+-on_bs_key_repeat (gpointer data)
+-{
+-  PosInputSurface *self = data;
+-
+-  pos_input_surface_trigger_feedback (self, KEY_PRESS_EVENT);
+-  pos_input_surface_submit_symbol (self, "KEY_BACKSPACE");
+-
+-  return G_SOURCE_CONTINUE;
+-}
+-
+-
+ static void
+-on_bs_long_press_timeout (gpointer data)
++on_bs_key_repeat (gpointer data)
+ {
+   PosInputSurface *self = data;
+   guint interval;
+ 
+-  if (pos_input_method_get_active (self->input_method)) {
++  /* Words need to know the text, without it letters go on */
++  if (self->bs_repeats >= BS_KEY_REPEAT_CHARS &&
++      pos_input_method_get_active (self->input_method) &&
++      (!gm_str_is_null_or_empty (self->surround_before) ||
++       (POS_IS_COMPLETER_TOUCH (self->completer) && pos_input_surface_is_completer_active (self)))) {
+     interval = BS_KEY_REPEAT_INTERVAL_WORD;
+     pos_input_surface_set_backspace_mode (self, POS_BACKSPACE_MODE_WORD);
+   } else {
+-    /* When no input method is active we delete individual chars which should
+-     * happen faster than deleting whole words */
+-    interval = BS_KEY_REPEAT_INTERVAL_CHAR;
++    interval = MAX (BS_KEY_REPEAT_INTERVAL_CHAR,
++                    BS_KEY_REPEAT_INTERVAL_FIRST - 4 * (int) MIN (self->bs_repeats, 100));
++    pos_input_surface_set_backspace_mode (self, POS_BACKSPACE_MODE_CHAR);
+   }
++  self->bs_repeats++;
+ 
+-  self->bs_repeat_id = g_timeout_add (interval, on_bs_key_repeat, self);
++  /* Before the symbol, that would start a new long press otherwise */
++  self->bs_repeat_id = g_timeout_add_once (interval, on_bs_key_repeat, self);
+   g_source_set_name_by_id (self->bs_repeat_id, "[pos-bs-key-repeat]");
++
++  pos_input_surface_trigger_feedback (self, KEY_PRESS_EVENT);
++  pos_input_surface_submit_symbol (self, "KEY_BACKSPACE");
+ }
+ 
+ 
+@@ -304,9 +307,8 @@ pos_input_surface_set_backspace_pressed (PosInputSurface *self, const char *symb
+   }
+ 
+   if (!self->bs_repeat_id) {
+-    self->bs_repeat_id = g_timeout_add_once (BS_KEY_REPEAT_DELAY,
+-                                             on_bs_long_press_timeout,
+-                                             self);
++    self->bs_repeats = 0;
++    self->bs_repeat_id = g_timeout_add_once (BS_KEY_REPEAT_DELAY, on_bs_key_repeat, self);
+     g_source_set_name_by_id (self->bs_repeat_id, "[pos-bs-long-press-timeout]");
+   }
+ 
+@@ -321,6 +323,15 @@ pos_input_surface_handle_backsapce (PosInputSurface *self)
+ 
+   g_assert (pos_input_method_get_active (self->input_method));
+ 
++  /* Left to the application: what it tells about its text may be nothing or outdated */
++  if (self->bs_mode == POS_BACKSPACE_MODE_WORD && POS_IS_COMPLETER_TOUCH (self->completer) &&
++      pos_input_surface_is_completer_active (self)) {
++    pos_vk_driver_key_down (self->keyboard_driver, "KEY_BACKSPACE", POS_KEYCODE_MODIFIER_CTRL);
++    pos_vk_driver_key_up (self->keyboard_driver, "KEY_BACKSPACE");
++    pos_completer_touch_word_deleted (POS_COMPLETER_TOUCH (self->completer));
++    return;
++  }
++
+   if (self->bs_mode == POS_BACKSPACE_MODE_WORD)
+     handled = pos_input_surface_delete_last_word (self);
+ 
+@@ -337,8 +348,14 @@ on_swipe (GtkGestureSwipe *swipe, double velocity_x, double velocity_y, gpointer
  {
    PosInputSurface *self = POS_INPUT_SURFACE (data);
  
@@ -1571,7 +1930,7 @@ index 374f33f..e5d34a2 100644
    g_debug ("swipe with v_x: %f, v_y: %f", velocity_x, velocity_y);
  
    if (velocity_y > MIN_Y_VELOCITY && velocity_y > 2.0 * ABS (velocity_x)) {
-@@ -350,6 +358,45 @@ on_swipe (GtkGestureSwipe *swipe, double velocity_x, double velocity_y, gpointer
+@@ -350,6 +367,45 @@ on_swipe (GtkGestureSwipe *swipe, double velocity_x, double velocity_y, gpointer
  }
  
  
@@ -1617,7 +1976,7 @@ index 374f33f..e5d34a2 100644
  static void
  pos_input_surface_unlatch_modifiers (PosInputSurface *self)
  {
-@@ -498,6 +545,7 @@ on_completer_completions_changed (PosInputSurface *self)
+@@ -498,6 +554,7 @@ on_completer_completions_changed (PosInputSurface *self)
  
    pos_completion_bar_set_completions (POS_COMPLETION_BAR (self->completion_bar),
                                        completions);
@@ -1625,7 +1984,22 @@ index 374f33f..e5d34a2 100644
  }
  
  
-@@ -541,6 +589,11 @@ pos_input_surface_submit_current_preedit (PosInputSurface *self)
+@@ -508,7 +565,13 @@ on_completer_commit_string (PosInputSurface *self,
+                             int              after)
+ {
+   g_debug ("%s: %s, (%d,%d)", __func__, text, before, after);
+-  if (before || after)
++  if (POS_IS_COMPLETER_TOUCH (self->completer) &&
++      pos_completer_touch_is_blind (POS_COMPLETER_TOUCH (self->completer))) {
++    for (; before > 0; before--) {
++      pos_vk_driver_key_down (self->keyboard_driver, "KEY_BACKSPACE", POS_KEYCODE_MODIFIER_NONE);
++      pos_vk_driver_key_up (self->keyboard_driver, "KEY_BACKSPACE");
++    }
++  } else if (before || after)
+     pos_input_method_delete_surrounding_text (self->input_method, before, after, FALSE);
+   pos_input_method_send_string (self->input_method, text, TRUE);
+ }
+@@ -541,6 +604,11 @@ pos_input_surface_submit_current_preedit (PosInputSurface *self)
      return;
  
    g_debug ("%s: Submitting %s", __func__, preedit);
@@ -1637,7 +2011,18 @@ index 374f33f..e5d34a2 100644
    pos_completer_set_preedit (self->completer, NULL);
    pos_input_method_send_preedit (self->input_method, "", 0, 0, FALSE);
    pos_input_method_send_string (self->input_method, preedit, TRUE);
-@@ -993,7 +1046,33 @@ select_layout_change_state (GSimpleAction *action,
+@@ -582,6 +650,10 @@ on_osk_key_symbol (PosInputSurface *self, const char *symbol)
+ {
+   g_assert (POS_IS_INPUT_SURFACE (self));
+ 
++  /* Letting go of a held backspace must not delete one more word */
++  if (self->bs_repeats && self->bs_repeat_id && g_str_equal (symbol, "KEY_BACKSPACE"))
++    return;
++
+   pos_input_surface_submit_symbol (self, symbol);
+ }
+ 
+@@ -993,7 +1065,33 @@ select_layout_change_state (GSimpleAction *action,
  }
  
  
@@ -1671,7 +2056,7 @@ index 374f33f..e5d34a2 100644
  
  /* Switch the completion engine and it's configuration */
  static void
-@@ -1192,6 +1271,9 @@ pos_input_surface_set_completer (PosInputSurface *self, PosCompleter *completer)
+@@ -1192,6 +1290,9 @@ pos_input_surface_set_completer (PosInputSurface *self, PosCompleter *completer)
      self->mode_actions_binding = g_object_bind_property (self->completer, "mode-actions",
                                                           self->completion_bar, "mode-actions",
                                                           G_BINDING_SYNC_CREATE);
@@ -1681,7 +2066,7 @@ index 374f33f..e5d34a2 100644
    } else {
      g_debug ("Removing completer");
    }
-@@ -1531,6 +1613,11 @@ on_im_hint_changed (PosInputSurface *self, GParamSpec *pspec, PosInputMethod *im
+@@ -1531,6 +1632,11 @@ on_im_hint_changed (PosInputSurface *self, GParamSpec *pspec, PosInputMethod *im
    g_assert (POS_IS_INPUT_METHOD (im));
  
    g_debug ("Hint changed: 0x%.2x", pos_input_method_get_hint (im));
@@ -1693,7 +2078,7 @@ index 374f33f..e5d34a2 100644
    if ((self->completion_mode & PHOSH_OSK_COMPLETION_MODE_HINT) == 0)
      return;
  
-@@ -2233,6 +2320,10 @@ on_input_setting_changed (PosInputSurface *self, const char *key, GSettings *set
+@@ -2233,6 +2339,10 @@ on_input_setting_changed (PosInputSurface *self, const char *key, GSettings *set
    if (self->osks->len == 0)
      insert_osk (self, "us", "us", "English (USA)", "us", NULL, NULL);
  
@@ -1704,7 +2089,7 @@ index 374f33f..e5d34a2 100644
    set_keymap (self);
  }
  
-@@ -2253,6 +2344,13 @@ on_completion_mode_changed (PosInputSurface *self, const char *key, GSettings *s
+@@ -2253,6 +2363,13 @@ on_completion_mode_changed (PosInputSurface *self, const char *key, GSettings *s
    if (self->completion_mode & PHOSH_OSK_COMPLETION_MODE_MANUAL)
      return;
  
@@ -1718,7 +2103,7 @@ index 374f33f..e5d34a2 100644
    /* In hint mode catch up with the input method */
    if ((self->completion_mode & PHOSH_OSK_COMPLETION_MODE_HINT) && self->input_method) {
      gboolean enable;
-@@ -2355,6 +2453,7 @@ static GActionEntry entries[] =
+@@ -2355,6 +2472,7 @@ static GActionEntry entries[] =
    { .name = "settings", .activate = settings_activated },
    { .name = "select-layout", .parameter_type = "s", .state = "\"terminal\"",
      .change_state = select_layout_change_state },
@@ -1726,7 +2111,7 @@ index 374f33f..e5d34a2 100644
    { .name = "menu", .parameter_type = "(ii)", .activate = menu_activated },
    { .name = "speech-input", .state = "false", .change_state = speech_input_change_state },
  };
-@@ -2462,6 +2561,9 @@ pos_input_surface_init (PosInputSurface *self)
+@@ -2462,6 +2580,9 @@ pos_input_surface_init (PosInputSurface *self)
                      "signal::notify::completer-active",
                      on_speech_input_usable_changed,
                      NULL,
@@ -1736,7 +2121,7 @@ index 374f33f..e5d34a2 100644
                      NULL);
  }
  
-@@ -2555,6 +2657,11 @@ pos_input_surface_is_completer_active (PosInputSurface *self)
+@@ -2555,6 +2676,11 @@ pos_input_surface_is_completer_active (PosInputSurface *self)
    if (self->completion_enabled == FALSE)
      return FALSE;
  
@@ -2491,10 +2876,10 @@ index 2b7a42e..a300a27 100644
    'input-surface',
 diff --git a/tests/test-completer-touch.c b/tests/test-completer-touch.c
 new file mode 100644
-index 0000000..221683d
+index 0000000..2d61b6e
 --- /dev/null
 +++ b/tests/test-completer-touch.c
-@@ -0,0 +1,291 @@
+@@ -0,0 +1,387 @@
 +/*
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -2520,6 +2905,10 @@ index 0000000..221683d
 +static void
 +on_commit (App *app, const char *text, int before, int after)
 +{
++  if (pos_completer_touch_is_blind (POS_COMPLETER_TOUCH (app->completer))) {
++    const char *end = app->text->str + app->text->len;
++    before = end - g_utf8_offset_to_pointer (end, -before);
++  }
 +  g_string_truncate (app->text, app->text->len - before);
 +  g_string_append (app->text, text);
 +}
@@ -2627,6 +3016,94 @@ index 0000000..221683d
 +  /* and it stays accepted */
 +  tap (app, "прмвет ", 0, 0);
 +  g_assert_cmpstr (app->text->str, ==, "прмвет прмвет ");
++}
++
++
++/* A picked suggestion can be taken back as well */
++static void
++test_undo_pick (App *app, gconstpointer data)
++{
++  setup (app, "ru", ru);
++  tap (app, "прив", 0, 0);
++  pos_completer_set_selected (app->completer, "привет");
++  g_assert_cmpstr (app->text->str, ==, "привет ");
++  /* web pages turn the last space into a no-break one */
++  pos_completer_set_surrounding_text (app->completer, "привет\u00a0", "");
++  g_string_assign (app->text, "привет\u00a0");
++  g_assert_true (pos_completer_feed_symbol (app->completer, "KEY_BACKSPACE"));
++  g_assert_cmpstr (app->text->str, ==, "прив");
++}
++
++/* Chromium: says nothing in an empty field, is late by one step in others */
++static void
++test_undo_blind (App *app, gconstpointer data)
++{
++  PosCompleterTouch *touch = POS_COMPLETER_TOUCH (app->completer);
++
++  setup (app, "ru", ru);
++  pos_completer_touch_set_active (touch, FALSE);
++  pos_completer_touch_set_active (touch, TRUE);
++  tap (app, "прмвет", 0, 0);
++  pos_completer_feed_symbol (app->completer, " ");
++  g_assert_cmpstr (app->text->str, ==, "привет ");
++  g_assert_true (pos_completer_feed_symbol (app->completer, "KEY_BACKSPACE"));
++  g_assert_cmpstr (app->text->str, ==, "прмвет ");
++
++  setup (app, "ru", ru);
++  tap (app, "спосибо", 0, 0);
++  pos_completer_feed_symbol (app->completer, " ");
++  g_assert_cmpstr (app->text->str, ==, "спасибо ");
++  pos_completer_set_surrounding_text (app->completer, "", "");
++  g_assert_true (pos_completer_feed_symbol (app->completer, "KEY_BACKSPACE"));
++  g_assert_cmpstr (app->text->str, ==, "спосибо ");
++}
++
++/* A new word: kept as is, offered, corrected to, swiped. Also after a restart */
++static void
++test_own_words (App *app, gconstpointer data)
++{
++  g_autofree char *path = g_build_filename (g_get_user_data_dir (), "stevia", "words", NULL);
++  GStatBuf st;
++
++  setup (app, "ru", ru);
++  /* a typo that's deleted isn't learned */
++  tap (app, "ыъвгбж ", 0, 0);
++  pos_completer_feed_symbol (app->completer, "KEY_BACKSPACE");
++  g_string_truncate (app->text, 0);
++  tell (app);
++  /* the first word of a sentence says nothing about capitals */
++  tap (app, "фыщук фыщук и ", 0, 0);
++  g_assert_cmpint (g_stat (path, &st), ==, 0);
++  g_assert_cmpint (st.st_mode & 0777, ==, 0600);
++
++  g_object_unref (app->completer);
++  app->completer = pos_completer_touch_new (NULL);
++  g_signal_connect_swapped (app->completer, "commit-string", G_CALLBACK (on_commit), app);
++  g_signal_connect_swapped (app->completer, "update", G_CALLBACK (on_update), app);
++  setup (app, "ru", ru);
++  tap (app, "фыщ", 0, 0);
++  {
++    g_auto (GStrv) completions = pos_completer_get_completions (app->completer);
++    g_assert_true (g_strv_contains ((const char * const *)completions, "фыщук"));
++  }
++  tap (app, "ук ", 0, 0);
++  tap (app, "фышук ", 0, 0);
++  g_assert_cmpstr (app->text->str, ==, "фыщук фыщук ");
++}
++
++/* Nothing is learned from fields that are secret */
++static void
++test_own_secret (App *app, gconstpointer data)
++{
++  g_autofree char *path = g_build_filename (g_get_user_data_dir (), "stevia", "words", NULL);
++  g_autofree char *text = NULL;
++
++  setup (app, "ru", ru);
++  tap (app, "жщкфы", 0, 0);
++  pos_completer_touch_set_active (POS_COMPLETER_TOUCH (app->completer), FALSE);
++  tap (app, "жщкфы ", 0, 0);
++  g_file_get_contents (path, &text, NULL, NULL);
++  g_assert_true (!text || !strstr (text, "жщкфы"));
 +}
 +
 +
@@ -2778,6 +3255,10 @@ index 0000000..221683d
 +  g_test_add ("/pos/completer/touch/" name, App, NULL, app_setup, func, app_teardown)
 +  ADD ("words", test_words);
 +  ADD ("undo", test_undo);
++  ADD ("undo-pick", test_undo_pick);
++  ADD ("undo-blind", test_undo_blind);
++  ADD ("own-words", test_own_words);
++  ADD ("own-secret", test_own_secret);
 +  ADD ("spaces", test_spaces);
 +  ADD ("existing-word", test_existing_word);
 +  ADD ("swipe", test_swipe);
