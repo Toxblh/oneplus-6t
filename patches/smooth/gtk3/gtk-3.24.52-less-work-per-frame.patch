@@ -1,0 +1,109 @@
+diff --git a/gtk/gtkpixelcache.c b/gtk/gtkpixelcache.c
+index a56835d..3d58f4b 100644
+--- a/gtk/gtkpixelcache.c
++++ b/gtk/gtkpixelcache.c
+@@ -55,6 +55,7 @@ struct _GtkPixelCache {
+ 
+   guint always_cache : 1;
+   guint is_opaque : 1;
++  guint replace : 1;
+ };
+ 
+ GtkPixelCache *
+@@ -455,6 +456,9 @@ _gtk_pixel_cache_draw (GtkPixelCache         *cache,
+       cairo_set_source_surface (cr, cache->surface,
+                                 cache->surface_x + view_rect->x + canvas_rect->x,
+                                 cache->surface_y + view_rect->y + canvas_rect->y);
++      /* Nothing is painted below: a copy gives the same pixels as blending, for a fraction of the price */
++      if (cache->replace && cairo_get_operator (cr) == CAIRO_OPERATOR_OVER)
++        cairo_set_operator (cr, CAIRO_OPERATOR_SOURCE);
+       cairo_rectangle (cr, view_rect->x, view_rect->y,
+                        view_rect->width, view_rect->height);
+       cairo_fill (cr);
+@@ -505,3 +509,11 @@ gtk_pixel_cache_set_is_opaque (GtkPixelCache *cache,
+   cache->is_opaque = is_opaque;
+   _gtk_pixel_cache_invalidate (cache, NULL);
+ }
++
++/* The widget's owner promises that nothing is painted below the cached area */
++void
++_gtk_pixel_cache_set_replace (GtkPixelCache *cache,
++                              gboolean       replace)
++{
++  cache->replace = !!replace;
++}
+diff --git a/gtk/gtkpixelcacheprivate.h b/gtk/gtkpixelcacheprivate.h
+index 6ab3090..f4ce7e5 100644
+--- a/gtk/gtkpixelcacheprivate.h
++++ b/gtk/gtkpixelcacheprivate.h
+@@ -58,6 +58,9 @@ void           gtk_pixel_cache_set_is_opaque     (GtkPixelCache         *cache,
+                                                   gboolean               is_opaque);
+ 
+ 
++void           _gtk_pixel_cache_set_replace      (GtkPixelCache         *cache,
++                                                  gboolean               replace);
++
+ G_END_DECLS
+ 
+ #endif /* __GTK_PIXEL_CACHE_PRIVATE_H__ */
+diff --git a/gtk/gtkpopover.c b/gtk/gtkpopover.c
+index b812e0e..57d23fd 100644
+--- a/gtk/gtkpopover.c
++++ b/gtk/gtkpopover.c
+@@ -1671,6 +1671,9 @@ gtk_popover_show (GtkWidget *widget)
+ 
+   priv->visible = TRUE;
+ 
++  /* The parent may have been scrolled or moved while we were hidden */
++  gtk_popover_update_position (GTK_POPOVER (widget));
++
+   GTK_WIDGET_CLASS (gtk_popover_parent_class)->show (widget);
+ 
+   if (priv->modal)
+@@ -1956,6 +1959,9 @@ _gtk_popover_parent_size_allocate (GtkWidget     *widget,
+                                    GtkAllocation *allocation,
+                                    GtkPopover    *popover)
+ {
++  if (!gtk_widget_get_visible (GTK_WIDGET (popover)))
++    return;
++
+   gtk_popover_update_position (popover);
+ }
+ 
+@@ -2004,6 +2010,10 @@ static void
+ adjustment_changed_cb (GtkAdjustment *adjustment,
+                        GtkPopover    *popover)
+ {
++  /* A hidden popover gets its position when it is shown (see gtk_popover_show) */
++  if (!gtk_widget_get_visible (GTK_WIDGET (popover)))
++    return;
++
+   gtk_popover_update_position (popover);
+ }
+ 
+diff --git a/gtk/gtkviewport.c b/gtk/gtkviewport.c
+index 601d5a1..6d31645 100644
+--- a/gtk/gtkviewport.c
++++ b/gtk/gtkviewport.c
+@@ -354,6 +354,8 @@ gtk_viewport_render (GtkCssGadget *gadget,
+       canvas_rect.width = gdk_window_get_width (priv->bin_window);
+       canvas_rect.height = gdk_window_get_height (priv->bin_window);
+ 
++      _gtk_pixel_cache_set_replace (priv->pixel_cache,
++                                    g_object_get_data (G_OBJECT (widget), "gtk-viewport-nothing-below") != NULL);
+       _gtk_pixel_cache_draw (priv->pixel_cache, cr, priv->bin_window,
+ 			     &view_rect, &canvas_rect,
+ 			     draw_bin, widget);
+diff --git a/gtk/gtkwindow.c b/gtk/gtkwindow.c
+index ba8eff8..f414e8d 100644
+--- a/gtk/gtkwindow.c
++++ b/gtk/gtkwindow.c
+@@ -12644,7 +12644,7 @@ _gtk_window_set_popover_position (GtkWindow                   *window,
+     {
+       gtk_widget_queue_resize (popover);
+     }
+-  else if (need_move)
++  else if (need_move && data->window)
+     {
+       cairo_rectangle_int_t new_size;
+       popover_get_rect (data, window, &new_size);
