@@ -1,0 +1,69 @@
+Subject: [PATCH] goodixqsee: Keep the 4 MiB buffer of the algorithm init
+
+The kernel needs it in one physical piece. After some hours of use there was
+none left each time the phone was locked, the claim failed and the lock
+screen did not offer the fingerprint. Allocate it once per process.
+
+---
+--- a/libfprint/drivers/goodixqsee/goodixqsee.c
++++ b/libfprint/drivers/goodixqsee/goodixqsee.c
+@@ -152,6 +152,12 @@
+   s->va = NULL;
+ }
+ 
++/* The TEE device and the 4 MiB of the algorithm init, for the life of the process: the kernel wants the buffer in one
++ * piece, and after some hours of use there is no such piece to be had each time the phone is locked. A buffer belongs
++ * to the descriptor that allocated it. There is one sensor. */
++static int kept_tee = -1;
++static Shm kept_big;
++
+ /* A QSEECOM client (tee) or privileged (teepriv) device, not always the same N */
+ static int
+ tee_open (const char *base)
+@@ -852,7 +858,6 @@
+       /* Unloads the app, if nothing else holds it */
+       tee_close_session (self->tee, self->gf_session);
+       tee_close_session (self->tee, self->km_session);
+-      close (self->tee);
+     }
+   if (self->gf_dev >= 0)
+     close (self->gf_dev); /* powers the sensor off */
+@@ -894,7 +899,6 @@
+   gint64 start = g_get_monotonic_time (), ready;
+   guint32 clk = 0, fids[GF_MAX_TEMPLATES];
+   guint8 key[256], *p;
+-  Shm big = { 0 };
+   int rc;
+ 
+   /* The sensor's trusted app and where it sits, from the device tree */
+@@ -928,7 +932,9 @@
+   ioctl (self->gf_dev, GF_IOC_ENABLE_SPI_CLK, &clk);
+   ready = g_get_monotonic_time () + POWER_UP_MS * 1000;
+ 
+-  self->tee = tee_open ("tee");
++  if (kept_tee < 0)
++    kept_tee = tee_open ("tee");
++  self->tee = kept_tee;
+   if (self->tee < 0)
+     return result_error ("No QSEECOM TEE device");
+   self->gf_session = tee_app_session (self->tee, app);
+@@ -969,13 +975,13 @@
+   g_usleep (10000);
+ 
+   /* Algorithm init: 4 MiB, with the anti-spoof model at +40 */
+-  if (!shm_alloc (self->tee, ALGO_INIT_LEN, &big))
++  if (!kept_big.va && !shm_alloc (self->tee, ALGO_INIT_LEN, &kept_big))
+     return result_error ("Out of TEE shared memory");
+-  memcpy (big.va + 40, params, FAKE_PARAMS_LEN);
+-  *(guint32 *) (big.va + 36) = FAKE_PARAMS_LEN;
+-  *(guint32 *) (big.va + ALGO_INIT_LEN - 4) = 1;
+-  rc = gf_invoke (self, &big, 1001, 0, ALGO_INIT_LEN, ALGO_INIT_LEN);
+-  shm_free (&big);
++  memset (kept_big.va, 0, kept_big.size);
++  memcpy (kept_big.va + 40, params, FAKE_PARAMS_LEN);
++  *(guint32 *) (kept_big.va + 36) = FAKE_PARAMS_LEN;
++  *(guint32 *) (kept_big.va + ALGO_INIT_LEN - 4) = 1;
++  rc = gf_invoke (self, &kept_big, 1001, 0, ALGO_INIT_LEN, ALGO_INIT_LEN);
+   if (rc)
+     return result_error ("Algorithm init: %d", rc);
+   fp_dbg ("Initialised: %" G_GINT64_FORMAT " ms", (g_get_monotonic_time () - start) / 1000);

@@ -2,7 +2,7 @@
 
 Name: libfprint2
 Version: 1.94.100
-Release: alt1.op6t1
+Release: alt1.op6t2
 
 Summary: Tool kit for fingerprint scanner
 License: LGPLv2+
@@ -18,6 +18,7 @@ Patch1: 0001-device-Add-a-udev-subtype-for-misc-device-nodes.patch
 Patch2: 0002-tests-Fix-building-without-introspection.patch
 Patch3: 0003-goodixqsee-Add-driver-for-Goodix-in-display-sensors-.patch
 Patch4: 0004-goodixqsee-Log-the-sensor-firmware-version.patch
+Patch5: 0005-goodixqsee-Keep-the-4-MiB-buffer.patch
 
 BuildRequires(pre): meson
 BuildRequires(pre): rpm-build-python3
@@ -85,6 +86,7 @@ Installed tests for %name.
 %patch2 -p1
 %patch3 -p1
 %patch4 -p1
+%patch5 -p1
 
 %build
 %meson -Ddrivers=all \
@@ -124,6 +126,9 @@ Installed tests for %name.
 %_datadir/gir-1.0/*.gir
 
 %changelog
+* Thu Dec 24 2026 OnePlus 6T local build <root@localhost> 1.94.100-alt1.op6t2
+- goodixqsee: keep the 4 MiB buffer
+
 * Tue Dec 22 2026 OnePlus 6T local build <root@localhost> 1.94.100-alt1.op6t1
 - add goodixqsee driver (OnePlus 6T Goodix in-display sensor via QSEECOM TEE)
 

@@ -58,6 +58,13 @@ def parse(buf):
     return out
 
 
+def near(pb):
+    """Proximity event: is the sensor covered? The flag alone lies: the SLPI may settle on a threshold of 23 and then
+    says "near" in the open, all day. The upper half of field 2 is the reflection: palm 255, open 12-95 (2026-12-24)."""
+    d = dict(pb)
+    return d.get(1) == 1 and d.get(2, 0) >> 16 >= 128
+
+
 def floats(pb, field=1):
     """repeated float, packed or not."""
     raw = b"".join(v for f, v in pb if f == field)

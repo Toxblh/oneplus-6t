@@ -192,7 +192,7 @@ def ask_proximity(out):
     s.request(uid, 514)
     end = time.monotonic() + 1
     while not out and time.monotonic() < end:
-        out += [dict(see.parse(p)).get(1) == 1 for u, mid, _, p in s.recv(1) or [] if (u, mid) == (uid, 769)]
+        out += [see.near(see.parse(p)) for u, mid, _, p in s.recv(1) or [] if (u, mid) == (uid, 769)]
 
 
 def covered(ask=ask_proximity):

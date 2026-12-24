@@ -66,7 +66,7 @@ class Logic:
             if up:
                 self.check(now, RENEW_S[0])
             self.lifted = up
-        elif kind == "proximity" and mid == 769 and self.deadline and dict(pb)[1] == 0:
+        elif kind == "proximity" and mid == 769 and self.deadline and not see.near(pb):
             self.stop()
             if self.screen_off():
                 self.wake()
@@ -149,7 +149,7 @@ def selftest():
         lg.handle("pickup", 1028, struct.pack("<BfBfBfBB", 13, v, 13, 0, 13, 0, 16, 3), t)
 
     def prox(near, t):
-        lg.handle("proximity", 769, bytes([8, near, 16, 5]), t)
+        lg.handle("proximity", 769, bytes([8, near, 16, 0x80, 0x80, 0xfc, 7]), t)
 
     def got():
         out, log[:] = log[:], []
@@ -171,6 +171,8 @@ def selftest():
     pick(1, 161); assert got() == ["renew"], "silent for a minute and lifted"
     lg.handle("pedometer", 1028, b"\x08\x05", 500); lg.tick(1000); pick(1, 550); assert got() == [], "it counts"
     lg.tick(1100); assert got() == ["renew"], "silent for ten minutes"
+    pick(0, 1200); pick(1, 1201); lg.handle("proximity", 769, bytes([8, 1, 16, 0x97, 0x80, 0xf4, 2]), 1201.1)
+    assert not see.near(see.parse(bytes([8, 1, 16, 0x97, 0x80, 0xf4, 2]))), "93 over a threshold of 23 is not near"
     import tempfile
     global FILE
     with tempfile.TemporaryDirectory() as d:

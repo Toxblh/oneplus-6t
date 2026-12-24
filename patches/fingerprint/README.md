@@ -57,7 +57,7 @@ sudo systemctl daemon-reload; sudo udevadm control --reload
 #    supplicant не enabled: его стартует udev при появлении /dev/teepriv*
 
 # 3. libfprint (rpmbuild на телефоне, topdir ~/rpmbuild-fp)
-sudo rpm -Uvh ~/rpmbuild-fp/RPMS/aarch64/libfprint2-1.94.100-alt1.op6t1.aarch64.rpm
+sudo rpm -Uvh ~/rpmbuild-fp/RPMS/aarch64/libfprint2-1.94.100-alt1.op6t2.aarch64.rpm
 
 # 4. overlay
 sudo install -m755 overlay/fp-spot /usr/local/bin/
@@ -145,3 +145,12 @@ remote-сессии). Пример для sudo/polkit — `pam/fp-sudo-polkit.pa
   Лёгкий перелив остаётся, пользователя устраивает. Полный ноль — только не менять подсветку; хватит ли её
   сенсору без максимума, не проверено.
 - После `verify-match` круг убирается сразу, после отказа остаётся до следующей попытки.
+
+## Отпечаток предлагался не всегда (24.12.2026)
+
+При каждой блокировке драйвер просил у ядра 4 МБ одним куском. `fprintd` живёт долго, поэтому `compact_memory` из `ExecStartPre` срабатывал один раз,
+и через несколько часов такого куска не находилось: `page allocation failure: order:10` в журнале ядра, четыре раза за утро, экран блокировки без отпечатка.
+`libfprint/0005` берёт буфер один раз на всю жизнь службы.
+
+Не повторять: модуль `qseecomtee`, берущий буфер из CMA (`dma_alloc_pages`). При проверке телефон перезапустился на втором `fprintd-verify`. В ту же
+секунду шла нагрузка на GPU, журнала падения нет, так что причина не доказана.
