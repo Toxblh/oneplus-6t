@@ -44,3 +44,10 @@ whatpwacando.today, наличие в Chromium 156 на телефоне (сам
 Не проверено: нажатие на уведомление (сайт может открыться обычным окном Chromium), жест «назад», получение push во сне (во сне сети нет, придёт после пробуждения).
 
 Chromium на phosh падал при открытии окна, если перед этим отключилась клавиатура (в том числе кнопки Bluetooth-наушников): см. `../phoc`.
+
+## Chromium как на Android (опробовано 24.12.2026, не внедрено)
+- Ключи `--use-mobile-user-agent --enable-viewport --touch-events=enabled` в headless 156 ничего не дали: `sec-ch-ua-mobile: ?0`, `Linux`, страница без
+  `viewport` по ширине окна.
+- Через протокол DevTools (`Emulation.setDeviceMetricsOverride` с `mobile: true` и нулевыми размерами, `setTouchEmulationEnabled`,
+  `setUserAgentOverride` с `userAgentMetadata`) всё как на Android: `?1`, `Android`, `pointer: coarse`, страница без `viewport` шириной 980.
+- Путь внедрения: расширение с `chrome.debugger`, полосу предупреждения убирает `--silent-debugger-extension-api`. Не проверено.
