@@ -11,6 +11,8 @@ case "${1:-}" in
     install -Dm644 etc/journald.conf /etc/systemd/journald.conf.d/op6t-crash.conf
     install -Dm644 etc/sysctl.conf /etc/sysctl.d/90-op6t-crash.conf
     install -Dm644 etc/tmpfiles.conf /etc/tmpfiles.d/op6t-crash.conf
+    install -Dm644 etc/tmpfiles-journal.conf /etc/tmpfiles.d/op6t-journal.conf
+    systemd-tmpfiles --create /etc/tmpfiles.d/op6t-journal.conf
     systemd-tmpfiles --create /etc/tmpfiles.d/op6t-crash.conf
     systemctl daemon-reload
     udevadm control --reload
@@ -35,7 +37,7 @@ remove)
         /etc/udev/rules.d/85-devcoredump.rules \
         /etc/systemd/journald.conf.d/op6t-crash.conf \
         /etc/sysctl.d/90-op6t-crash.conf \
-        /etc/tmpfiles.d/op6t-crash.conf \
+        /etc/tmpfiles.d/op6t-crash.conf /etc/tmpfiles.d/op6t-journal.conf \
         /etc/tmpfiles.d/op6t-watchdog.conf \
         /etc/systemd/system.conf.d/op6t-watchdog.conf
     systemctl daemon-reload

@@ -5,6 +5,8 @@ PartOf=graphical-session.target
 After=graphical-session.target org.gnome.SettingsDaemon.Color.service
 # not in the greeter; the switch in Tuner creates the file
 ConditionUser=!@system
+# niti has neither gsd-color nor org.gnome.ScreenSaver
+ConditionUser=!niti
 ConditionPathExists=!%h/.config/op6t-truetone-off
 
 [Service]

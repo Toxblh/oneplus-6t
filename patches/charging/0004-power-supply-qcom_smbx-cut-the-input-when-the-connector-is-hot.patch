@@ -1,0 +1,99 @@
+From: OnePlus 6T bring-up
+Subject: [PATCH] power: supply: qcom_smbx: cut the input when the USB connector is hot
+
+Dirt or water between the pins of the USB-C connector heats it. The OnePlus 6T has
+a thermistor there; its vendor kernel disconnects the cable at 68 C. Suspend the
+input at the same temperature, until the connector is below 50 C. The sensor is the
+thermal zone "usb-port-thermal"; without one nothing changes. Applies after 0003.
+---
+--- a/drivers/power/supply/qcom_smbx.c	2026-12-24 22:43:32.529205934 +0000
++++ b/drivers/power/supply/qcom_smbx.c	2026-12-24 22:44:23.546160071 +0000
+@@ -20,6 +20,7 @@
+ #include <linux/of.h>
+ #include <linux/power_supply.h>
+ #include <linux/regmap.h>
++#include <linux/thermal.h>
+ #include <linux/types.h>
+ #include <linux/workqueue.h>
+ 
+@@ -198,7 +199,11 @@
+ #define CURRENT_MAX_UA					DCP_CURRENT_UA
+ 
+ /* Battery temperature regions, see smb_monitor_work() */
+-#define SMB_MONITOR_INTERVAL				(10 * HZ)
++#define SMB_MONITOR_INTERVAL				(5 * HZ)
++/* Dirt or water between the pins heats the connector: no input from here on, as the vendor kernel does */
++#define SMB_CONNECTOR_ZONE				"usb-port-thermal"
++#define SMB_CONNECTOR_HOT				68000	/* millidegree C */
++#define SMB_CONNECTOR_COLD				50000
+ #define SMB_TEMP_HYST					20	/* 0.1 degree C */
+ #define SMB_COOL_VBAT_UV				4180000
+ #define SMB_COOL_HIGH_VBAT_UA				450000
+@@ -273,6 +278,7 @@
+  * @limit_start:	Charge below this percentage again, 0 for the default
+  * @limit_end:		Stop charging at this percentage, 100 for no limit
+  * @limit_reached:	Charging is stopped because of @limit_end
++ * @connector_hot:	The input is suspended because of the connector's temperature
+  */
+ struct smb_chip {
+ 	struct device *dev;
+@@ -299,6 +305,7 @@
+ 	int limit_start;
+ 	int limit_end;
+ 	bool limit_reached;
++	bool connector_hot;
+ };
+ 
+ struct smb_match_data {
+@@ -703,6 +710,29 @@
+ 	return val.intval;
+ }
+ 
++/* Returns true while the input has to stay off */
++static bool smb_check_connector(struct smb_chip *chip)
++{
++	struct thermal_zone_device *tz = thermal_zone_get_zone_by_name(SMB_CONNECTOR_ZONE);
++	bool hot;
++	int temp;
++
++	/* No sensor on this phone, or not yet; a failed reading changes nothing */
++	if (IS_ERR(tz) || thermal_zone_get_temp(tz, &temp))
++		return chip->connector_hot;
++
++	hot = temp >= (chip->connector_hot ? SMB_CONNECTOR_COLD : SMB_CONNECTOR_HOT);
++	if (hot != chip->connector_hot &&
++	    !regmap_update_bits(chip->regmap, chip->base + USBIN_CMD_IL,
++				USBIN_SUSPEND_BIT, hot ? USBIN_SUSPEND_BIT : 0)) {
++		dev_warn(chip->dev, "USB connector at %d C: input %s\n", temp / 1000,
++			 hot ? "off" : "on again");
++		chip->connector_hot = hot;
++		power_supply_changed(chip->chg_psy);
++	}
++	return chip->connector_hot;
++}
++
+ /*
+  * The charger only knows what APSD has told it on plug-in. While plugged in,
+  * follow what it can not see: the battery temperature, the charge limit and the
+@@ -717,6 +747,12 @@
+ 	unsigned int icl_ua;
+ 	bool enable = true;
+ 
++	/* A suspended input reads as unplugged: keep looking until it has cooled */
++	if (smb_check_connector(chip)) {
++		schedule_delayed_work(&chip->monitor_work, SMB_MONITOR_INTERVAL);
++		return;
++	}
++
+ 	if (!smb_find_battery(chip)) {
+ 		schedule_delayed_work(&chip->monitor_work, SMB_MONITOR_INTERVAL);
+ 		return;
+@@ -1096,6 +1132,8 @@
+ 
+ /* Init sequence derived from vendor downstream driver */
+ static const struct smb_init_register smb2_init_seq[] = {
++	/* May have been left set by smb_check_connector() before a warm reset */
++	{ .addr = USBIN_CMD_IL, .mask = USBIN_SUSPEND_BIT, .val = 0 },
+ 	/*
+ 	 * By default configure us as an upstream facing port
+ 	 * FIXME: This will be handled by the type-c driver

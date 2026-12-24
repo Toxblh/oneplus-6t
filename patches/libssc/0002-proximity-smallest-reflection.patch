@@ -1,0 +1,33 @@
+diff --git a/src/libssc-sensor-proximity.c b/src/libssc-sensor-proximity.c
+index fc46408..bf55132 100644
+--- a/src/libssc-sensor-proximity.c
++++ b/src/libssc-sensor-proximity.c
+@@ -26,6 +26,19 @@
+ #define SSC_SENSOR_PROXIMITY_NEAR	1
+ #define SSC_SENSOR_PROXIMITY_FAR	0
+ 
++/*
++ * OnePlus 6T (TMD3702): the SLPI may settle on a threshold as low as 23 and then reports "near" in the open.
++ * The upper half of the distance is the reflection, 0-255: open 12-95, palm 255. Glass and dirt differ, so it
++ * can be set. 0, the default, trusts the flag alone.
++ */
++static gboolean
++strong_enough (gint32 distance)
++{
++	const gchar *min = g_getenv ("SSC_PROXIMITY_MIN_REFLECTION");
++
++	return !min || ((guint32) distance >> 16) >= g_ascii_strtoull (min, NULL, 10);
++}
++
+ enum {
+ 	SIGNAL_MEASUREMENT,
+ 	N_SIGNALS
+@@ -89,7 +102,7 @@ report_received (SSCClient *self, guint32 msg_id, guint64 uid_high, guint64 uid_
+ 
+ 			switch (msg->near) {
+ 				case SSC_SENSOR_PROXIMITY_NEAR:
+-					near = true;
++					near = strong_enough (msg->distance);
+ 					break;
+ 				case SSC_SENSOR_PROXIMITY_FAR:
+ 					near = false;

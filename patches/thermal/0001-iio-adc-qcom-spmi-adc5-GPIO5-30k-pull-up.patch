@@ -1,0 +1,16 @@
+From: OnePlus 6T bring-up
+Subject: [PATCH] iio: adc: qcom-spmi-adc5: GPIO5 with the 30k pull-up on rev2
+
+The OnePlus 6 and 6T read the thermistor of the USB-C connector there.
+---
+--- a/drivers/iio/adc/qcom-spmi-adc5.c	2026-12-24 22:43:32.537206062 +0000
++++ b/drivers/iio/adc/qcom-spmi-adc5.c	2026-12-24 22:43:32.572688769 +0000
+@@ -621,6 +621,8 @@
+ 					SCALE_HW_CALIB_THERM_100K_PULLUP)
+ 	[ADC5_AMUX_THM5_100K_PU] = ADC5_CHAN_TEMP("amux_thm5_100k_pu", 0,
+ 					SCALE_HW_CALIB_THERM_100K_PULLUP)
++	[ADC5_GPIO5_30K_PU]	= ADC5_CHAN_VOLT("gpio5_30k_pu", 0,
++					SCALE_HW_CALIB_DEFAULT)
+ 	[ADC5_XO_THERM_100K_PU]	= ADC5_CHAN_TEMP("xo_therm_100k_pu", 0,
+ 					SCALE_HW_CALIB_THERM_100K_PULLUP)
+ };

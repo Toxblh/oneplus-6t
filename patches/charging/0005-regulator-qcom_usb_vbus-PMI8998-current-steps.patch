@@ -1,0 +1,32 @@
+From: OnePlus 6T bring-up
+Subject: [PATCH] regulator: qcom_usb_vbus: use the PMI8998 current steps
+
+PMI8998 has steps of 250 mA, PM8150B of 500 mA. With the wrong table the 1.5 A
+asked for in the device tree of the OnePlus 6T became 0.75 A.
+---
+--- a/drivers/regulator/qcom_usb_vbus-regulator.c	2026-12-24 22:43:32.533205998 +0000
++++ b/drivers/regulator/qcom_usb_vbus-regulator.c	2026-12-24 22:43:32.573328883 +0000
+@@ -24,6 +24,11 @@
+ 	500000, 1000000, 1500000, 2000000, 2500000, 3000000,
+ };
+ 
++/* PMI8998 has the same register with steps of 250 mA */
++static const unsigned int pmi8998_curr_table[] = {
++	250000, 500000, 750000, 1000000, 1250000, 1500000, 1750000, 2000000,
++};
++
+ static const struct regulator_ops qcom_usb_vbus_reg_ops = {
+ 	.enable = regulator_enable_regmap,
+ 	.disable = regulator_disable_regmap,
+@@ -68,6 +73,11 @@
+ 	if (!init_data)
+ 		return -ENOMEM;
+ 
++	if (of_device_is_compatible(dev->of_node, "qcom,pmi8998-vbus-reg")) {
++		qcom_usb_vbus_rdesc.curr_table = pmi8998_curr_table;
++		qcom_usb_vbus_rdesc.n_current_limits = ARRAY_SIZE(pmi8998_curr_table);
++	}
++
+ 	qcom_usb_vbus_rdesc.enable_reg = base + CMD_OTG;
+ 	qcom_usb_vbus_rdesc.enable_mask = OTG_EN;
+ 	qcom_usb_vbus_rdesc.csel_reg = base + OTG_CURRENT_LIMIT_CFG;
