@@ -1,0 +1,10 @@
+--- data/completers/meson.build~	2025-08-15 08:33:59.959255504 +0000
++++ data/completers/meson.build	2025-08-15 08:34:32.313480417 +0000
+@@ -6,6 +6,6 @@
+     install: true,
+     install_dir: pkgdatadir / 'completers',
+     type: 'desktop',
+-    args: '-kDescription',
++    args: '--keyword=Description',
+   )
+ endforeach
