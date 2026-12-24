@@ -1,0 +1,26 @@
+From aeb37ecb8ecdc146b3af14d5c266f576bac7224f Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Thu, 24 Dec 2026 00:22:28 +0000
+Subject: [PATCH] Record both microphones
+
+pulsesrc settles on one channel by itself, so every film was mono.
+---
+ src/video.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/video.c b/src/video.c
+index 2f2e274..2cd4d81 100644
+--- a/src/video.c
++++ b/src/video.c
+@@ -475,7 +475,7 @@ gboolean ppp_camera_record(PppCamera *c, const char *path, int orient, GError **
+ 	/* slowed films have no sound; every kind plays at 30 or 60 pictures a second */
+ 	g_autofree char *d = g_strdup_printf("appsrc name=v is-live=true do-timestamp=false format=time caps=\"%s,stream-format=byte-stream,alignment=au,width=%d,height=%d,framerate=%d/1\" ! %s ! queue max-size-time=4000000000 max-size-bytes=0 ! mux. "
+ 		"%s mp4mux name=mux ! filesink name=out async=false", HEVC(w, h) ? "video/x-h265" : "video/x-h264", w, h, f ? f->fps / f->slow : 30, HEVC(w, h) ? "h265parse ! video/x-h265,stream-format=hvc1" : "h264parse", f && f->slow > 1 ? "" :
+-		"pulsesrc do-timestamp=true ! audioconvert ! audioresample ! audio/x-raw,rate=48000 ! queue ! fdkaacenc bitrate=128000 ! aacparse ! queue max-size-time=4000000000 ! mux.");
++		"pulsesrc do-timestamp=true ! audio/x-raw,channels=2 ! audioconvert ! audioresample ! audio/x-raw,rate=48000 ! queue ! fdkaacenc bitrate=192000 ! aacparse ! queue max-size-time=4000000000 ! mux.");
+ 	GstElement *p = gst_parse_launch(d, error); if (!p) { enc_free(enc); return FALSE; } if (error && *error) { enc_free(enc); gst_object_unref(p); return FALSE; } GstElement *o = gst_bin_get_by_name(GST_BIN(p), "out"); g_object_set(o, "location", path, NULL); gst_object_unref(o);
+ 	/* picture and sound against one clock that never starts from zero */
+ 	GstClock *sys = gst_system_clock_obtain(); gst_pipeline_use_clock(GST_PIPELINE(p), sys); gst_object_unref(sys);
+-- 
+2.50.1
+
