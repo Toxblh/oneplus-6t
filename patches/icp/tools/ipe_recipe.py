@@ -20,8 +20,8 @@ MAGIC, VERSION, HEADER = 0x52455049, 1, 40
 CFGIO, IQ = 0x4b8, 0xa04
 NV12, P010 = 20, 19
 # enum ipe_prog_set, program types of the firmware
-POSTLTM, ANR, TF, ICA1 = 1, 2, 6, 10
-T_ICA1, T_ASF_LUT, T_ANR, T_TF, T_GENERIC = 9, 14, 18, 19, 20
+POSTLTM, ANR, TF, ICA1, ICA2 = 1, 2, 6, 10, 11
+T_ICA1, T_ICA2, T_ASF_LUT, T_ANR, T_TF, T_GENERIC = 9, 10, 14, 18, 19, 20
 
 u32 = lambda b, o=0: struct.unpack_from('<I', b, o)[0]
 fbits = lambda x: struct.unpack('<I', struct.pack('<f', x))[0]
@@ -261,7 +261,7 @@ class Recipe:
 def image(fmt, w, h): st = w * (2 if fmt == P010 else 1); st = (st + 63) & ~63; return words(fmt, w, h, *[0] * 10, st, h, st, h // 2, *[0] * 4)
 
 
-def make(blob, w, h, anr=None, tf=None, asf=None, bands=0, out=None, sharp=.5, blend=.75):
+def make(blob, w, h, anr=None, tf=None, asf=None, bands=0, out=None, sharp=.5, blend=.88, gain=16):
     """anr, tf, asf: Tuning.module(); bands: number of ICA matrices, 0 = no warp;
     out: output size; the warp has to be on if its proportions are not those of the input"""
     assert not (tf and not anr), 'TF works only together with ANR in the same pass'
@@ -280,13 +280,24 @@ def make(blob, w, h, anr=None, tf=None, asf=None, bands=0, out=None, sharp=.5, b
     if bands:
         put(0xb4, 1, 1, bands)                              # perspective on, columns, rows
         r.cdm(ICA1, T_ICA1, [('dmi', 0x1208, 1, ica_table([crop(w, h, ow, oh)] * bands, w, h, ow, oh))])
+    if bands and tf:                                        # the same for the previous frame: from the result to where it was then
+        put(0x174, 1, 1, bands); s = min(w / ow, h / oh); still = [s, 0, s / 2 - .5, 0, s, s / 2 - .5, 0, 0, 1]
+        r.cdm(ICA2, T_ICA2, [('dmi', 0x1608, 1, ica_table([still] * bands, w, h, ow, oh))])
     if anr: rec, q = Lib(blob).anr(w, h, anr); r.cdm(ANR, T_ANR, rec); put(0x180, 1, *q[1:])
     if tf: rec, q = Lib(blob).tf(w, h, tf); r.cdm(TF, T_TF, rec); put(0x260, 1, *q[1:])
     if tf:
         # The factory full pass hardly blends (6/256) and takes the frame itself for the previous one: the work is done in
         # the DS4 and DS16 passes, which we do not have. So: the real reference, and a share that grows with stillness.
         put(0x260 + 0x88, 0); put(0x260 + 0x58, 1)          # the same share for all frequencies: less noise left, no worse trails
-        for o in (0xb0, 0xd4): put(0x260 + o, *[round(256 * blend * i / 8) for i in range(9)])
+        put(0x260 + 0x34, 0)                                # stillness is judged by 7x5 pixels, not by one, whose noise looks like motion
+        put(0x260 + 0x54, 0)                                # what lies outside is asked of the reference's own warp: that of the frame calls the foot of a 4:3 frame outside
+        # share of the past by stillness, node 8 "stands still", for gain 1, 2, 4 ... 32: what is left of the noise against the smear on moving things
+        L = (0, 0, .57), (0, 0, .57), (0, 0, .89), (0, .44, .89), (.36, .89, 1), (1, 1, 1)
+        C = (0, .44, .89), (0, .44, .89), (0, .44, .89), (0, .8, 1), (.53, 1, 1), (1, 1, 1)
+        g = min(max(math.log2(max(gain, 1)), 0), 5); i = min(int(g), 4)
+        for o, t, dark in ((0xb0, L, .67), (0xd4, C, .8)):
+            c = [x + (g - i) * (y - x) for x, y in zip(t[i], t[i + 1])]; k = max(g - 4, 0)     # real noise beyond gain 16 looks like slight motion
+            put(0x260 + o, *[round(256 * blend * x) for x in (0, 0, 0, 0, .27 * k, dark * k, *c)])
     if asf:
         rec, q = Lib(blob).asf(asf, sharp); put(0x890, *q)
         r.cdm(POSTLTM, T_GENERIC, [x for x in rec if x[0] == 'reg']); r.cdm(POSTLTM, T_ASF_LUT, [x for x in rec if x[0] == 'dmi'])
@@ -315,7 +326,7 @@ def main():
     p.add_argument('--lib'); p.add_argument('--tuning'); p.add_argument('--gain', type=float, default=1.0, help='sensor gain the tuning is taken for')
     p.add_argument('--size', default='1920x1080'); p.add_argument('--out-size', help='the same as --size if not given')
     p.add_argument('--anr', action='store_true')
-    p.add_argument('--tf', type=float, nargs='?', const=.75, default=0, metavar='SHARE', help='largest share of the previous frame, up to 0.99')
+    p.add_argument('--tf', type=float, nargs='?', const=.88, default=0, metavar='SHARE', help='largest share of the previous frame, up to 0.99')
     p.add_argument('--asf', type=float, nargs='?', const=.4, default=0, metavar='STRENGTH', help='sharpening, 1 = as the factory')
     p.add_argument('--ica', type=int, nargs='?', const=1, default=0, metavar='BANDS', help='enable the warp with 1..9 matrices')
     p.add_argument('--set-ica', nargs='+', metavar=('RECIPE', 'M'), help='put 9 numbers per band into a recipe, output -> input, pixels')
@@ -332,7 +343,7 @@ def main():
         if not 0 <= a.tf < 1: p.error('--tf below 1')
         if (a.anr or a.tf or a.asf) and not a.tuning: p.error('--tuning is needed')
         t = Tuning(a.tuning) if a.tuning else None; mod = lambda on, n: t.module(n, a.gain) if on else None
-        out = make(blob, w, h, mod(a.anr or a.tf, 'anr10_ipe'), mod(a.tf, 'tf10_ipe'), mod(a.asf, 'asf30_ipe'), a.ica, tuple(map(int, a.out_size.split('x'))) if a.out_size else None, a.asf, a.tf)
+        out = make(blob, w, h, mod(a.anr or a.tf, 'anr10_ipe'), mod(a.tf, 'tf10_ipe'), mod(a.asf, 'asf30_ipe'), a.ica, tuple(map(int, a.out_size.split('x'))) if a.out_size else None, a.asf, a.tf, a.gain)
     open(a.o, 'wb').write(out); print('%s: %d bytes, %d programs' % (a.o, len(out), u32(out, 36)))
 
 
