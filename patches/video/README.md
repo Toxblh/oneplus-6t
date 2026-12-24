@@ -55,3 +55,7 @@ B-кадры (`bf=1 gop=31`) прошивка отвергает ошибкой 
 
 Для проверок на телефон ставились `ffmpeg libavdevice63 libcdio-paranoia libva-utils mpv libXScrnSaver libXpresent libluajit libmujs1
 libsixel1 showtime clapper libclapper libmicrodns`. Откат: `apt-get remove` по списку.
+
+**`kernel/0007`: опорные кадры.** Драйвер делал IDR только первый кадр, поэтому записи (и `op6t-screenrec`) плохо перематываются.
+Патч делает IDR каждый I-кадр, то есть раз в `video_gop_size`. **Не собран и не проверен**, стоит в `series` для следующего ядра.
+В camera-ppp это уже обойдено запросом опорного кадра (`camera-ppp/0023`).

@@ -1,0 +1,21 @@
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Thu, 24 Dec 2026 00:14:00 +0000
+Subject: [PATCH] media: venus: venc: make every I frame an IDR
+
+Only the first picture of a stream was an IDR, so a recording could not be
+wound: V4L2_BUF_FLAG_KEYFRAME marks no other place to start from. The GOP
+size is what programs set to get such places.
+
+Signed-off-by: Anton Palgunov <toxblh@gmail.com>
+---
+--- a/drivers/media/platform/qcom/venus/venc.c
++++ b/drivers/media/platform/qcom/venus/venc.c
+@@ -772,7 +772,7 @@
+ 		 * n > 1 - every n-th I-frame will be IDR frame
+ 		 */
+ 		ptype = HFI_PROPERTY_CONFIG_VENC_IDR_PERIOD;
+-		idrp.idr_period = 0;
++		idrp.idr_period = 1;
+ 		ret = hfi_session_set_property(inst, ptype, &idrp);
+ 		if (ret)
+ 			return ret;

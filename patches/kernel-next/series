@@ -214,5 +214,6 @@ video/kernel/0003-venus-venc-sizes-in-steps-of-two.patch
 video/kernel/0004-venus-venc-end-of-stream-with-a-real-buffer.patch
 video/kernel/0005-venus-vdec-decoder-fixes-of-mainline.patch
 video/kernel/0006-venus-vdec-reckon-with-60-frames-a-second.patch
+video/kernel/0007-venus-venc-every-I-frame-is-an-IDR.patch
 camera-kernel/0010-camss-two-rdi-lines-of-one-vfe.patch
 camera-kernel/0011-imx519-phase-grid-16x12.patch
