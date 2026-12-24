@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Стенд: реальные промахи людей на реальных фразах. Что откуда: README.md рядом.
 
-bench.py LIB DICTDIR DATADIR [tap|swipe|all] [ru|en|all] [сколько]
+bench.py LIB DICTDIR DATADIR [tap|swipe|layout|all] [ru|en|all] [сколько]
 """
 import bz2, collections, ctypes as C, json, math, random, re, sys, time
 from pathlib import Path
@@ -212,6 +212,39 @@ def tap(lang, lib, dicts, data, limit, part, scale, source='tatoeba', slips=Fals
     print(f"верное слово испорчено автозаменой: {pc(n['испорчено'], S)}; слово в трёх подсказках: {pc(n['top3'], S)}; следующее слово угадано заранее: {pc(n['pred3'], S)}")
     print(f'время на букву здесь: среднее {1e3 * sum(lat) / len(lat):.2f} мс, 99 % {1e3 * lat[int(len(lat) * .99)]:.2f} мс')
 
+EN, RU = 'qwertyuiopasdfghjklzxcvbnm', 'йцукенгшщзфывапролдячсмить'
+
+def wrong_layout(lang, lib, dicts, data, limit, part):
+    """Включена раскладка lang. Свой текст: ложные срабатывания; чужой: узнали ли"""
+    rnd = random.Random(7); alt = 'en' if lang == 'ru' else 'ru'
+    ks = layout(lang, 1.0 if lang == 'ru' else 1.5); K = {chr(k.ch): k for k in ks if k.ch}
+    every = [o for p in people(lang, data) for v in p.values() for o in v]
+    te, other = Engine(lib, dicts / f'{lang}.opk'), Engine(lib, dicts / f'{alt}.opk'); te.keys(ks)
+    swap = str.maketrans(RU, EN) if lang == 'en' else str.maketrans(EN, RU)
+    for text_lang in (lang, alt):
+        n = collections.Counter()
+        for words in phrases(text_lang, data, part, 'cv')[:limit]:
+            prev = ''
+            for w in words:
+                letters = [c for c in fold(w).replace('ъ', 'ь') if c.isalpha()]
+                if text_lang == alt: letters = [c.translate(swap) for c in letters]
+                n['слов'] += 1
+                if len(letters) < 2 or not all(c in K for c in letters): continue
+                n['можно'] += 1
+                te.context(prev if text_lang == lang else None); t = []
+                for c in letters:
+                    o = rnd.choice(every); x, y = K[c].x + K[c].w / 2 + o[0] * W, K[c].y + K[c].h / 2 + o[1] * W
+                    t.append(Touch(x, y, te_ch if (te_ch := ks[te.resolve(x, y, t, 1)].ch) else ord(c)))
+                m, _ = te.suggest(t); res = Result()
+                r = te.L.te_wrong_layout(other.p, (Key * len(ks))(*ks), len(ks), (Touch * len(t))(*t), len(t), te.out, m, C.byref(res))
+                ok = text_lang == alt and fold(text(res)) == fold(w)
+                n['сам'] += r == 2 and (ok or text_lang == lang); n['подсказал'] += r > 0 and (ok or text_lang == lang)
+                n['сам не то'] += r == 2 and not ok
+                prev = w
+        print(f"\n## раскладка {lang}, текст {text_lang}: слов {n['слов']}, набираемы в ней {n['можно']}")
+        if text_lang == lang: print(f"ложно: сменил сам {100 * n['сам'] / n['можно']:.3f} %, подсказал {100 * n['подсказал'] / n['можно']:.2f} %")
+        else: print(f"узнал: сменил сам {100 * n['сам'] / n['можно']:.1f} %, хотя бы подсказал {100 * n['подсказал'] / n['можно']:.1f} %, сменил на другое слово {100 * n['сам не то'] / n['можно']:.2f} %")
+
 def swipe(lang, lib, dicts, data, limit, part):
     te = Engine(lib, dicts / f'{lang}.opk')
     ks = layout(lang, 1.0 if lang == 'ru' else 1.5); te.keys(ks)
@@ -244,9 +277,11 @@ if __name__ == '__main__':
     what, langs, limit = (sys.argv[4:] + ['all', 'all', '1500'][len(sys.argv) - 4:])[:3]
     part = 0 if 'tune' in what else 20    # подбор и проверка на разных фразах
     for lang in ('ru', 'en') if langs == 'all' else (langs,):
-        if 'swipe' not in what:
+        if 'layout' in what or what == 'all':
+            wrong_layout(lang, lib, dicts, data, int(limit), part)
+        if 'swipe' not in what and 'layout' not in what:
             # 1.15: два больших пальца, см. README
             for scale, src, sl in ((1.0, 'tatoeba', 0), (1.15, 'tatoeba', 0), (1.0, 'cv', 0), (1.0, 'cv', 1)):
                 tap(lang, lib, dicts, data, int(limit), part, scale, src, sl)
-        if 'tap' not in what:
+        if 'tap' not in what and 'layout' not in what:
             swipe(lang, lib, dicts, data, int(limit) * 2, part)

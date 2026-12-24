@@ -58,10 +58,27 @@ index 7655d24..59bd5cc 100644
      <file preprocess="xml-stripblanks">ui/keypad.ui</file>
      <file preprocess="xml-stripblanks">ui/keypad-button.ui</file>
 diff --git a/src/pos-app.c b/src/pos-app.c
-index e9b01d6..13cb1b9 100644
+index e9b01d6..6d8dd13 100644
 --- a/src/pos-app.c
 +++ b/src/pos-app.c
-@@ -285,9 +285,10 @@ create_input_surface (PosApp *self)
+@@ -201,6 +201,16 @@ set_surface_prop_surface_visible (GBinding     *binding,
+ }
+ 
+ 
++/* The surface was folded while the input method stayed active: run the
++ * checks above again */
++static void
++on_im_reactivated (PosApp *self, PosInputMethod *im)
++{
++  if (!pos_input_surface_get_visible (self->input_surface))
++    g_object_notify (G_OBJECT (im), "active");
++}
++
++
+ static void
+ on_screen_keyboard_enabled_changed (PosInputSurface *input_surface)
+ {
+@@ -285,9 +295,10 @@ create_input_surface (PosApp *self)
                                        "input-method", im,
                                        "keyboard-driver", vk_driver,
                                        "completer-manager", completer_manager,
@@ -73,6 +90,117 @@ index e9b01d6..13cb1b9 100644
  
    g_object_bind_property (self->input_surface,
                            "surface-visible",
+@@ -302,6 +313,10 @@ create_input_surface (PosApp *self)
+                                NULL,
+                                self,
+                                NULL);
++  g_signal_connect_object (im, "reactivated",
++                           G_CALLBACK (on_im_reactivated),
++                           self,
++                           G_CONNECT_SWAPPED);
+   g_object_bind_property (self->size_manager,
+                           "height",
+                           self->input_surface,
+diff --git a/src/pos-char-popup.c b/src/pos-char-popup.c
+index 7dd87f0..31f7c70 100644
+--- a/src/pos-char-popup.c
++++ b/src/pos-char-popup.c
+@@ -34,6 +34,7 @@ struct _PosCharPopup {
+   GtkPopover parent;
+ 
+   GtkWidget *symbols_grid;
++  GtkWidget *selected;          /* (unowned) (nullable): what a finger lift picks */
+ };
+ G_DEFINE_TYPE (PosCharPopup, pos_char_popup, GTK_TYPE_POPOVER)
+ 
+@@ -134,6 +135,20 @@ on_button_clicked (PosCharPopup *self, GtkButton *btn)
+ }
+ 
+ 
++static void
++select_button (PosCharPopup *self, GtkWidget *btn)
++{
++  if (self->selected == btn)
++    return;
++
++  if (self->selected)
++    gtk_widget_unset_state_flags (self->selected, GTK_STATE_FLAG_PRELIGHT);
++  self->selected = btn;
++  if (btn)
++    gtk_widget_set_state_flags (btn, GTK_STATE_FLAG_PRELIGHT, FALSE);
++}
++
++
+ static guint
+ elements_per_row (guint n_syms)
+ {
+@@ -157,6 +172,7 @@ pos_char_popup_set_symbols (PosCharPopup *self, GStrv symbols)
+ 
+   g_return_if_fail (POS_IS_CHAR_POPUP (self));
+ 
++  self->selected = NULL;
+   gtk_container_foreach (GTK_CONTAINER (self->symbols_grid),
+                          (GtkCallback) gtk_widget_destroy, NULL);
+ 
+@@ -179,5 +195,46 @@ pos_char_popup_set_symbols (PosCharPopup *self, GStrv symbols)
+ 
+     gtk_grid_attach (GTK_GRID (self->symbols_grid), btn, left, top, 1, 1);
+     left++;
++    if (i == 0)
++      select_button (self, btn);
+   }
+ }
++
++
++/**
++ * pos_char_popup_track:
++ * @self: The popup
++ * @from: The widget the coordinates are relative to
++ * @x: The finger's x coordinate
++ * @y: The finger's y coordinate
++ *
++ * Select the symbol closest to a finger that is still held down.
++ */
++void
++pos_char_popup_track (PosCharPopup *self, GtkWidget *from, double x, double y)
++{
++  g_autoptr (GList) children = gtk_container_get_children (GTK_CONTAINER (self->symbols_grid));
++  GtkWidget *best = NULL;
++  int best_dist = G_MAXINT;
++
++  for (GList *l = children; l; l = l->next) {
++    int bx, by, dist;
++    int w = gtk_widget_get_allocated_width (l->data);
++    int h = gtk_widget_get_allocated_height (l->data);
++
++    if (!gtk_widget_translate_coordinates (from, l->data, x, y, &bx, &by))
++      return;
++    dist = ABS (bx - w / 2) + ABS (CLAMP (by, 0, h) - by);
++    if (dist < best_dist)
++      best_dist = dist, best = l->data;
++  }
++  select_button (self, best);
++}
++
++
++void
++pos_char_popup_accept (PosCharPopup *self)
++{
++  if (self->selected)
++    gtk_button_clicked (GTK_BUTTON (self->selected));
++}
+diff --git a/src/pos-char-popup.h b/src/pos-char-popup.h
+index d975ad3..beb6da0 100644
+--- a/src/pos-char-popup.h
++++ b/src/pos-char-popup.h
+@@ -16,5 +16,7 @@ G_DECLARE_FINAL_TYPE (PosCharPopup, pos_char_popup, POS, CHAR_POPUP, GtkPopover)
+ 
+ PosCharPopup *pos_char_popup_new (GtkWidget *relative_to, GStrv symbols);
+ void pos_char_popup_set_symbols (PosCharPopup *self, GStrv symbols);
++void pos_char_popup_track (PosCharPopup *self, GtkWidget *from, double x, double y);
++void pos_char_popup_accept (PosCharPopup *self);
+ 
+ G_END_DECLS
 diff --git a/src/pos-completer-manager.c b/src/pos-completer-manager.c
 index bccccb8..b46ba74 100644
 --- a/src/pos-completer-manager.c
@@ -110,10 +238,10 @@ index bccccb8..b46ba74 100644
    if (default_ == NULL) {
 diff --git a/src/pos-completer-touch.c b/src/pos-completer-touch.c
 new file mode 100644
-index 0000000..df73a4f
+index 0000000..6e66234
 --- /dev/null
 +++ b/src/pos-completer-touch.c
-@@ -0,0 +1,878 @@
+@@ -0,0 +1,955 @@
 +/*
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -160,6 +288,9 @@ index 0000000..df73a4f
 +  PosCompleterBase parent;
 +
 +  Te              *te;
++  Te              *other;         /* (nullable): Russian for English and vice versa */
++  TeKey            keys[64];
++  int              n_keys;
 +  char            *lang;
 +  char            *offsets_path;
 +  gboolean         active;
@@ -168,6 +299,7 @@ index 0000000..df73a4f
 +  GArray          *touches;       /* TeTouch, one per character of preedit */
 +  gboolean         swiped;        /* preedit comes from a swipe */
 +  GStrv            completions;
++  guint            suggest_id;    /* suggestions are outdated and will be updated */
 +  char            *correction;    /* what space will insert instead of preedit */
 +
 +  /* Text before the cursor including what we sent but didn't get back yet */
@@ -330,6 +462,7 @@ index 0000000..df73a4f
 +static void
 +reset_word (PosCompleterTouch *self)
 +{
++  g_clear_handle_id (&self->suggest_id, g_source_remove);
 +  g_string_truncate (self->preedit, 0);
 +  g_array_set_size (self->touches, 0);
 +  g_clear_pointer (&self->correction, g_free);
@@ -340,11 +473,11 @@ index 0000000..df73a4f
 +static void
 +update_suggestions (PosCompleterTouch *self)
 +{
-+  TeResult res[N_COMPLETIONS + 1];
++  TeResult res[N_COMPLETIONS + 1], alien;
 +  g_autoptr (GStrvBuilder) builder = g_strv_builder_new ();
-+  g_autofree char *upper = NULL, *best = NULL, *lower = NULL;
++  g_autofree char *upper = NULL, *lower = NULL, *foreign = NULL;
 +  gboolean first_upper, all_upper;
-+  int n, fix, mid = -1, n_others = 0;
++  int n, fix, mid = -1, n_others = 0, wrong_layout = 0;
 +  const char *others[2] = { NULL, NULL };
 +  char *words[N_COMPLETIONS + 1] = { NULL };
 +
@@ -382,6 +515,21 @@ index 0000000..df73a4f
 +    }
 +  }
 +
++  if (self->other && !g_hash_table_contains (self->accepted, lower)) {
++    wrong_layout = te_wrong_layout (self->other, self->keys, self->n_keys,
++                                    &g_array_index (self->touches, TeTouch, 0),
++                                    self->touches->len, res, n, &alien);
++    if (wrong_layout)
++      foreign = result_to_utf8 (&alien, first_upper, all_upper);
++  }
++  if (wrong_layout == 2) {
++    /* Sure enough that it's what space will insert */
++    g_strv_builder_add_many (builder, self->preedit->str, foreign,
++                             mid >= 0 && res[mid].kind != 2 ? words[mid] : NULL, NULL);
++    self->correction = g_strdup (foreign);
++    goto out;
++  }
++
 +  /* When space changes the word what was typed must stay reachable */
 +  if (fix >= 0 && res[fix].kind != 2)
 +    others[n_others++] = self->preedit->str;
@@ -393,15 +541,44 @@ index 0000000..df73a4f
 +    g_strv_builder_add (builder, others[0]);
 +  if (mid >= 0)
 +    g_strv_builder_add (builder, words[mid]);
-+  if (n_others > 1)
++  if (foreign)
++    g_strv_builder_add (builder, foreign);
++  else if (n_others > 1)
 +    g_strv_builder_add (builder, others[1]);
 +
 +  if (fix >= 0 && !g_str_equal (words[fix], self->preedit->str))
 +    self->correction = g_strdup (words[fix]);
 +
++ out:
 +  for (int i = 0; i < n; i++)
 +    g_free (words[i]);
 +  set_completions (self, g_strv_builder_end (builder));
++}
++
++
++static void
++update_suggestions_now (gpointer data)
++{
++  PosCompleterTouch *self = POS_COMPLETER_TOUCH (data);
++
++  g_clear_handle_id (&self->suggest_id, g_source_remove);
++  update_suggestions (self);
++}
++
++/* The letter goes out first, finding words can wait until it's on its way */
++static void
++queue_suggestions (PosCompleterTouch *self)
++{
++  if (!self->suggest_id)
++    self->suggest_id = g_idle_add_once (update_suggestions_now, self);
++}
++
++
++static void
++ensure_suggestions (PosCompleterTouch *self)
++{
++  if (self->suggest_id)
++    update_suggestions_now (self);
 +}
 +
 +
@@ -432,12 +609,14 @@ index 0000000..df73a4f
 +static void
 +finish_word (PosCompleterTouch *self, const char *sep, gboolean correct)
 +{
-+  g_autofree char *text = NULL;
-+  g_autofree char *typed = g_strdup (self->preedit->str);
-+  g_autofree char *word = g_strdup (correct && self->correction ? self->correction : typed);
-+  g_autofree char *lower = g_utf8_strdown (word, -1);
++  g_autofree char *text = NULL, *typed = NULL, *word = NULL, *lower = NULL;
 +  gboolean learn = !self->swiped && correct;
 +
++  if (correct)
++    ensure_suggestions (self);
++  typed = g_strdup (self->preedit->str);
++  word = g_strdup (correct && self->correction ? self->correction : typed);
++  lower = g_utf8_strdown (word, -1);
 +  text = g_strconcat (word, sep, NULL);
 +  g_clear_pointer (&self->undo_typed, g_free);
 +  g_clear_pointer (&self->undo_sent, g_free);
@@ -522,7 +701,7 @@ index 0000000..df73a4f
 +        g_array_set_size (self->touches, self->touches->len - 1);
 +      }
 +      g_object_notify_by_pspec (G_OBJECT (self), props[PROP_PREEDIT]);
-+      update_suggestions (self);
++      queue_suggestions (self);
 +      return TRUE;
 +    }
 +    if (self->supported && self->undo_sent && g_str_has_suffix (self->before->str, self->undo_sent)) {
@@ -583,7 +762,7 @@ index 0000000..df73a4f
 +    append_letter (self, symbol);
 +    self->have_point = FALSE;
 +    g_object_notify_by_pspec (G_OBJECT (self), props[PROP_PREEDIT]);
-+    update_suggestions (self);
++    queue_suggestions (self);
 +    return TRUE;
 +  }
 +
@@ -692,6 +871,8 @@ index 0000000..df73a4f
 +    (self->preedit->len ||
 +     !(ends_in_letter (self->before->str) || is_glued (self->before->str)));
 +
++  self->n_keys = MIN (n_keys, (int) G_N_ELEMENTS (self->keys));
++  memcpy (self->keys, keys, self->n_keys * sizeof *keys);
 +  te_set_keys (self->te, keys, n_keys);
 +  self->have_point = TRUE;
 +  self->x = x;
@@ -701,6 +882,18 @@ index 0000000..df73a4f
 +                     lm ? &g_array_index (self->touches, TeTouch, 0) : NULL,
 +                     lm ? self->touches->len : 0,
 +                     lm);
++}
++
++/* Send the word as is. After a swipe the `next` one needs a space. */
++void
++pos_completer_touch_finish (PosCompleterTouch *self, gboolean next)
++{
++  gboolean space = next && self->swiped;
++
++  if (!self->preedit->len)
++    return;
++  finish_word (self, space ? " " : "", FALSE);
++  self->auto_space = space;
 +}
 +
 +/* Inactive: password, terminal, … Then it's geometry only */
@@ -821,7 +1014,16 @@ index 0000000..df73a4f
 +  if (self->te && self->learned)
 +    te_learn_save (self->te, self->offsets_path);
 +  te_free (self->te);
++  te_free (self->other);
 +  self->te = te;
++  self->other = NULL;
++  if (g_str_equal (lang, "ru") || g_str_equal (lang, "en")) {
++    g_autofree char *other = g_build_filename (dir, lang[0] == 'r' ? "en.opk" : "ru.opk", NULL);
++
++    self->other = te_new (other);
++    if (self->other)
++      te_learn_load (self->other, self->offsets_path);
++  }
 +  te_learn_load (te, self->offsets_path);
 +  g_set_str (&self->lang, lang);
 +  reset_word (self);
@@ -866,6 +1068,7 @@ index 0000000..df73a4f
 +    g_value_set_string (value, self->preedit->str);
 +    break;
 +  case PROP_COMPLETIONS:
++    ensure_suggestions (self);
 +    g_value_set_boxed (value, self->completions);
 +    break;
 +  case PROP_MODE_NAME:
@@ -893,6 +1096,8 @@ index 0000000..df73a4f
 +  if (self->te && self->learned)
 +    te_learn_save (self->te, self->offsets_path);
 +  te_free (self->te);
++  te_free (self->other);
++  g_clear_handle_id (&self->suggest_id, g_source_remove);
 +  g_free (self->lang);
 +  g_free (self->offsets_path);
 +  g_free (self->correction);
@@ -994,10 +1199,10 @@ index 0000000..df73a4f
 +}
 diff --git a/src/pos-completer-touch.h b/src/pos-completer-touch.h
 new file mode 100644
-index 0000000..c67b018
+index 0000000..e9f5499
 --- /dev/null
 +++ b/src/pos-completer-touch.h
-@@ -0,0 +1,33 @@
+@@ -0,0 +1,34 @@
 +/*
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -1029,6 +1234,7 @@ index 0000000..c67b018
 +                                                   int                n_points,
 +                                                   gboolean           caps);
 +gboolean           pos_completer_touch_wants_caps (PosCompleterTouch *self);
++void               pos_completer_touch_finish     (PosCompleterTouch *self, gboolean next);
 +
 +G_END_DECLS
 diff --git a/src/pos-indicator-popup.c b/src/pos-indicator-popup.c
@@ -1256,8 +1462,82 @@ index 5847e5c..7a7e6ce 100644
  void               pos_indicator_popup_hide (PosIndicatorPopup *self, gboolean now);
  
  G_END_DECLS
+diff --git a/src/pos-input-method.c b/src/pos-input-method.c
+index 92c1a8f..7f70cae 100644
+--- a/src/pos-input-method.c
++++ b/src/pos-input-method.c
+@@ -32,6 +32,7 @@ static GParamSpec *props[PROP_LAST_PROP];
+ 
+ enum {
+   DONE,
++  REACTIVATED,
+   PENDING_CHANGED,
+   N_SIGNALS
+ };
+@@ -62,6 +63,7 @@ struct _PosInputMethod {
+   PosImState *submitted;
+ 
+   guint       serial;
++  gboolean    reactivated;
+ };
+ G_DEFINE_TYPE (PosInputMethod, pos_input_method, G_TYPE_OBJECT)
+ 
+@@ -93,8 +95,11 @@ handle_activate (void                       *data,
+ 
+   g_debug ("%s", __func__);
+ 
+-  if (self->pending->active == TRUE)
++  if (self->pending->active == TRUE) {
++    /* The user tapped the field again. Neither scrolling nor text changes cause this. */
++    self->reactivated = TRUE;
+     return;
++  }
+ 
+   self->pending->active = TRUE;
+   g_clear_pointer (&self->pending->surrounding_text, g_free);
+@@ -113,6 +118,7 @@ handle_deactivate (void                       *data,
+   PosInputMethod *self = POS_INPUT_METHOD (data);
+ 
+   g_debug ("%s", __func__);
++  self->reactivated = FALSE;
+   if (self->pending->active == FALSE)
+     return;
+ 
+@@ -214,6 +220,11 @@ handle_done (void                       *data,
+   g_signal_emit (self, signals[DONE], 0);
+ 
+   g_object_thaw_notify (G_OBJECT (self));
++
++  if (self->reactivated) {
++    self->reactivated = FALSE;
++    g_signal_emit (self, signals[REACTIVATED], 0);
++  }
+ }
+ 
+ 
+@@ -403,6 +414,20 @@ pos_input_method_class_init (PosInputMethodClass *klass)
+ 
+   g_object_class_install_properties (object_class, PROP_LAST_PROP, props);
+ 
++  /**
++   * PosInputMethod::reactivated:
++   *
++   * The already active input method was activated once more: the user
++   * wants to type into the field so the keyboard should be visible.
++   */
++  signals[REACTIVATED] =
++    g_signal_new ("reactivated",
++                  G_TYPE_FROM_CLASS (klass),
++                  G_SIGNAL_RUN_LAST,
++                  0, NULL, NULL, NULL,
++                  G_TYPE_NONE,
++                  0);
++
+   /**
+    * PosInputMethod::done:
+    *
 diff --git a/src/pos-input-surface.c b/src/pos-input-surface.c
-index 374f33f..055ad39 100644
+index 374f33f..e5d34a2 100644
 --- a/src/pos-input-surface.c
 +++ b/src/pos-input-surface.c
 @@ -17,6 +17,7 @@
@@ -1345,7 +1625,19 @@ index 374f33f..055ad39 100644
  }
  
  
-@@ -993,7 +1041,31 @@ select_layout_change_state (GSimpleAction *action,
+@@ -541,6 +589,11 @@ pos_input_surface_submit_current_preedit (PosInputSurface *self)
+     return;
+ 
+   g_debug ("%s: Submitting %s", __func__, preedit);
++  if (POS_IS_COMPLETER_TOUCH (self->completer)) {
++    pos_completer_touch_finish (POS_COMPLETER_TOUCH (self->completer), FALSE);
++    return;
++  }
++
+   pos_completer_set_preedit (self->completer, NULL);
+   pos_input_method_send_preedit (self->input_method, "", 0, 0, FALSE);
+   pos_input_method_send_string (self->input_method, preedit, TRUE);
+@@ -993,7 +1046,33 @@ select_layout_change_state (GSimpleAction *action,
  }
  
  
@@ -1365,6 +1657,8 @@ index 374f33f..055ad39 100644
 +    return;
 +  }
 +
++  if (POS_IS_COMPLETER_TOUCH (self->completer))
++    pos_completer_touch_finish (POS_COMPLETER_TOUCH (self->completer), TRUE);
 +  pos_input_surface_submit_current_preedit (self);
 +  if (g_ptr_array_find (self->osks, current, &index))
 +    index = (index + 1) % self->osks->len;
@@ -1377,7 +1671,7 @@ index 374f33f..055ad39 100644
  
  /* Switch the completion engine and it's configuration */
  static void
-@@ -1192,6 +1264,9 @@ pos_input_surface_set_completer (PosInputSurface *self, PosCompleter *completer)
+@@ -1192,6 +1271,9 @@ pos_input_surface_set_completer (PosInputSurface *self, PosCompleter *completer)
      self->mode_actions_binding = g_object_bind_property (self->completer, "mode-actions",
                                                           self->completion_bar, "mode-actions",
                                                           G_BINDING_SYNC_CREATE);
@@ -1387,7 +1681,7 @@ index 374f33f..055ad39 100644
    } else {
      g_debug ("Removing completer");
    }
-@@ -1531,6 +1606,11 @@ on_im_hint_changed (PosInputSurface *self, GParamSpec *pspec, PosInputMethod *im
+@@ -1531,6 +1613,11 @@ on_im_hint_changed (PosInputSurface *self, GParamSpec *pspec, PosInputMethod *im
    g_assert (POS_IS_INPUT_METHOD (im));
  
    g_debug ("Hint changed: 0x%.2x", pos_input_method_get_hint (im));
@@ -1399,7 +1693,7 @@ index 374f33f..055ad39 100644
    if ((self->completion_mode & PHOSH_OSK_COMPLETION_MODE_HINT) == 0)
      return;
  
-@@ -2233,6 +2313,10 @@ on_input_setting_changed (PosInputSurface *self, const char *key, GSettings *set
+@@ -2233,6 +2320,10 @@ on_input_setting_changed (PosInputSurface *self, const char *key, GSettings *set
    if (self->osks->len == 0)
      insert_osk (self, "us", "us", "English (USA)", "us", NULL, NULL);
  
@@ -1410,7 +1704,7 @@ index 374f33f..055ad39 100644
    set_keymap (self);
  }
  
-@@ -2253,6 +2337,13 @@ on_completion_mode_changed (PosInputSurface *self, const char *key, GSettings *s
+@@ -2253,6 +2344,13 @@ on_completion_mode_changed (PosInputSurface *self, const char *key, GSettings *s
    if (self->completion_mode & PHOSH_OSK_COMPLETION_MODE_MANUAL)
      return;
  
@@ -1424,7 +1718,7 @@ index 374f33f..055ad39 100644
    /* In hint mode catch up with the input method */
    if ((self->completion_mode & PHOSH_OSK_COMPLETION_MODE_HINT) && self->input_method) {
      gboolean enable;
-@@ -2355,6 +2446,7 @@ static GActionEntry entries[] =
+@@ -2355,6 +2453,7 @@ static GActionEntry entries[] =
    { .name = "settings", .activate = settings_activated },
    { .name = "select-layout", .parameter_type = "s", .state = "\"terminal\"",
      .change_state = select_layout_change_state },
@@ -1432,7 +1726,7 @@ index 374f33f..055ad39 100644
    { .name = "menu", .parameter_type = "(ii)", .activate = menu_activated },
    { .name = "speech-input", .state = "false", .change_state = speech_input_change_state },
  };
-@@ -2462,6 +2554,9 @@ pos_input_surface_init (PosInputSurface *self)
+@@ -2462,6 +2561,9 @@ pos_input_surface_init (PosInputSurface *self)
                      "signal::notify::completer-active",
                      on_speech_input_usable_changed,
                      NULL,
@@ -1442,7 +1736,7 @@ index 374f33f..055ad39 100644
                      NULL);
  }
  
-@@ -2555,6 +2650,11 @@ pos_input_surface_is_completer_active (PosInputSurface *self)
+@@ -2555,6 +2657,11 @@ pos_input_surface_is_completer_active (PosInputSurface *self)
    if (self->completion_enabled == FALSE)
      return FALSE;
  
@@ -1468,7 +1762,7 @@ index e8af83c..9831f9e 100644
     * PosOskKey:label
     *
 diff --git a/src/pos-osk-widget.c b/src/pos-osk-widget.c
-index 7cd3aa9..98239ef 100644
+index 7cd3aa9..1fd1a12 100644
 --- a/src/pos-osk-widget.c
 +++ b/src/pos-osk-widget.c
 @@ -13,6 +13,7 @@
@@ -1479,7 +1773,7 @@ index 7cd3aa9..98239ef 100644
  #include "phosh-osk-enums.h"
  #include "pos-enums.h"
  #include "pos-enum-types.h"
-@@ -37,6 +38,13 @@
+@@ -37,6 +38,15 @@
  
  #define EVENT_HISTORY_THRESHOLD_MS 150
  
@@ -1489,11 +1783,13 @@ index 7cd3aa9..98239ef 100644
 +#define SWIPE_START 0.9
 +/* Sliding on the space bar moves the cursor */
 +#define SPACE_SLIDE_PX 14
++/* The first symbol of the popup stays selected until the finger moves that far */
++#define POPUP_SLOP_PX 8
 +
  enum {
    OSK_KEY_DOWN,
    OSK_KEY_UP,
-@@ -164,6 +172,10 @@ struct _PosOskWidget {
+@@ -164,6 +174,10 @@ struct _PosOskWidget {
    GArray              *event_history;
    cursor_drag_t        drag_type;
  
@@ -1504,7 +1800,7 @@ index 7cd3aa9..98239ef 100644
    /* Key scaling */
    GtkCssProvider      *css_provider;
    int key_scale;
-@@ -411,7 +423,7 @@ pos_osk_widget_layout_free (PosOskWidgetLayout *layout)
+@@ -411,7 +425,7 @@ pos_osk_widget_layout_free (PosOskWidgetLayout *layout)
  
  
  static void
@@ -1513,7 +1809,7 @@ index 7cd3aa9..98239ef 100644
  {
    PosOskKey *key;
  
-@@ -420,7 +432,7 @@ add_common_keys_post (PosOskWidgetRow *row, PosOskWidgetLayer layer, gint rownum
+@@ -420,7 +434,7 @@ add_common_keys_post (PosOskWidgetRow *row, PosOskWidgetLayer layer, gint rownum
                          "use", POS_OSK_KEY_USE_DELETE,
                          "symbol", "KEY_BACKSPACE",
                          "icon", "edit-clear-symbolic",
@@ -1522,7 +1818,7 @@ index 7cd3aa9..98239ef 100644
                          "style", "sys",
                          NULL);
      row->width += pos_osk_key_get_width (key);
-@@ -443,7 +455,8 @@ add_common_keys_pre (PosOskWidget      *self,
+@@ -443,7 +457,8 @@ add_common_keys_pre (PosOskWidget      *self,
                       PosOskWidgetRow   *row,
                       PosOskWidgetLayer  layer,
                       gint               rownum,
@@ -1532,7 +1828,7 @@ index 7cd3aa9..98239ef 100644
  {
    PosOskKey *key;
  
-@@ -473,7 +486,7 @@ add_common_keys_pre (PosOskWidget      *self,
+@@ -473,7 +488,7 @@ add_common_keys_pre (PosOskWidget      *self,
                            "use", POS_OSK_KEY_USE_TOGGLE,
                            "label", label,
                            "icon", icon,
@@ -1541,7 +1837,7 @@ index 7cd3aa9..98239ef 100644
                            "style", "toggle",
                            "layer", POS_OSK_WIDGET_LAYER_CAPS,
                            NULL);
-@@ -561,15 +574,38 @@ parse_symbols (JsonArray *array)
+@@ -561,15 +576,38 @@ parse_symbols (JsonArray *array)
  }
  
  
@@ -1581,7 +1877,7 @@ index 7cd3aa9..98239ef 100644
  
    num_keys = json_array_get_length (arow);
    row->keys = g_ptr_array_new_full (num_keys + 2, g_object_unref);
-@@ -594,6 +630,9 @@ parse_row (PosOskWidget     *self,
+@@ -594,6 +632,9 @@ parse_row (PosOskWidget     *self,
        continue;
      }
  
@@ -1591,7 +1887,7 @@ index 7cd3aa9..98239ef 100644
      row->width += pos_osk_key_get_width (key);
      g_ptr_array_add (self->symbols, (gpointer)pos_osk_key_get_symbol (key));
      g_ptr_array_add (row->keys, g_steal_pointer (&key));
-@@ -604,8 +643,11 @@ parse_row (PosOskWidget     *self,
+@@ -604,8 +645,11 @@ parse_row (PosOskWidget     *self,
      return;
    }
  
@@ -1605,7 +1901,7 @@ index 7cd3aa9..98239ef 100644
  }
  
  
-@@ -630,7 +672,7 @@ parse_rows (PosOskWidget *self, PosOskWidgetKeyboardLayer *layer, JsonArray *row
+@@ -630,7 +674,7 @@ parse_rows (PosOskWidget *self, PosOskWidgetKeyboardLayer *layer, JsonArray *row
        ret = FALSE;
        continue;
      }
@@ -1614,7 +1910,7 @@ index 7cd3aa9..98239ef 100644
  
      max_width = MAX (row->width, max_width);
    }
-@@ -968,6 +1010,58 @@ pos_osk_widget_locate_key (PosOskWidget *self, double x, double y)
+@@ -968,6 +1012,58 @@ pos_osk_widget_locate_key (PosOskWidget *self, double x, double y)
  }
  
  
@@ -1673,7 +1969,7 @@ index 7cd3aa9..98239ef 100644
  static void
  key_repeat_cancel (PosOskWidget *self)
  {
-@@ -984,10 +1078,11 @@ pos_osk_widget_show_indicator_popup (PosOskWidget *self, PosOskKey *key)
+@@ -984,10 +1080,11 @@ pos_osk_widget_show_indicator_popup (PosOskWidget *self, PosOskKey *key)
      return;
  
    symbol = pos_osk_key_get_symbol (key);
@@ -1687,7 +1983,7 @@ index 7cd3aa9..98239ef 100644
  }
  
  
-@@ -1003,14 +1098,36 @@ pos_osk_widget_key_press_action (PosOskWidget *self, PosOskKey *key)
+@@ -1003,14 +1100,36 @@ pos_osk_widget_key_press_action (PosOskWidget *self, PosOskKey *key)
  }
  
  
@@ -1725,7 +2021,7 @@ index 7cd3aa9..98239ef 100644
    if (self->current) {
      g_warning ("Got button press event for %s while another key %s is pressed",
                 POS_OSK_KEY_DBG (key), POS_OSK_KEY_DBG (self->current));
-@@ -1084,9 +1201,18 @@ pos_osk_widget_key_release_action (PosOskWidget *self, PosOskKey *key)
+@@ -1084,9 +1203,18 @@ pos_osk_widget_key_release_action (PosOskWidget *self, PosOskKey *key)
      switch_layer (self, key);
      break;
  
@@ -1746,7 +2042,7 @@ index 7cd3aa9..98239ef 100644
    default:
      g_assert_not_reached ();
    }
-@@ -1095,6 +1221,109 @@ pos_osk_widget_key_release_action (PosOskWidget *self, PosOskKey *key)
+@@ -1095,6 +1223,122 @@ pos_osk_widget_key_release_action (PosOskWidget *self, PosOskKey *key)
  }
  
  
@@ -1784,6 +2080,13 @@ index 7cd3aa9..98239ef 100644
 +}
 +
 +
++static gboolean
++char_popup_is_open (PosOskWidget *self)
++{
++  return self->char_popup && gtk_widget_get_visible (self->char_popup);
++}
++
++
 +/* Redraw just what the last bit of the trail covers */
 +static void
 +pos_osk_widget_trail_queue_draw (PosOskWidget *self)
@@ -1810,6 +2113,12 @@ index 7cd3aa9..98239ef 100644
 +
 +  if (self->mode != POS_OSK_WIDGET_MODE_KEYBOARD || self->trail->len < 2)
 +    return FALSE;
++
++  if (char_popup_is_open (self)) {
++    if (hypot (x - start[0], y - start[1]) > POPUP_SLOP_PX)
++      pos_char_popup_track (POS_CHAR_POPUP (self->char_popup), GTK_WIDGET (self), x, y);
++    return TRUE;
++  }
 +
 +  if (self->swiping) {
 +    pos_osk_widget_trail_add (self, x, y);
@@ -1856,7 +2165,7 @@ index 7cd3aa9..98239ef 100644
  static gboolean
  pos_osk_widget_button_release_event (GtkWidget *widget, GdkEventButton *event)
  {
-@@ -1107,6 +1336,12 @@ pos_osk_widget_button_release_event (GtkWidget *widget, GdkEventButton *event)
+@@ -1107,38 +1351,31 @@ pos_osk_widget_button_release_event (GtkWidget *widget, GdkEventButton *event)
    key_repeat_cancel (self);
    pos_osk_widget_set_mode (self, POS_OSK_WIDGET_MODE_KEYBOARD);
  
@@ -1869,7 +2178,12 @@ index 7cd3aa9..98239ef 100644
    if (event->button != 1)
      return GDK_EVENT_PROPAGATE;
  
-@@ -1114,31 +1349,13 @@ pos_osk_widget_button_release_event (GtkWidget *widget, GdkEventButton *event)
++  if (char_popup_is_open (self)) {
++    pos_char_popup_accept (POS_CHAR_POPUP (self->char_popup));
++    return GDK_EVENT_STOP;
++  }
++
+   /* Already cancelled */
    if (self->current == NULL)
      return GDK_EVENT_PROPAGATE;
  
@@ -1902,7 +2216,7 @@ index 7cd3aa9..98239ef 100644
  static gboolean
  pos_osk_widget_touch_event (GtkWidget *widget, GdkEventTouch *event)
  {
-@@ -1151,6 +1368,9 @@ pos_osk_widget_touch_event (GtkWidget *widget, GdkEventTouch *event)
+@@ -1151,6 +1388,9 @@ pos_osk_widget_touch_event (GtkWidget *widget, GdkEventTouch *event)
             event->type);
  
    if (event->type == GDK_TOUCH_BEGIN) {
@@ -1912,7 +2226,7 @@ index 7cd3aa9..98239ef 100644
      if (self->current) {
        key_repeat_cancel (self);
        pos_osk_widget_set_mode (self, POS_OSK_WIDGET_MODE_KEYBOARD);
-@@ -1165,7 +1385,18 @@ pos_osk_widget_touch_event (GtkWidget *widget, GdkEventTouch *event)
+@@ -1165,7 +1405,24 @@ pos_osk_widget_touch_event (GtkWidget *widget, GdkEventTouch *event)
    if (event->sequence != self->sequence)
      return GDK_EVENT_PROPAGATE;
  
@@ -1920,10 +2234,16 @@ index 7cd3aa9..98239ef 100644
 +  if (event->type == GDK_TOUCH_CANCEL) {
 +    pos_osk_widget_cancel_press (self);
 +    pos_osk_widget_trail_clear (self);
++    if (char_popup_is_open (self))
++      gtk_popover_popdown (GTK_POPOVER (self->char_popup));
 +    return GDK_EVENT_STOP;
 +  }
 +
 +  if (event->type == GDK_TOUCH_END) {
++    if (char_popup_is_open (self)) {
++      pos_char_popup_accept (POS_CHAR_POPUP (self->char_popup));
++      return GDK_EVENT_STOP;
++    }
 +    if (self->swiping) {
 +      pos_osk_widget_trail_add (self, event->x, event->y);
 +      pos_osk_widget_swipe_end (self);
@@ -1932,7 +2252,7 @@ index 7cd3aa9..98239ef 100644
      if (self->current) {
        key_repeat_cancel (self);
        pos_osk_widget_set_mode (self, POS_OSK_WIDGET_MODE_KEYBOARD);
-@@ -1174,6 +1405,9 @@ pos_osk_widget_touch_event (GtkWidget *widget, GdkEventTouch *event)
+@@ -1174,6 +1431,9 @@ pos_osk_widget_touch_event (GtkWidget *widget, GdkEventTouch *event)
    } else if (event->type == GDK_TOUCH_UPDATE) {
      PosOskKey *key;
  
@@ -1942,7 +2262,7 @@ index 7cd3aa9..98239ef 100644
      if (!self->current)
        return GDK_EVENT_PROPAGATE;
  
-@@ -1208,6 +1442,9 @@ pos_osk_widget_motion_notify_event (GtkWidget *widget, GdkEventMotion *event)
+@@ -1208,6 +1468,9 @@ pos_osk_widget_motion_notify_event (GtkWidget *widget, GdkEventMotion *event)
    if ((event->state & GDK_BUTTON1_MASK) == 0)
      return GDK_EVENT_PROPAGATE;
  
@@ -1952,7 +2272,7 @@ index 7cd3aa9..98239ef 100644
    key = pos_osk_widget_locate_key (self, event->x, event->y);
    if (self->current && key != self->current) {
      gboolean accept = !!(self->features & PHOSH_OSK_FEATURE_KEY_DRAG);
-@@ -1252,10 +1489,13 @@ static void
+@@ -1252,10 +1515,13 @@ static void
  on_long_pressed (GtkGestureLongPress *gesture, double x, double y, gpointer user_data)
  {
    PosOskWidget *self = POS_OSK_WIDGET (user_data);
@@ -1967,7 +2287,7 @@ index 7cd3aa9..98239ef 100644
    g_debug ("Long press '%s'", pos_osk_key_get_label (key) ?: pos_osk_key_get_symbol (key));
  
    if (g_strcmp0 (pos_osk_key_get_symbol (key), POS_OSK_SYMBOL_SPACE) == 0) {
-@@ -1274,6 +1514,12 @@ on_long_pressed (GtkGestureLongPress *gesture, double x, double y, gpointer user
+@@ -1274,6 +1540,12 @@ on_long_pressed (GtkGestureLongPress *gesture, double x, double y, gpointer user
      return;
    }
  
@@ -1980,7 +2300,16 @@ index 7cd3aa9..98239ef 100644
    symbols = pos_osk_key_get_symbols (key);
    if (symbols == NULL || symbols[0] == NULL)
      return;
-@@ -1583,6 +1829,29 @@ pos_osk_widget_size_allocate (GtkWidget *widget, GdkRectangle *allocation)
+@@ -1284,6 +1556,8 @@ on_long_pressed (GtkGestureLongPress *gesture, double x, double y, gpointer user
+ 
+   get_popup_pos (key, &rect);
+   gtk_popover_set_pointing_to (GTK_POPOVER (self->char_popup), &rect);
++  /* We need to keep seeing the finger that opened it */
++  gtk_popover_set_modal (GTK_POPOVER (self->char_popup), FALSE);
+ 
+   g_signal_connect_object (self->char_popup, "selected",
+                            G_CALLBACK (on_symbol_selected),
+@@ -1583,6 +1857,29 @@ pos_osk_widget_size_allocate (GtkWidget *widget, GdkRectangle *allocation)
  }
  
  
@@ -2010,7 +2339,7 @@ index 7cd3aa9..98239ef 100644
  static gboolean
  pos_osk_widget_draw (GtkWidget *widget, cairo_t *cr)
  {
-@@ -1602,12 +1871,23 @@ pos_osk_widget_draw (GtkWidget *widget, cairo_t *cr)
+@@ -1602,12 +1899,23 @@ pos_osk_widget_draw (GtkWidget *widget, cairo_t *cr)
  
      for (int k = 0; k < pos_osk_widget_row_get_num_keys (row); k++) {
        PosOskKey *key = pos_osk_widget_row_get_key (row, k);
@@ -2034,7 +2363,7 @@ index 7cd3aa9..98239ef 100644
    return FALSE;
  }
  
-@@ -1627,6 +1907,8 @@ pos_osk_widget_finalize (GObject *object)
+@@ -1627,6 +1935,8 @@ pos_osk_widget_finalize (GObject *object)
    g_clear_pointer (&self->layout_id, g_free);
    g_ptr_array_free (self->symbols, TRUE);
    g_clear_pointer (&self->event_history, g_array_unref);
@@ -2043,7 +2372,7 @@ index 7cd3aa9..98239ef 100644
  
    G_OBJECT_CLASS (pos_osk_widget_parent_class)->finalize (object);
  }
-@@ -1835,6 +2117,7 @@ pos_osk_widget_init (PosOskWidget *self)
+@@ -1835,6 +2145,7 @@ pos_osk_widget_init (PosOskWidget *self)
    self->symbols = g_ptr_array_new ();
    self->key_height = POS_OSK_WIDGET_KEY_HEIGHT_DEFAULT;
    self->event_history = g_array_new (FALSE, FALSE, sizeof (EventHistoryRecord));
@@ -2051,7 +2380,7 @@ index 7cd3aa9..98239ef 100644
  
    gtk_widget_add_events (GTK_WIDGET (self), GDK_BUTTON_PRESS_MASK |
                           GDK_BUTTON_RELEASE_MASK |
-@@ -1860,7 +2143,7 @@ pos_osk_widget_init (PosOskWidget *self)
+@@ -1860,7 +2171,7 @@ pos_osk_widget_init (PosOskWidget *self)
    self->long_press = g_object_new (GTK_TYPE_GESTURE_LONG_PRESS,
                                     "widget", self,
                                     "propagation-phase", GTK_PHASE_CAPTURE,
@@ -2060,7 +2389,7 @@ index 7cd3aa9..98239ef 100644
                                     NULL);
    g_signal_connect (self->long_press, "pressed", G_CALLBACK (on_long_pressed), self);
  
-@@ -1879,8 +2162,7 @@ pos_osk_widget_init (PosOskWidget *self)
+@@ -1879,8 +2190,7 @@ pos_osk_widget_init (PosOskWidget *self)
                      G_CALLBACK (on_drag_cancel), self,
                      NULL);
  
@@ -2070,7 +2399,7 @@ index 7cd3aa9..98239ef 100644
  }
  
  
-@@ -2084,6 +2366,15 @@ pos_osk_widget_set_mode (PosOskWidget *self, PosOskWidgetMode mode)
+@@ -2084,6 +2394,15 @@ pos_osk_widget_set_mode (PosOskWidget *self, PosOskWidgetMode mode)
  }
  
  
@@ -2162,10 +2491,10 @@ index 2b7a42e..a300a27 100644
    'input-surface',
 diff --git a/tests/test-completer-touch.c b/tests/test-completer-touch.c
 new file mode 100644
-index 0000000..95ff36f
+index 0000000..221683d
 --- /dev/null
 +++ b/tests/test-completer-touch.c
-@@ -0,0 +1,264 @@
+@@ -0,0 +1,291 @@
 +/*
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -2368,6 +2697,32 @@ index 0000000..95ff36f
 +  g_assert_cmpstr (app->text->str, ==, "Привет дела.");
 +}
 +
++/* Letters of the other layout and a word that's sent because the layout changes */
++static void
++test_layouts (App *app, gconstpointer data)
++{
++  PosCompleterTouch *touch = POS_COMPLETER_TOUCH (app->completer);
++
++  setup (app, "en", en);
++  tap (app, "ghbdtn ", 0, 0);
++  g_assert_cmpstr (app->text->str, ==, "привет ");
++  tap (app, "ghbdtn", 0, 0);
++  pos_completer_feed_symbol (app->completer, "KEY_BACKSPACE");
++  tap (app, "n", 0, 0);
++  pos_completer_touch_finish (touch, TRUE);
++  g_assert_cmpstr (app->text->str, ==, "привет ghbdtn");
++  tell (app);
++  g_assert_false (pos_completer_touch_wants_caps (touch));
++
++  setup (app, "ru", ru);
++  tap (app, "руддщ ", 0, 0);
++  g_assert_cmpstr (app->text->str, ==, "hello ");
++
++  setup (app, "en", en);
++  tap (app, "gops ", 0, 0);
++  g_assert_cmpstr (app->text->str, ==, "good ");
++}
++
 +/* Password: the letter below the finger, no words, nothing learned */
 +static void
 +test_secret (App *app, gconstpointer data)
@@ -2426,6 +2781,7 @@ index 0000000..95ff36f
 +  ADD ("spaces", test_spaces);
 +  ADD ("existing-word", test_existing_word);
 +  ADD ("swipe", test_swipe);
++  ADD ("layouts", test_layouts);
 +  ADD ("secret", test_secret);
 +
 +  return g_test_run ();

@@ -6,6 +6,7 @@
 
 #include <fcntl.h>
 #include <math.h>
+#include <uchar.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,9 +35,11 @@
 #define C_SWAP   5.0f       /* две буквы переставлены */
 #define C_ALT    1.0f       /* ё через е, ъ через ь */
 #define C_COMPL  2.5f       /* слово ещё не дописано */
-#define C_NEW    8.0f       /* набранного нет в словаре: цена слова и каждой буквы */
-#define C_NEWCH  2.0f
-#define C_FIX    1.5f       /* запас, с которым замена должна победить */
+#define C_NEW    17.0f       /* набранного нет в словаре: цена слова и каждой буквы */
+#define C_NEWCH  0.7f
+#define C_LAYOUT 3.0f       /* раскладку забывают переключить редко */
+#define C_SURE   2.0f       /* запас, чтобы сменить язык слова без спроса */
+#define C_FIX    2.0f       /* запас, с которым замена должна победить */
 
 typedef struct {
   uint32_t node;
@@ -579,6 +582,7 @@ int
 te_suggest (Te *te, const TeTouch *t, int n, TeResult *out, int max)
 {
   TeResult lit;
+  float new;
   int m = 0;
 
   if (n <= 0 || n > TE_MAX_WORD || max < 1)
@@ -593,7 +597,7 @@ te_suggest (Te *te, const TeTouch *t, int n, TeResult *out, int max)
     m = complete (te, te->hyp[n][i].node, te->hyp[n][i].sp, out, m, max);
 
   /* набранное как есть */
-  lit.cost = C_NEW;
+  lit.cost = new = C_NEW - logf (te->lambda); /* после известного слова незнакомое тоже реже */
   lit.flag = 0;
   lit.kind = 2;
   for (int i = 0; i < n; i++) {
@@ -604,7 +608,7 @@ te_suggest (Te *te, const TeTouch *t, int n, TeResult *out, int max)
   }
   lit.word[n] = 0;
   if (te_known (te, lit.word)) {
-    float c = lit.cost - C_NEW - C_NEWCH * n + lm (te, find_word (te, lit.word), 1);
+    float c = lit.cost - new - C_NEWCH * n + lm (te, find_word (te, lit.word), 1);
     lit.cost = c < lit.cost ? c : lit.cost;
     lit.flag = te->flag[find_word (te, lit.word)];
   }
@@ -633,6 +637,57 @@ te_autocorrect (const TeResult *out, int n)
   if (best < 0 || lit < 0)
     return -1;
   return out[best].cost + C_FIX < out[lit].cost ? best : -1;
+}
+
+/* Буква на той же клавише обычной клавиатуры; 0: в той раскладке там не буква
+ * ponytail: х ъ ж э б ю в английской раскладке телефона нет, слова с ними не узнаём */
+static uint32_t
+other_layout (uint32_t c)
+{
+  static const char16_t en[] = u"qwertyuiopasdfghjklzxcvbnm", ru[] = u"йцукенгшщзфывапролдячсмить";
+
+  for (int i = 0; en[i]; i++)
+    if (en[i] == c || ru[i] == c)
+      return en[i] == c ? ru[i] : en[i];
+  return 0;
+}
+
+int
+te_wrong_layout (Te *other, const TeKey *keys, int nk, const TeTouch *t, int n,
+                 const TeResult *own, int n_own, TeResult *res)
+{
+  TeKey k2[MAXKEYS];
+  TeTouch t2[TE_MAX_WORD];
+  float best = 1e9f;
+  int m;
+
+  if (n < 2 || n > TE_MAX_WORD)
+    return 0;
+  for (int i = 0; i < n_own; i++) {
+    best = fminf (best, own[i].cost);
+    /* такое слово есть и в своём языке */
+    if (own[i].kind == 2 && own[i].cost < C_NEW + C_NEWCH * n)
+      return 0;
+  }
+  nk = nk > MAXKEYS ? MAXKEYS : nk;
+  for (int i = 0; i < nk; i++) {
+    k2[i] = keys[i];
+    if (k2[i].kind == TE_LETTER && !(k2[i].ch = other_layout (k2[i].ch)))
+      k2[i].kind = TE_PUNCT;
+  }
+  for (int i = 0; i < n; i++) {
+    t2[i] = t[i];
+    if (!(t2[i].ch = other_layout (t[i].ch)))
+      return 0;
+  }
+  te_set_keys (other, k2, nk);
+  te_set_context (other, NULL);
+  m = te_suggest (other, t2, n, res, 1);
+  /* с одним местом в списке там всегда набранное буквально: промахи и чужая раскладка
+   * сразу в одном слове бывают слишком редко */
+  if (m < 1 || !te_known (other, res->word) || res->cost + C_LAYOUT >= best)
+    return 0;
+  return n >= 4 && res->cost + C_LAYOUT + C_SURE < best ? 2 : 1;
 }
 
 int

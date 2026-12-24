@@ -47,6 +47,10 @@ int  te_resolve     (Te *te, float x, float y, const TeTouch *before, int n, int
 int  te_suggest     (Te *te, const TeTouch *t, int n, TeResult *out, int max);
 /* Стоит ли заменить набранное на out[i]; -1: оставить */
 int  te_autocorrect (const TeResult *out, int n);
+/* Забыли переключить раскладку («ghbdtn»). other: словарь второго языка; keys, t, own: то, что
+ * набрано и найдено в своём. 0: нет, 1: стоит подсказать *res, 2: можно менять самим */
+int  te_wrong_layout (Te *other, const TeKey *keys, int nk, const TeTouch *t, int n,
+                      const TeResult *own, int n_own, TeResult *res);
 int  te_swipe       (Te *te, const float *xy, int n, TeResult *out, int max);
 int  te_predict     (Te *te, TeResult *out, int max);
 int  te_known       (Te *te, const uint32_t *word);

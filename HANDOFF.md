@@ -40,5 +40,5 @@
 Пересобрать модули: q6 (`patches/echo/kernel/build-modules.sh`), отпечаток с патчем `kernel/0060`, NCI (`patches/nfc/`).
 
 ## Пакеты op6t на телефоне
-ядра op6t1 и op6t2, ModemManager op6t2, NetworkManager op6t1, phosh op6t3, callaudiod op6t1, libfprint op6t1.
+ядра op6t1 и op6t2, ModemManager op6t2, NetworkManager op6t1, phosh op6t3, callaudiod op6t1, libfprint op6t1, stevia op6t2 (клавиатура, `patches/keyboard/`).
 Старые версии: `~/mm-rollback`, `~/nm-rollback`, `~/phosh-rollback-op6t2`, `~/callaudiod-rollback`, `~/fn-rollback`.
