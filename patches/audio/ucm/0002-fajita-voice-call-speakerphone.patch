@@ -55,8 +55,8 @@
 +		Comment "Speaker"
 +
 +		# PipeWire makes a second profile of it, "Voice Call (Mic, Speaker)":
-+		# devices sharing a PCM never meet in one. callaudiod only switches
-+		# ports, so its loudspeaker button does not get here yet.
++		# devices sharing a PCM never meet in one. The loudspeaker button
++		# needs the patched callaudiod, which switches profiles.
 +		# The new port goes first: q6voice moves the call when it is set
 +		EnableSequence [
 +			cset "name='mono Profile' VOICE_48000"

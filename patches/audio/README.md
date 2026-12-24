@@ -42,15 +42,15 @@
 1. `../bt-headset/0006`: перевод идущего звонка на другой порт.
 2. `kernel/0001`: своя калибровка (`rx15-tx11`) и топологии для динамика. `kernel/op6t-speakerphone.conf` в `/etc/modprobe.d/`.
 3. `ucm/0002`: устройство Speaker в профиле звонка. Появляется само, когда в ядре есть `speaker_cal_dir`; сейчас ничего не меняет.
-4. **Не хватает**: PipeWire делает из него второй профиль `Voice Call (Mic, Speaker)`, а callaudiod по кнопке переключает только порты.
-   Нужен патч callaudiod: переключать профиль. До него проверять руками во время звонка:
-   `pactl set-card-profile alsa_card.platform-sound "Voice Call (Mic, Speaker)"`, назад `"Voice Call (Earpiece0dB, Mic)"`.
+4. `callaudiod/`: PipeWire делает из него второй профиль `Voice Call (Mic, Speaker)`, исправленный callaudiod по кнопке меняет профиль.
+   Стоит на телефоне, в настоящем звонке не проверено. Руками: `pactl set-card-profile alsa_card.platform-sound "Voice Call (Mic, Speaker)"`,
+   назад `"Voice Call (Earpiece0dB, Mic)"`.
    Ползунок громкости на динамик в звонке действовать не будет.
 
 `kernel/0002` ограничивает разговорный динамик 0 дБ. Порт тогда называется `Earpiece0dB`, чтобы его громкость не смешалась со старой:
 на старом ядре те же 100 % означают +40 дБ. **Сейчас в звонке не поднимать ползунок выше 20-25 %**, дальше перегрузка.
 
-Порядок в `series`: после `bt-headset/0006` патчи `audio/kernel/0001`, `0002`. Оба скомпилированы с деревом op6t2, не загружались.
+Порядок в `series`: после `bt-headset/0006` патчи `audio/kernel/0001`, `0002`. Оба работают в op6t2.
 
 ## Установка и откат
     cat ucm/000*.patch | sudo patch -d /usr/share/alsa/ucm2 -p1
