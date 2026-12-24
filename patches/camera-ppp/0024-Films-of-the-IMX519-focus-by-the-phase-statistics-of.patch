@@ -1,0 +1,211 @@
+From 474077fd4e79ab7ce2f3b512371fe5dede22e6de Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Thu, 24 Dec 2026 00:17:43 +0000
+Subject: [PATCH] Films of the IMX519 focus by the phase statistics of the
+ sensor
+
+The sensor sends a grid of 16x12 cells beside every picture. In its film modes
+the picture itself has no usable phase pixels, so the lens went by sharpness
+and swung around the target. Needs camera-kernel/0010 and 0011, falls back to
+sharpness without them or in the dark; PPP_NO_PHASE=1 turns it off.
+---
+ meson.build          |  2 +-
+ src/camera-private.h |  5 ++--
+ src/camera.c         | 14 ++++++----
+ src/phase.c          | 63 ++++++++++++++++++++++++++++++++++++++++++++
+ tools/phase.c        |  9 +++++++
+ 5 files changed, 85 insertions(+), 8 deletions(-)
+ create mode 100644 src/phase.c
+ create mode 100644 tools/phase.c
+
+diff --git a/meson.build b/meson.build
+index 7f614ed..9e8d325 100644
+--- a/meson.build
++++ b/meson.build
+@@ -7,7 +7,7 @@ fast = ['-O3', '-ffast-math', '-Wno-misleading-indentation']
+ if host_machine.cpu_family() == 'aarch64'
+   fast += cc.get_supported_arguments('-mcpu=cortex-a72', '-mlow-precision-div', '-mlow-precision-sqrt')
+ endif
+-engine = static_library('engine', 'src/process.c', 'src/process-front.c', 'src/process-imx519.c', 'src/process-imx519-film.c', 'src/process-imx519-4k.c', 'src/process-imx519-240.c', 'src/process-imx519-480.c', 'src/process-imx376.c', 'src/process-imx371.c', 'src/process-imx371-full.c', 'src/camera.c', 'src/video.c', 'src/isp.c', 'src/steady.c', 'src/astro.c', 'src/darkcal.c', 'src/ultrahdr.c', c_args: fast,
++engine = static_library('engine', 'src/process.c', 'src/process-front.c', 'src/process-imx519.c', 'src/process-imx519-film.c', 'src/process-imx519-4k.c', 'src/process-imx519-240.c', 'src/process-imx519-480.c', 'src/process-imx376.c', 'src/process-imx371.c', 'src/process-imx371-full.c', 'src/camera.c', 'src/video.c', 'src/isp.c', 'src/phase.c', 'src/steady.c', 'src/astro.c', 'src/darkcal.c', 'src/ultrahdr.c', c_args: fast,
+   dependencies: [dependency('gio-2.0'), dependency('epoxy'), dependency('libjpeg'), dependency('threads'), dependency('gstreamer-app-1.0'), dependency('gstreamer-video-1.0'), cc.find_library('m')])
+ # the interface holds focus and exposure for good as soon as the engine can (see Viewfinder.hold_at)
+ hold = import('fs').read('src/camera.h').contains('ppp_camera_set_lock') ? ['--define=PPP_LOCK'] : []
+diff --git a/src/camera-private.h b/src/camera-private.h
+index d541187..0f61299 100644
+--- a/src/camera-private.h
++++ b/src/camera-private.h
+@@ -20,7 +20,7 @@
+ #include <epoxy/gl.h>
+ #include <gio/gio.h>
+ 
+-typedef struct Video Video; typedef struct Isp Isp;
++typedef struct Video Video; typedef struct Isp Isp; typedef struct Phase Phase;
+ typedef struct {
+ 	const char *sensor; const PppEngine *eng; gboolean front;
+ 	int w, h, ox, oy;       /* RAW size, and the first red pixel of the developed area */
+@@ -62,7 +62,7 @@ gint64 ppp_stamp(const struct v4l2_buffer *b);
+ struct _PppCamera {
+ 	float astro_m[9];        /* the colour matrix an astro shot was started with */
+ 	View view; GMutex vlock; gint shown; double progress; char *said;
+-	Isp *isp; guint iprog, ivao, itex[24][2]; EGLImage iimg[24][2]; int ifd, ihits; /* films by the hardware ISP, see isp.c */
++	Isp *isp; guint iprog, ivao, itex[24][2]; EGLImage iimg[24][2]; int ifd, ihits; /* films by the hardware ISP, see isp.c */ Phase *phase; int phfd; /* the sensor's phase statistics, see phase.c */
+ 	guint16 *quarter; /* films: sums of four greens, a quarter of the picture, made while unpacking */
+ 	const Film *film; gboolean native; int turn; /* EXIF turn put into the picture itself, native only */  /* CAMSS: the RAW pipeline showing and filming 16:9; the picture as the sensor lies, for the encoder */
+ 	const Model *m; int w, h; gboolean video, plain; /* the sensor's pixel filter is off */ Video *v; int pfd;
+@@ -100,6 +100,7 @@ extern const char *PPP_CELLS, *PPP_DEVELOP;
+ extern const char *PPP_RAW;   /* GLSL: P(x,y), a sample of the driver's packed buffer */
+ void ppp_film_new(PppCamera *c); void ppp_film_push(PppCamera *c, int id, gint64 t, float mean, gboolean between); void ppp_film_path(PppCamera *c); gboolean ppp_film_step(const PppCamera *c, float d[2]); void ppp_film_view(PppCamera *c, View *w); void ppp_film_crop(PppCamera *c);
+ gboolean ppp_import(PppCamera *c, int i, GError **error); void ppp_look(PppCamera *c, const float m[9]); char *ppp_raw_defines(const PppCamera *c); void ppp_lens_texture(PppCamera *c); void ppp_mapping(const PppCamera *c, float z, float ox, float oy, float m[6]);
++/* phase.c */ void ppp_phase_start(PppCamera *c, int fd); void ppp_phase_free(PppCamera *c); gboolean ppp_phase_at(PppCamera *c, float x, float y, float *shift, float *conf); gboolean ppp_phase_parse(const guint8 *d, int *phase, int *sure);
+ /* isp.c */ void ppp_isp_start(PppCamera *c, int fd); void ppp_isp_free(PppCamera *c); void ppp_isp_follow(PppCamera *c, const View *v); gboolean ppp_isp_draw(PppCamera *c, const View *v, float z, double ev, int w, int h, int part); void ppp_isp_release_gl(PppCamera *c);
+ void ppp_sway(float m[6], const float b[3], float sign, const PppEngine *e); gboolean ppp_plane(EGLDisplay d, int fd, int fourcc, int w, int h, int stride, int off, guint *t, EGLImage *im);
+ /* video.c */
+diff --git a/src/camera.c b/src/camera.c
+index 82acc05..775fe19 100644
+--- a/src/camera.c
++++ b/src/camera.c
+@@ -101,6 +101,10 @@ static gboolean camss_setup(PppCamera *c, int m, struct media_entity_desc *e, in
+ 		g_snprintf(name, sizeof name, "msm_vfe%d_pix", K); struct media_entity_desc *pix = find(e, n, name); g_snprintf(name, sizeof name, "msm_vfe%d_video3", K); struct media_entity_desc *vi = find(e, n, name); const int fx = pix && vi ? node(pix) : -1; const struct v4l2_rect all = { 0, 0, k->eng->w, k->eng->h };
+ 		struct v4l2_subdev_selection a = { .which = V4L2_SUBDEV_FORMAT_ACTIVE, .pad = 0, .target = V4L2_SEL_TGT_COMPOSE, .r = all }, b = { .which = V4L2_SUBDEV_FORMAT_ACTIVE, .pad = 1, .target = V4L2_SEL_TGT_CROP, .r = all };
+ 		if (fx >= 0) { if (link_set(m, csid->id, 4, pix->id, 0, TRUE)) { if (fmt_set(fc, 4, in, c->rw, c->rh) && fmt_set(fx, 0, in, c->rw, c->rh) && !ioctl(fx, VIDIOC_SUBDEV_S_SELECTION, &a) && !ioctl(fx, VIDIOC_SUBDEV_S_SELECTION, &b)) c->ifd = node(vi); else link_set(m, csid->id, 4, pix->id, 0, FALSE); } close(fx); } }
++	g_snprintf(name, sizeof name, "msm_vfe%d_rdi1", K); struct media_entity_desc *side = find(e, n, name); if (side) link_set(m, csid->id, 2, side->id, 0, FALSE);
++	if (ok && c->film && side && c->bin == 1 && k->eng == &ppp_imx519_film && c->lfd >= 0 && !g_getenv("PPP_NO_PHASE")) { /* the phase statistics beside the picture */
++		g_snprintf(name, sizeof name, "msm_vfe%d_video1", K); struct media_entity_desc *vp = find(e, n, name); const int fs = vp ? node(side) : -1;
++		if (fs >= 0) { if (link_set(m, csid->id, 2, side->id, 0, TRUE)) { if (fmt_set(fc, 2, MEDIA_BUS_FMT_META_10, c->rw, c->rh) && fmt_set(fs, 0, MEDIA_BUS_FMT_META_10, c->rw, c->rh)) c->phfd = node(vp); else link_set(m, csid->id, 2, side->id, 0, FALSE); } close(fs); } }
+ 	close(m); close(fp); close(fc); close(fr); if (!ok) { errno = err ? err : EINVAL; FAIL("Камера не приняла режим %dx%d", c->rw, c->rh); }
+ 	struct v4l2_queryctrl q = { .id = V4L2_CID_ANALOGUE_GAIN }; c->amax = ioctl(c->sfd, VIDIOC_QUERYCTRL, &q) ? 480 : q.maximum; c->dig0 = ppp_get_ctrl(c->sfd, V4L2_CID_DIGITAL_GAIN);
+ 	return TRUE;
+@@ -369,7 +373,7 @@ static float contrast(PppCamera *c, const Buf *b)
+ 	const double n = w * h, mean = MAX(sum / n - 32 * c->m->eng->black, 8); return 1000 * (s4 / n + 8 * s8 / n) / (mean * mean);
+ }
+ /* a plain wall inside the small window: look wider before giving up */
+-static gboolean phase(PppCamera *c, const Buf *b, float cx, float cy, float *shift, float *conf) { *shift = *conf = 0; return c->m->pdaf && (phase_in(c, b, cx, cy, 1, shift, conf) || phase_in(c, b, cx, cy, 2, shift, conf)); }
++static gboolean phase(PppCamera *c, const Buf *b, float cx, float cy, float *shift, float *conf) { *shift = *conf = 0; if (c->phase) return ppp_phase_at(c, cx, cy, shift, conf); return c->m->pdaf && (phase_in(c, b, cx, cy, 1, shift, conf) || phase_in(c, b, cx, cy, 2, shift, conf)); }
+ /* No phase: follow by sharpness. At rest the sharpness is only watched; when it has changed for a fifth of a second the lens walks
+  * uphill from where it is, turning round once if the first step was the wrong way. The whole range is swept only when neither
+  * side is better and the picture is much softer than it was. A tap walks the same way. */
+@@ -401,8 +405,8 @@ static void focus_step(PppCamera *c, const Buf *b)
+ 	if (c->lfd < 0 || (c->want && (c->want->n || c->want->fixed))) return;
+ 	if (c->tapped && g_get_monotonic_time() > c->tap_until && c->fstate != PPP_FOCUS_SEEKING) { c->tapped = FALSE; c->roix = c->roiy = .5f; }
+ 	if (moving) return;
+-	if (!c->m->pdaf && !c->sweep) { follow(c, b); return; }
+ 	float s, q; gboolean ok = phase(c, b, c->roix, c->roiy, &s, &q); c->pd = s; c->pdconf = q;
++	if (!c->m->pdaf && !c->sweep && (!ok || q < .5f || c->climb)) { follow(c, b); return; } /* a plain or dark place: by sharpness */
+ 	if (c->fstate != PPP_FOCUS_SEEKING) {
+ 		/* Follow, as dual-pixel cameras do: every frame, a share of the measured error straight away. The average of the last
+ 		 * frames must leave a dead zone first, so the lens never hunts on noise; far off, it is a seek from the start. */
+@@ -947,7 +951,7 @@ PppCamera *ppp_camera_new(int which, gboolean video, GError **error)
+ 	const gboolean film = is_op6t() && video; if (film) video = FALSE; /* no ISP there: films are made from RAW on the GPU */
+ 	PppCamera *c = g_new0(PppCamera, 1); if (film) { static Film f; f = FILMS[which ? 0 : film_kind]; if (which) f.m = OP6T[CLAMP(which, 0, 2)]; c->film = &f; } c->m = film ? &c->film->m : is_op6t() ? &OP6T[CLAMP(which, 0, 2)] : &MODELS[which ? 1 : 0]; c->video = video;
+ 	if (video && g_getenv("PPP_ISP_FULL")) { static Model full; full = *c->m; full.vw = full.w; full.vh = full.h; full.sw = full.w & ~63; full.sh = full.h; c->m = &full; } /* experiment */
+-	 if (!film || which) defects_load(c->m); c->steadiness = 1; c->vfd = c->sfd = c->lfd = c->pfd = c->ifd = -1; for (int i = 0; i < NBUF; i++) c->b[i].fd = -1;
++	 if (!film || which) defects_load(c->m); c->steadiness = 1; c->vfd = c->sfd = c->lfd = c->pfd = c->ifd = c->phfd = -1; for (int i = 0; i < NBUF; i++) c->b[i].fd = -1;
+ 	g_mutex_init(&c->lock); g_mutex_init(&c->vlock); c->progress = -1; c->rg = .78f; c->bg = .4f; c->white = .5f; c->roix = c->roiy = .5f; c->rot = 1; c->zoom = 1;
+ 	if (!ppp_setup(c, error)) { ppp_camera_free(c); return NULL; }
+ 	struct v4l2_ext_control x = { .id = V4L2_CID_PIXEL_RATE }; struct v4l2_ext_controls xs = { .which = V4L2_CTRL_WHICH_CUR_VAL, .count = 1, .controls = &x };
+@@ -956,7 +960,7 @@ PppCamera *ppp_camera_new(int which, gboolean video, GError **error)
+ 	c->plain = c->m->front && !video && !g_getenv("PPP_FILTER") && !ppp_set_ctrl(c->sfd, PPP_PIXEL_FILTER, 0); if (c->m->front && !c->plain) ppp_set_ctrl(c->sfd, PPP_PIXEL_FILTER, 1); c->m->eng->plain(c->plain); if (c->plain) g_message("front: the sensor's pixel filter is off");
+ 	c->tmax = 20000; c->tev = 120000; ppp_expose(c, 20000, 6); c->us = c->tus; c->gain = c->tgain; if (c->lfd >= 0) ppp_lens(c, last_focus);
+ 	if (video ? !ppp_video_start(c, error) : !stream(c, error)) { ppp_camera_free(c); return NULL; }
+-	if (film) { ppp_film_new(c); if (c->ifd >= 0) { ppp_isp_start(c, c->ifd); c->ifd = -1; } } c->slope = PD_STEP; c->fstate = c->lfd >= 0 && (!video || film) ? PPP_FOCUS_SEEKING : PPP_FOCUS_IDLE; c->fwait = c->lfd >= 0 ? 8 : 0; c->thread = g_thread_new("camera", video ? ppp_video_run : run, c); return c;
++	if (film) { ppp_film_new(c); if (c->ifd >= 0) { ppp_isp_start(c, c->ifd); c->ifd = -1; } if (c->phfd >= 0) { ppp_phase_start(c, c->phfd); c->phfd = -1; } } c->slope = PD_STEP; c->fstate = c->lfd >= 0 && (!video || film) ? PPP_FOCUS_SEEKING : PPP_FOCUS_IDLE; c->fwait = c->lfd >= 0 ? 8 : 0; c->thread = g_thread_new("camera", video ? ppp_video_run : run, c); return c;
+ }
+ void ppp_camera_free(PppCamera *c)
+ {
+@@ -964,7 +968,7 @@ void ppp_camera_free(PppCamera *c)
+ 	for (;;) { g_mutex_lock(&c->lock); int k = c->nfrozen; g_mutex_unlock(&c->lock); if (!k) break; g_usleep(5000); }
+ 	if (c->want && c->want->astro) { c->want->quick = NULL; g_async_queue_push(c->want->q, c->want); c->want = NULL; } /* its frames live in the sums, not in f[]: finish with what there is */
+ 	for (Shot *w = c->want, *next; w; w = next) { next = w->next; if (w->nlong) { /* the short frames are a photo already */ const int n = w->target - w->nlong; while (w->n > n) g_free(w->f[--w->n]); w->nlong = 0; if (g_atomic_int_dec_and_test(&w->parts)) submit(w); continue; } for (int i = 0; i < w->n; i++) g_free(w->f[i]); w->n = 0; g_free(w->seen); w->seen = NULL; w->error = g_strdup("Съёмка прервана"); g_idle_add(finished, w); }
+-	if (c->lfd >= 0) last_focus = c->fpos; ppp_video_free(c); ppp_isp_free(c); if (c->ifd >= 0) close(c->ifd);
++	if (c->lfd >= 0) last_focus = c->fpos; ppp_phase_free(c); /* first: nobody takes its lines while a film is being closed */ ppp_video_free(c); ppp_isp_free(c); if (c->ifd >= 0) close(c->ifd); if (c->phfd >= 0) close(c->phfd);
+ 	int t = CAPTURE; if (c->vfd >= 0) ioctl(c->vfd, VIDIOC_STREAMOFF, &t);
+ 	for (int i = 0; i < NBUF; i++) { if (c->b[i].raw) { munmap(c->b[i].raw, c->b[i].len); g_free(c->b[i].map); } else if (c->b[i].map) munmap(c->b[i].map, c->b[i].len); if (c->b[i].fd >= 0) close(c->b[i].fd); }
+ 	if (c->plain) ppp_set_ctrl(c->sfd, PPP_PIXEL_FILTER, 1);
+diff --git a/src/phase.c b/src/phase.c
+new file mode 100644
+index 0000000..5cc8305
+--- /dev/null
++++ b/src/phase.c
+@@ -0,0 +1,63 @@
++/* Phase statistics of the IMX519 in its film modes: the sensor itself compares the two halves of the lens in a grid of 16x12 cells
++ * and sends one short line beside every picture. It comes through the second line of the same VFE (camera-kernel/0004, 0010, 0011). */
++#include "camera-private.h"
++#include <errno.h>
++#include <fcntl.h>
++#include <math.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <unistd.h>
++#define CAPTURE V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE
++enum { NP = 4, CX = 16, CY = 12, BYTES = (2 + CX * CY) * 5 };
++/* Lens steps for one unit of phase: from 100 to 600 the median went from -98 to +130 */
++#define STEPS_A_UNIT 2.2f
++struct Phase { int fd; guint8 *map[NP]; size_t len[NP]; int phase[CX * CY], sure[CX * CY]; gboolean any; };
++
++/* {confidence, phase} of every cell; a cell without a measurement has confidence 0. FALSE: not statistics */
++gboolean ppp_phase_parse(const guint8 *d, int *phase, int *sure)
++{
++	if (d[5] != 0x55 || d[6] != 0x55 || d[7] != 0x55 || d[8] != 0x55) return FALSE;
++	for (int n = 0; n < CX * CY; n++) {
++		const guint8 *e = d + (n + 2) * 5; const gboolean none = (e[0] == 0x55 && e[1] == 0x55 && e[2] == 0x55 && e[3] == 0x55) || (!e[0] && e[1] == 0x10 && !e[2] && e[3] == 0xff);
++		sure[n] = none ? 0 : e[0] << 3 | e[1] >> 5; phase[n] = none ? 0 : ((e[1] & 15) - (e[1] & 16)) * 64 + (e[2] >> 2);
++	}
++	return TRUE;
++}
++static int take(Phase *p, gboolean queue, int i)
++{
++	struct v4l2_plane l = { 0 }; struct v4l2_buffer b = { .index = MAX(i, 0), .type = CAPTURE, .memory = V4L2_MEMORY_MMAP, .length = 1, .m.planes = &l };
++	if (ioctl(p->fd, queue ? VIDIOC_QBUF : VIDIOC_DQBUF, &b)) return -1; return b.flags & V4L2_BUF_FLAG_ERROR && !queue ? b.index | 256 : (int) b.index;
++}
++void ppp_phase_free(PppCamera *c)
++{
++	Phase *p = c->phase; if (!p) return; c->phase = NULL; int t = CAPTURE; ioctl(p->fd, VIDIOC_STREAMOFF, &t);
++	for (int i = 0; i < NP; i++) if (p->map[i]) munmap(p->map[i], p->len[i]); close(p->fd); g_free(p);
++}
++/* after the picture has begun: a kernel without 0010 would mix the two up otherwise */
++void ppp_phase_start(PppCamera *c, int fd)
++{
++	Phase *p = c->phase = g_new0(Phase, 1); const char *step = "format"; p->fd = fd; fcntl(fd, F_SETFL, O_NONBLOCK);
++	struct v4l2_format f = { .type = CAPTURE }; f.fmt.pix_mp.width = c->rw; f.fmt.pix_mp.height = c->rh; f.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_Y10P; f.fmt.pix_mp.num_planes = 1; if (ioctl(fd, VIDIOC_S_FMT, &f) || f.fmt.pix_mp.pixelformat != V4L2_PIX_FMT_Y10P) goto bad;
++	step = "buffers"; struct v4l2_requestbuffers r = { .count = NP, .type = CAPTURE, .memory = V4L2_MEMORY_MMAP }; if (ioctl(fd, VIDIOC_REQBUFS, &r) || r.count < NP) goto bad;
++	for (int i = 0; i < NP; i++) {
++		struct v4l2_plane l = { 0 }; struct v4l2_buffer b = { .index = i, .type = CAPTURE, .memory = V4L2_MEMORY_MMAP, .length = 1, .m.planes = &l }; if (ioctl(fd, VIDIOC_QUERYBUF, &b) || l.length < BYTES) goto bad;
++		p->len[i] = l.length; p->map[i] = mmap(NULL, l.length, PROT_READ, MAP_SHARED, fd, l.m.mem_offset); if (p->map[i] == MAP_FAILED) { p->map[i] = NULL; goto bad; } if (take(p, TRUE, i) < 0) goto bad;
++	}
++	step = "start"; int t = CAPTURE; if (ioctl(fd, VIDIOC_STREAMON, &t)) goto bad; g_message("focus by the phase statistics of the sensor"); return;
++bad:	g_message("no phase statistics: %s: %s", step, g_strerror(errno)); ppp_phase_free(c);
++}
++static int by_value(const void *a, const void *b) { return ((const int *) a)[0] - ((const int *) b)[0]; }
++/* The weighted median of the cells around (x, y), 0-1 of the picture: in units of the pixels that phase_in() gives, so that the same
++ * loop follows both. conf: how well the cells agree. */
++gboolean ppp_phase_at(PppCamera *c, float x, float y, float *shift, float *conf)
++{
++	Phase *p = c->phase; int i; while ((i = take(p, FALSE, 0)) >= 0) { if (!(i & 256)) p->any = ppp_phase_parse(p->map[i], p->phase, p->sure); take(p, TRUE, i & 255); }
++	*shift = *conf = 0; if (!p->any) return FALSE;
++	int v[25][2], n = 0, all = 0; const int cx = CLAMP((int) (x * CX), 0, CX - 1), cy = CLAMP((int) (y * CY), 0, CY - 1);
++	for (int j = MAX(cy - 2, 0); j <= MIN(cy + 2, CY - 1); j++) for (int k = MAX(cx - 2, 0); k <= MIN(cx + 2, CX - 1); k++) if (p->sure[j * CX + k] > 0) { v[n][0] = p->phase[j * CX + k]; all += v[n++][1] = p->sure[j * CX + k]; }
++	if (n < 4) return FALSE;
++	qsort(v, n, sizeof *v, by_value); int k = 0, a = v[0][1]; while (2 * a < all) a += v[++k][1];
++	float off = 0; for (int j = 0; j < n; j++) off += v[j][1] * MIN(abs(v[j][0] - v[k][0]), 100); off /= all; /* mean distance from the median */
++	*shift = v[k][0] * STEPS_A_UNIT / PD_STEP; *conf = 1 / (1 + off / 12); return TRUE;
++}
+diff --git a/tools/phase.c b/tools/phase.c
+new file mode 100644
+index 0000000..6fe09fa
+--- /dev/null
++++ b/tools/phase.c
+@@ -0,0 +1,9 @@
++/* gcc -Isrc tools/phase.c src/phase.c $(pkg-config --cflags --libs gio-2.0 epoxy egl) -lm; checks the cells of the phase statistics */
++#include "camera-private.h"
++int main(void)
++{
++	static guint8 d[194 * 5]; int p[192], s[192]; g_assert(!ppp_phase_parse(d, p, s));
++	memset(d, 0x55, sizeof d); d[0] = 1; d[1] = 0x15; const guint8 a[4] = { 0x20, 0x41, 0x80, 0 } /* sure 258, +96 */, b[4] = { 0x01, 0x1f, 0x04, 0 } /* sure 8, -63 */, no[4] = { 0, 0x10, 0, 0xff };
++	memcpy(d + 10, a, 4); memcpy(d + 15, b, 4); memcpy(d + 20, no, 4); g_assert(ppp_phase_parse(d, p, s));
++	g_assert(p[0] == 96 && s[0] == 258); g_assert(p[1] == -63 && s[1] == 8); g_assert(!s[2] && !s[3]); puts("ok"); return 0;
++}
+-- 
+2.50.1
+

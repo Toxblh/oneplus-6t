@@ -1,5 +1,5 @@
 From: Anton Palgunov <toxblh@gmail.com>
-Date: Wed, 23 Dec 2026 23:45:52 +0000
+Date: Thu, 24 Dec 2026 00:12:02 +0000
 Subject: [PATCH] media: qcom: camss: vfe-17x: fix two RDI lines of one VFE
 
 RDI n of VFE 170 is wired to write master n, but the first free one was
@@ -7,19 +7,39 @@ taken. When RDI1 started before RDI0 it got write master 0 and the image, and
 RDI0 got nothing. Use vfe_get_output_v2(), which knows that.
 
 Stopping an RDI line reset the whole VFE and with it the other RDI line. This
-was avoided only next to a PIX line, avoid it always.
+was avoided only next to a PIX line, avoid it always. The gentle stop did not
+wait long enough: the end of the last frame is reported after the register
+update, when the buffers were already returned and could be freed. Wait for two
+updates, the first may be an older request, and for the end of the frame.
+
+The end of a frame during a stop, with no buffer pending, also took the count
+of active buffers to -1. After the next start vfe_queue_buffer_v2() put a
+buffer over another one, which was lost ("stop_streaming operation is leaving
+buffer in active state"). Leave the accounting alone once a stop has begun.
 
 Two nodes stopping at once could both take the other one for running and leave
 the CSID, the CSIPHY and the sensor started. The next start warned in
 call_s_stream() and received no frames. Serialise start and stop.
 
+A failed stop kept the buffers and left the sensor running, a failed start left
+the VFE line enabled. Clean up in both.
+
 Signed-off-by: Anton Palgunov <toxblh@gmail.com>
 ---
 diff --git a/drivers/media/platform/qcom/camss/camss-vfe-17x.c b/drivers/media/platform/qcom/camss/camss-vfe-17x.c
-index 795ef4e..0f21f66 100644
+index 795ef4e..a6605bf 100644
 --- a/drivers/media/platform/qcom/camss/camss-vfe-17x.c
 +++ b/drivers/media/platform/qcom/camss/camss-vfe-17x.c
-@@ -977,8 +977,8 @@ static void vfe_pix_quiesce(struct vfe_device *vfe)
+@@ -241,6 +241,8 @@
+ #define VFE_PIX_COMP_GRP			0
+ #define VFE_PIX_MAX_SIZE			4096
+ #define VFE_PIX_STOP_TIMEOUT_MS			500
++/* ponytail: a frame longer than this may be written after the stop */
++#define VFE_LINE_STOP_TIMEOUT_MS		1000
+ #define VFE_PIX_ERR_LIMIT			20
+ #define VFE_PIX_RECYCLE				3
+ 
+@@ -977,8 +979,14 @@ static void vfe_pix_quiesce(struct vfe_device *vfe)
   * vfe_disable_170 - Disable streaming on VFE line
   * @line: VFE line
   *
@@ -27,10 +47,25 @@ index 795ef4e..0f21f66 100644
 - * together stop only the requested one.
 + * vfe_disable() resets the whole VFE. While other lines work stop only the
 + * requested one.
++ *
++ * The buffers may be freed right after this, so wait until the last frame is
++ * written. The write master goes off with a register update, at the start of a
++ * frame. The end of the previous frame is reported around that moment, up to
++ * 1.2 ms after its last line. The first update to be reported may be an older
++ * one, requested by vfe_queue_buffer_v2(), so an RDI line waits for two.
   *
   * Return 0 on success or a negative error code otherwise
   */
-@@ -997,8 +997,7 @@ static int vfe_disable_170(struct vfe_line *line)
+@@ -987,7 +995,7 @@ static int vfe_disable_170(struct vfe_line *line)
+ 	struct vfe_device *vfe = to_vfe(line);
+ 	struct vfe_output *output = &line->output;
+ 	unsigned long flags;
+-	unsigned int i;
++	unsigned int i, updates;
+ 	bool shared;
+ 
+ 	if (!vfe->pix)
+@@ -997,27 +1005,36 @@ static int vfe_disable_170(struct vfe_line *line)
  		vfe_pix_quiesce(vfe);
  
  	mutex_lock(&vfe->stream_lock);
@@ -40,7 +75,44 @@ index 795ef4e..0f21f66 100644
  	mutex_unlock(&vfe->stream_lock);
  
  	if (!shared)
-@@ -1462,45 +1461,6 @@ static int vfe_halt(struct vfe_device *vfe)
+ 		return vfe_disable(line);
+ 
+ 	spin_lock_irqsave(&vfe->output_lock, flags);
++	output->state = VFE_OUTPUT_STOPPING;
+ 	for (i = 0; i < output->wm_num; i++)
+ 		vfe_wm_stop(vfe, output->wm_idx[i]);
+ 	output->gen2.active_num = 0;
+-	reinit_completion(&output->reg_update);
+-	output->wait_reg_update = 1;
+-	vfe_reg_update(vfe, line->id);
+ 	spin_unlock_irqrestore(&vfe->output_lock, flags);
+ 
+-	/* the write masters are off when the next frame starts */
+-	if (!wait_for_completion_timeout(&output->reg_update,
+-					 msecs_to_jiffies(VFE_HALT_TIMEOUT_MS)))
+-		dev_warn(vfe->camss->dev, "VFE%d line %d: reg update timeout\n",
+-			 vfe->id, line->id);
++	/* vfe_pix_quiesce() has already waited for the end of a frame */
++	updates = line->id == VFE_LINE_PIX ? 1 : 2;
++	for (i = 0; i < updates; i++) {
++		spin_lock_irqsave(&vfe->output_lock, flags);
++		reinit_completion(&output->reg_update);
++		output->wait_reg_update = 1;
++		vfe_reg_update(vfe, line->id);
++		spin_unlock_irqrestore(&vfe->output_lock, flags);
++
++		if (!wait_for_completion_timeout(&output->reg_update,
++						 msecs_to_jiffies(VFE_LINE_STOP_TIMEOUT_MS))) {
++			dev_warn(vfe->camss->dev, "VFE%d line %d: reg update timeout\n",
++				 vfe->id, line->id);
++			break;
++		}
++	}
++	usleep_range(5000, 6000);
+ 
+ 	vfe_put_output(line);
+ 
+@@ -1462,45 +1479,6 @@ static int vfe_halt(struct vfe_device *vfe)
  	return 0;
  }
  
@@ -86,7 +158,7 @@ index 795ef4e..0f21f66 100644
  /*
   * vfe_enable - Enable streaming on VFE line
   * @line: VFE line
-@@ -1529,7 +1489,8 @@ static int vfe_enable(struct vfe_line *line)
+@@ -1529,7 +1507,8 @@ static int vfe_enable(struct vfe_line *line)
  
  	mutex_unlock(&vfe->stream_lock);
  
@@ -96,20 +168,118 @@ index 795ef4e..0f21f66 100644
  	if (ret < 0)
  		goto error_get_output;
  
+@@ -1610,6 +1589,10 @@ static void vfe_isr_wm_done(struct vfe_device *vfe, u8 wm)
+ 	}
+ 	output = &vfe->line[vfe->wm_output_map[wm]].output;
+ 
++	/* the last frame of a line being stopped, flush_buffers() returns it */
++	if (output->state != VFE_OUTPUT_ON)
++		goto out_unlock;
++
+ 	ready_buf = output->buf[0];
+ 	if (!ready_buf) {
+ 		dev_err_ratelimited(vfe->camss->dev,
+diff --git a/drivers/media/platform/qcom/camss/camss-vfe.c b/drivers/media/platform/qcom/camss/camss-vfe.c
+index 83ddc02..b5b4a82 100644
+--- a/drivers/media/platform/qcom/camss/camss-vfe.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe.c
+@@ -491,6 +491,10 @@ void vfe_buf_done(struct vfe_device *vfe, int wm)
+ 	}
+ 	output = &vfe->line[vfe->wm_output_map[wm]].output;
+ 
++	/* the last frame of a line being stopped, flush_buffers() returns it */
++	if (output->state != VFE_OUTPUT_ON)
++		goto out_unlock;
++
+ 	ready_buf = output->buf[0];
+ 	if (!ready_buf) {
+ 		dev_err_ratelimited(vfe->camss->dev,
+@@ -841,6 +845,7 @@ static int vfe_disable_output(struct vfe_line *line)
+ 	unsigned int i;
+ 
+ 	spin_lock_irqsave(&vfe->output_lock, flags);
++	output->state = VFE_OUTPUT_STOPPING;
+ 	for (i = 0; i < output->wm_num; i++)
+ 		vfe->res->hw_ops->vfe_wm_stop(vfe, output->wm_idx[i]);
+ 	output->gen2.active_num = 0;
+@@ -860,9 +865,8 @@ int vfe_disable(struct vfe_line *line)
+ 	struct vfe_device *vfe = to_vfe(line);
+ 	int ret;
+ 
++	/* the line is given up also when the reset fails */
+ 	ret = vfe_disable_output(line);
+-	if (ret)
+-		goto error;
+ 
+ 	vfe_put_output(line);
+ 
+@@ -872,7 +876,6 @@ int vfe_disable(struct vfe_line *line)
+ 
+ 	mutex_unlock(&vfe->stream_lock);
+ 
+-error:
+ 	return ret;
+ }
+ 
 diff --git a/drivers/media/platform/qcom/camss/camss-video.c b/drivers/media/platform/qcom/camss/camss-video.c
-index 81a8366..f5238ab 100644
+index 81a8366..6a85cc6 100644
 --- a/drivers/media/platform/qcom/camss/camss-video.c
 +++ b/drivers/media/platform/qcom/camss/camss-video.c
-@@ -240,7 +240,7 @@ static int video_prepare_streaming(struct vb2_queue *q)
+@@ -240,7 +240,40 @@ static int video_prepare_streaming(struct vb2_queue *q)
  	return ret;
  }
  
 -static int video_start_streaming(struct vb2_queue *q, unsigned int count)
++/* Stop the subdevs from the VFE line on, up to but not including @end */
++static void video_stop_subdevs(struct camss_video *video, bool shared,
++			       struct v4l2_subdev *end)
++{
++	struct media_entity *entity = &video->vdev.entity;
++	struct v4l2_subdev *subdev;
++	struct media_pad *pad;
++	int ret;
++
++	while (1) {
++		pad = &entity->pads[0];
++		if (!(pad->flags & MEDIA_PAD_FL_SINK))
++			break;
++
++		pad = media_pad_remote_pad_first(pad);
++		if (!pad || !is_media_entity_v4l2_subdev(pad->entity))
++			break;
++
++		entity = pad->entity;
++		subdev = media_entity_to_v4l2_subdev(entity);
++		if (subdev == end)
++			break;
++
++		ret = v4l2_subdev_call(subdev, video, s_stream, 0);
++		/* go on: vb2 needs its buffers and the sensor must not run */
++		if (ret && ret != -ENOIOCTLCMD)
++			dev_err(video->camss->dev, "Video pipeline stop failed: %d\n", ret);
++
++		if (shared)
++			break;
++	}
++}
++
 +static int __video_start_streaming(struct vb2_queue *q)
  {
  	struct camss_video *video = vb2_get_drv_priv(q);
  	struct video_device *vdev = &video->vdev;
-@@ -298,6 +298,20 @@ flush_buffers:
+@@ -280,8 +313,10 @@ static int video_start_streaming(struct vb2_queue *q, unsigned int count)
+ 		subdev = media_entity_to_v4l2_subdev(entity);
+ 
+ 		ret = v4l2_subdev_call(subdev, video, s_stream, 1);
+-		if (ret < 0 && ret != -ENOIOCTLCMD)
++		if (ret < 0 && ret != -ENOIOCTLCMD) {
++			video_stop_subdevs(video, shared, subdev);
+ 			goto error;
++		}
+ 
+ 		if (shared)
+ 			break;
+@@ -298,15 +333,27 @@ flush_buffers:
  	return ret;
  }
  
@@ -130,15 +300,48 @@ index 81a8366..f5238ab 100644
  static void video_stop_streaming(struct vb2_queue *q)
  {
  	struct camss_video *video = vb2_get_drv_priv(q);
-@@ -308,6 +322,8 @@ static void video_stop_streaming(struct vb2_queue *q)
+ 	struct video_device *vdev = &video->vdev;
+-	struct media_entity *entity;
+-	struct media_pad *pad;
+-	struct v4l2_subdev *subdev;
  	bool shared;
- 	int ret;
- 
-+	guard(mutex)(&video->camss->stream_lock);
+-	int ret;
 +
++	guard(mutex)(&video->camss->stream_lock);
+ 
  	/*
  	 * CSID, CSIPHY and the sensor may still run for another video node of
- 	 * the same pipeline. Then only the VFE line of this node is switched.
+@@ -314,29 +361,7 @@ static void video_stop_streaming(struct vb2_queue *q)
+ 	 */
+ 	shared = video_device_pipeline(vdev)->start_count > 1;
+ 
+-	entity = &vdev->entity;
+-	while (1) {
+-		pad = &entity->pads[0];
+-		if (!(pad->flags & MEDIA_PAD_FL_SINK))
+-			break;
+-
+-		pad = media_pad_remote_pad_first(pad);
+-		if (!pad || !is_media_entity_v4l2_subdev(pad->entity))
+-			break;
+-
+-		entity = pad->entity;
+-		subdev = media_entity_to_v4l2_subdev(entity);
+-
+-		ret = v4l2_subdev_call(subdev, video, s_stream, 0);
+-
+-		if (ret) {
+-			dev_err(video->camss->dev, "Video pipeline stop failed: %d\n", ret);
+-			return;
+-		}
+-
+-		if (shared)
+-			break;
+-	}
++	video_stop_subdevs(video, shared, NULL);
+ 
+ 	video_device_pipeline_stop(vdev);
+ 
 diff --git a/drivers/media/platform/qcom/camss/camss.c b/drivers/media/platform/qcom/camss/camss.c
 index 721141b..64aa852 100644
 --- a/drivers/media/platform/qcom/camss/camss.c
