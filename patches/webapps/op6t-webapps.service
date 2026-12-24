@@ -1,0 +1,12 @@
+[Unit]
+Description=Web apps: push messages while no window is open
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/local/bin/op6t-webapps host
+Restart=on-failure
+RestartSec=20
+
+[Install]
+WantedBy=graphical-session.target

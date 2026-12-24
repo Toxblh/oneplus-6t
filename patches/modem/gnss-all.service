@@ -1,5 +1,5 @@
 [Unit]
-Description=All GNSS constellations in the modem's NMEA (OnePlus 6T)
+Description=All GNSS constellations in NMEA, and hints for a faster first fix (OnePlus 6T)
 After=ModemManager.service
 
 [Service]
@@ -7,6 +7,9 @@ ExecStart=/usr/bin/python3 /usr/local/lib/gnss-all.py
 # the QMI LOC service answers only once the modem is up
 Restart=always
 RestartSec=10
+# orbits and the last satellite fix, for root only
+StateDirectory=gnss-assist
+StateDirectoryMode=0700
 
 [Install]
 WantedBy=multi-user.target

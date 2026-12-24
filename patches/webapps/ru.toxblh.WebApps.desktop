@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Web Apps
+Name[ru]=Веб-приложения
+Comment[ru]=Приложение из ссылки на сайт
+Exec=/usr/local/bin/op6t-webapps
+Icon=web-browser
+Categories=Network;
+X-Purism-FormFactor=Workstation;Mobile;

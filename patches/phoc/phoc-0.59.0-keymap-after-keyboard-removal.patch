@@ -1,0 +1,21 @@
+diff --git a/src/seat.c b/src/seat.c
+index c0e2ac1..d9deb36 100644
+--- a/src/seat.c
++++ b/src/seat.c
+@@ -796,6 +796,16 @@ on_keyboard_destroy (PhocSeat *self, PhocKeyboard *keyboard)
+ 
+   self->keyboards = g_slist_remove (self->keyboards, keyboard);
+   g_object_unref (keyboard);
++
++  /* Without a current keyboard clients get `enter` and `modifiers` but no
++   * `keymap`, Chromium crashes on that. Fall back to one that is left. */
++  if (self->keyboards) {
++    PhocInputDevice *next = PHOC_INPUT_DEVICE (self->keyboards->data);
++
++    wlr_seat_set_keyboard (self->seat,
++                           wlr_keyboard_from_input_device (phoc_input_device_get_device (next)));
++  }
++
+   seat_update_capabilities (self);
+ }
+ 

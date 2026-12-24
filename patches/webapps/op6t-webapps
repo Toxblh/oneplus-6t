@@ -1,0 +1,329 @@
+#!/usr/bin/python3
+"""Web apps from a link: Chromium windows that tell sites they are an iPhone, one background process for push.
+op6t-webapps            the window
+op6t-webapps add URL [NAME] | remove ID | list | run ID | host | test"""
+import html.parser, json, os, re, shutil, subprocess, sys, time, urllib.parse, urllib.request
+import gi
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import GdkPixbuf, Gio, GLib
+
+UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) "
+      "Version/26.0 Mobile/15E148 Safari/604.1")
+DATA = os.path.join(GLib.get_user_data_dir(), "op6t-webapps")
+PROFILE, ICONS, EXT = (os.path.join(DATA, d) for d in ("chromium", "icons", "ios"))
+APPS = os.path.join(GLib.get_user_data_dir(), "applications")
+IOS = os.path.join(os.path.dirname(os.path.realpath(__file__)), "../share/op6t-webapps/ios")
+PREFIX, UNIT, MAX = "webapp-", "op6t-webapps.service", 4 << 20
+GROUP = "Desktop Entry"
+
+
+def tidy(url):
+    url = url.strip()
+    if not re.match(r"[a-z][a-z0-9+.-]*:", url, re.I) or re.match(r"[^/:]+:\d", url):
+        url = "https://" + url
+    p = urllib.parse.urlsplit(url)
+    if p.scheme not in ("http", "https") or not p.hostname or "." not in p.hostname or re.search(r"\s", url):
+        raise ValueError("Это не ссылка на сайт")
+    return urllib.parse.urlunsplit((p.scheme, p.netloc, p.path or "/", p.query, p.fragment))
+
+
+def ident(url):
+    p = urllib.parse.urlsplit(url)
+    return re.sub(r"[^a-z0-9]+", "-", (p.hostname.removeprefix("www.") + p.path).lower()).strip("-")[:80]
+
+
+def wm_class(url):
+    """app_id Chromium gives a window opened with --app"""
+    p = urllib.parse.urlsplit(url)
+    return "chrome-" + re.sub(r"[^A-Za-z0-9.-]", "_", p.hostname + "_" + p.path) + "-Default"
+
+
+class Head(html.parser.HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.links, self.meta, self.title, self.open = [], {}, "", False
+
+    def handle_starttag(self, tag, attrs):
+        a = {k: v or "" for k, v in attrs}
+        if tag == "link":
+            self.links.append((a.get("rel", "").lower(), a.get("href", ""), a.get("sizes", "")))
+        elif tag == "meta":
+            self.meta[(a.get("property") or a.get("name", "")).lower()] = a.get("content", "")
+        self.open = tag == "title"
+
+    def handle_data(self, text):
+        if self.open:
+            self.title += text
+
+
+def fetch(url):
+    if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
+        raise ValueError(url)
+    r = urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Language": "en,ru"}), timeout=10)
+    with r:
+        return r.read(MAX), r.url
+
+
+def size(s):
+    return max([int(x) for x in re.findall(r"(\d+)x\d+", s, re.I)] or [0])
+
+
+def look(url):
+    """(name, icon links, best first) as the site itself gives them"""
+    head, icons, name = Head(), [], ""
+    try:
+        body, base = fetch(url)
+        head.feed(body.decode("utf-8", "replace"))
+    except (OSError, ValueError):
+        base = url
+    for rel, href, sizes in head.links:
+        if "mask-icon" in rel or not href:
+            continue
+        if rel == "manifest":
+            try:
+                text, at = fetch(urllib.parse.urljoin(base, href))
+                m = json.loads(text)
+                name = m.get("short_name") or m.get("name") or ""
+                icons += [(size(i.get("sizes", "")) + ("maskable" not in i.get("purpose", "")), urllib.parse.urljoin(at, i["src"]))
+                          for i in m.get("icons", []) if i.get("src")]
+            except (OSError, ValueError, AttributeError):
+                pass
+        elif "apple-touch-icon" in rel:
+            icons.append((size(sizes) or 180, urllib.parse.urljoin(base, href)))
+        elif "icon" in rel.split():
+            icons.append((size(sizes) or 16, urllib.parse.urljoin(base, href)))
+    icons.sort(key=lambda i: -i[0])
+    host = urllib.parse.urlsplit(url).hostname.removeprefix("www.")
+    plain = host.split(".")[0].capitalize()
+    title = head.title.strip()
+    name = (name or head.meta.get("apple-mobile-web-app-title") or head.meta.get("og:site_name")
+            or (title if 0 < len(title) <= 20 else plain))
+    return " ".join(name.split()), [i for _, i in icons] + [urllib.parse.urljoin(url, p) for p in ("/apple-touch-icon.png", "/favicon.ico")]
+
+
+def save_icon(id, name, links):
+    os.makedirs(ICONS, exist_ok=True)
+    for link in links:
+        try:
+            loader = GdkPixbuf.PixbufLoader()
+            try:
+                loader.write(fetch(link)[0])
+            finally:
+                loader.close()
+            p = loader.get_pixbuf()
+            k = 192 / max(p.get_width(), p.get_height())
+            p = p.scale_simple(max(1, round(p.get_width() * k)), max(1, round(p.get_height() * k)), GdkPixbuf.InterpType.BILINEAR)
+            path = os.path.join(ICONS, id + ".png")
+            p.savev(path, "png", [], [])
+            return path
+        except (OSError, ValueError, GLib.Error, AttributeError):
+            continue
+    path = os.path.join(ICONS, id + ".svg")
+    with open(path, "w") as f:
+        f.write('<svg xmlns="http://www.w3.org/2000/svg" width="192" height="192"><rect width="192" height="192" rx="42" fill="#3584e4"/>'
+                '<text x="96" y="132" font-size="104" font-family="sans-serif" font-weight="bold" text-anchor="middle" fill="#fff">'
+                f'{GLib.markup_escape_text(name[:1].upper())}</text></svg>')
+    return path
+
+
+def desktop(id):
+    if not re.fullmatch(r"[a-z0-9-]+", id):
+        raise ValueError("Нет такого приложения")
+    return os.path.join(APPS, PREFIX + id + ".desktop")
+
+
+def apps():
+    out = []
+    for f in sorted(os.listdir(APPS)) if os.path.isdir(APPS) else []:
+        if f.startswith(PREFIX) and f.endswith(".desktop"):
+            k = GLib.KeyFile()
+            k.load_from_file(os.path.join(APPS, f), GLib.KeyFileFlags.NONE)
+            out.append((f[len(PREFIX):-8], k.get_string(GROUP, "Name"), k.get_string(GROUP, "X-WebApp-URL"), k.get_string(GROUP, "Icon")))
+    return out
+
+
+def systemctl(*a):
+    subprocess.run(["systemctl", "--user", "--quiet", *a], check=False)
+
+
+def add(url, name=None):
+    url = tidy(url)
+    found, icons = look(url)
+    name, id = " ".join((name or found).split()), ident(url)
+    k = GLib.KeyFile()
+    for key, v in (("Type", "Application"), ("Name", name), ("Exec", f"{os.path.realpath(__file__)} run {id}"), ("Icon", save_icon(id, name, icons)),
+                   ("StartupWMClass", wm_class(url)), ("Categories", "Network;"), ("X-Purism-FormFactor", "Workstation;Mobile;"),
+                   ("X-WebApp-URL", url)):
+        k.set_string(GROUP, key, v)
+    os.makedirs(APPS, exist_ok=True)
+    k.save_to_file(desktop(id))
+    systemctl("--no-block", "enable", "--now", UNIT)
+    return id, name
+
+
+def remove(id):
+    """The site's cookies stay in the common profile: another app may be on the same site."""
+    os.remove(desktop(id))
+    for e in ("png", "svg"):
+        if os.path.exists(p := os.path.join(ICONS, f"{id}.{e}")):
+            os.remove(p)
+    if not apps():
+        systemctl("disable", "--now", UNIT)
+
+
+def chromium(*more):
+    prefs = os.path.join(PROFILE, "Default", "Preferences")
+    if not os.path.exists(prefs):
+        os.makedirs(os.path.dirname(prefs), exist_ok=True)
+        with open(prefs, "w") as f:
+            json.dump({"translate": {"enabled": False}}, f)
+    os.execvp("chromium", ["chromium", "--ozone-platform=wayland", "--user-data-dir=" + PROFILE, "--user-agent=" + UA,
+              "--load-extension=" + EXT, "--disable-features=DisableLoadExtensionCommandLineSwitch",
+              "--overscroll-history-navigation=1", "--no-first-run", "--hide-crash-restore-bubble", *more])
+
+
+def run(id):
+    k = GLib.KeyFile()
+    k.load_from_file(desktop(id), GLib.KeyFileFlags.NONE)
+    systemctl("start", UNIT)
+    for _ in range(100):    # the background process owns the profile, this one only asks it for a window
+        if os.path.lexists(os.path.join(PROFILE, "SingletonSocket")):
+            break
+        time.sleep(.1)
+    chromium("--app=" + tidy(k.get_string(GROUP, "X-WebApp-URL")))
+
+
+def window():
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Adw", "1")
+    from gi.repository import Adw, Gdk, Gtk
+    import threading
+
+    app = Adw.Application(application_id="ru.toxblh.WebApps")
+
+    def start(_):
+        if w := app.get_active_window():
+            return w.present()
+        w = Adw.ApplicationWindow(application=app, title="Веб-приложения", default_width=400, default_height=720)
+        link = Adw.EntryRow(title="Ссылка на сайт", input_purpose=Gtk.InputPurpose.URL)
+        name = Adw.EntryRow(title="Название (можно не писать)")
+        make = Adw.ButtonRow(title="Добавить", sensitive=False)
+        make.add_css_class("suggested-action")
+        new = Adw.PreferencesGroup(description="Сайт откроется как приложение на iPhone и сможет присылать уведомления")
+        for r in (link, name, make):
+            new.add(r)
+        page, toasts = Adw.PreferencesPage(), Adw.ToastOverlay()
+        page.add(new)
+        shown = []
+
+        def fill():
+            for g in shown:
+                page.remove(g)
+            shown.clear()
+            if not (have := apps()):
+                return
+            g = Adw.PreferencesGroup(title="Установлены")
+            for id, title, url, icon in have:
+                r = Adw.ActionRow(title=GLib.markup_escape_text(title), subtitle=GLib.markup_escape_text(url), subtitle_lines=1, activatable=True)
+                r.add_prefix(Gtk.Image(gicon=Gio.FileIcon.new(Gio.File.new_for_path(icon)), pixel_size=40))
+                b = Gtk.Button(icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER, tooltip_text="Удалить")
+                b.add_css_class("flat")
+                b.connect("clicked", lambda _, id=id, title=title: ask(id, title))
+                r.add_suffix(b)
+                r.connect("activated", lambda _, id=id: subprocess.Popen([os.path.realpath(__file__), "run", id], start_new_session=True))
+                g.add(r)
+            shown.append(g)
+            page.add(g)
+
+        def ask(id, title):
+            d = Adw.AlertDialog(heading=f"Удалить «{title}»?", body="Вход на сайт сохранится: он общий для всех веб-приложений.")
+            d.add_response("no", "Отмена")
+            d.add_response("yes", "Удалить")
+            d.set_response_appearance("yes", Adw.ResponseAppearance.DESTRUCTIVE)
+            d.connect("response", lambda _, r: r == "yes" and (remove(id), fill()))
+            d.present(w)
+
+        def done(text, ok):
+            make.set_title("Добавить")
+            link.set_sensitive(True)
+            if ok:
+                link.set_text("")
+                name.set_text("")
+                fill()
+            changed()
+            toasts.add_toast(Adw.Toast(title=text, use_markup=False))
+
+        def work(url, title):
+            try:
+                r = f"«{add(url, title)[1]}» уже среди приложений", True
+            except (OSError, ValueError, GLib.Error) as e:
+                r = str(e), False
+            GLib.idle_add(done, *r)
+
+        def go(_):
+            if not make.get_sensitive():
+                return
+            make.set_sensitive(False)
+            link.set_sensitive(False)
+            make.set_title("Читаю сайт…")
+            threading.Thread(target=work, args=(link.get_text(), name.get_text().strip()), daemon=True).start()
+
+        def changed(*_):
+            try:
+                make.set_sensitive(bool(link.get_text().strip()) and bool(tidy(link.get_text())))
+            except ValueError:
+                make.set_sensitive(False)
+
+        def pasted(c, res):
+            try:
+                t = (c.read_text_finish(res) or "").strip()
+                if re.match(r"https?://\S+$", t) and not link.get_text():
+                    link.set_text(tidy(t))
+            except (GLib.Error, ValueError):
+                pass
+
+        link.connect("changed", changed)
+        make.connect("activated", go)
+        name.connect("entry-activated", go)
+        fill()
+        bar = Adw.ToolbarView(content=page)
+        bar.add_top_bar(Adw.HeaderBar())
+        toasts.set_child(bar)
+        w.set_content(toasts)
+        w.connect("notify::is-active", lambda *_: w.is_active() and Gdk.Display.get_default().get_clipboard().read_text_async(None, pasted))
+        w.present()
+
+    app.connect("activate", start)
+    return app.run()
+
+
+def test():
+    assert tidy(" amazon.co.uk ") == "https://amazon.co.uk/"
+    assert tidy("localhost.lan:8080/a") == "https://localhost.lan:8080/a"
+    for bad in ("", "file:///etc/passwd", "javascript:alert(1)", "просто текст", "https://a b.c"):
+        try:
+            tidy(bad)
+        except ValueError:
+            continue
+        raise AssertionError(bad)
+    assert ident("https://www.amazon.co.uk/") == "amazon-co-uk" and ident("https://x.org/a/B?q") == "x-org-a-b"
+    assert wm_class("https://www.amazon.co.uk/") == "chrome-www.amazon.co.uk__-Default"
+    h = Head()
+    h.feed('<title>Имя</title><link rel="apple-touch-icon" href="/a.png" sizes="180x180"><meta property="og:site_name" content="Сайт">')
+    assert (h.title, h.links, h.meta) == ("Имя", [("apple-touch-icon", "/a.png", "180x180")], {"og:site_name": "Сайт"})
+    assert size("16x16 512x512") == 512 and size("any") == 0
+    print("ok")
+
+
+if __name__ == "__main__":
+    match sys.argv[1:]:
+        case []: sys.exit(window())
+        case ["add", url, *name]: print(*add(url, " ".join(name)))
+        case ["remove", id]: remove(id)
+        case ["list"]: print(*("\t".join(a[:3]) for a in apps()), sep="\n")
+        case ["run", id]: run(id)
+        case ["host"]:
+            shutil.copytree(IOS, EXT, dirs_exist_ok=True)    # Chromium keeps its index of the rules beside them
+            chromium("--no-startup-window", "--keep-alive-for-test")
+        case ["test"]: test()
+        case _: sys.exit(__doc__)
