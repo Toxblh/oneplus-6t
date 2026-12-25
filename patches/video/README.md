@@ -14,8 +14,10 @@ HEVC 10 бит и VP9 профиль 2 (через VA-API). ЦП 11-15 % про�
 ## VA-API
 `0001-qcom-va-driver-venus-sdm845.patch` поверх nyanmisaka/libva-v4l2-qcom, коммит 38b59e5. Нужен Firefox, Chromium, mpv.
 Поставлен как `/usr/lib64/dri/msm_drv_video.so`. Декодирование H.264, HEVC, HEVC10, VP9, VP9 10 бит совпало (`test-va.sh`);
-mpv с `--hwdec=vaapi-copy` открывает venus. Браузеры не проверены. Кодирование через VA-API идёт, но битрейт не держит
-и SSIM 0,89-0,96: для записи брать V4L2 напрямую.
+mpv с `--hwdec=vaapi-copy` открывает venus. Браузеры не проверены. Кодирование через VA-API до 25.12 не держало битрейт
+(SSIM 0,89-0,96) и смазывало движение. Причина: драйвер ставил кадрам метки 1, 2, 3 мкс, а прошивка делит по ним битрейт. Исправляет
+`0002-encoder-real-timestamps.patch`. Быстрая прокрутка 906x1964, 20 Мбит/с: 3,4 → 16,7 Мбит/с, PSNR 28,7 → 47,2 дБ, QP 51 → не выше 37.
+Нужно «Лучу» и браузерам; откат на телефоне: `~/msm_drv_video.so.before-ts`.
 
     PKG_CONFIG_PATH=~/agent-video/dev/usr/lib64/pkgconfig meson setup build --prefix=/usr -Dlibdir=lib64 \
       -Dcdsp_vpp=disabled -Dvulkan_vpp=disabled -Dgpu_copy=enabled -Dv4l2_symlink=false && ninja -j4 -C build

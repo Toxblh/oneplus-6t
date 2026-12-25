@@ -1,0 +1,6 @@
+Subject: [PATCH] encoder: give frames real timestamps
+
+The timestamp was a running number, so frames were 1 us apart. The Venus firmware spreads the bitrate by the
+timestamps and left each frame next to no bits: QP 51 and smears as soon as the picture moved. A fast scroll of
+906x1964 at 20 Mbit/s: 3.4 -> 16.7 Mbit/s used, PSNR 28.7 -> 47.2 dB. Goes on top of 0001.
+---
