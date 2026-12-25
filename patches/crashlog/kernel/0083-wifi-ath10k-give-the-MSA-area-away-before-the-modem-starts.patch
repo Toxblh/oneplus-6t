@@ -1,0 +1,144 @@
+Subject: [PATCH] wifi: ath10k: give the MSA area away before the modem starts
+
+The driver changes the owner of the MSA area when the WLAN service appears, a
+second after the modem has booted. The comment there says that this very step
+crashes SDM845 with a security violation, and works around it with msleep(20).
+On OnePlus 6T about one boot in seven dies in these seconds. The one RAM dump
+we have shows a fatal MEM_NOC error 1.045 s after "remote processor 4080000.remoteproc
+is now up"; in 14 good boots this step ends 1.09-1.11 s after it. The area,
+0x8df00000-0x8dffffff, is adjacent to the memory of the modem.
+
+Do it in probe, while the modem is still off, and leave it so over a modem
+restart, like the vendor driver (icnss.c, ICNSS_MSA0_ASSIGNED). The former way
+stays as a fallback. The area is assigned as a whole, with WLAN_CE.
+
+Limitation: the area is not taken back when the driver is unbound, Wi-Fi will
+not come up after a module reload.
+---
+diff --git a/drivers/net/wireless/ath/ath10k/core.c b/drivers/net/wireless/ath/ath10k/core.c
+index 3e25059..4217503 100644
+--- a/drivers/net/wireless/ath/ath10k/core.c
++++ b/drivers/net/wireless/ath/ath10k/core.c
+@@ -53,6 +53,7 @@ module_param(skip_otp, bool, 0644);
+ module_param(fw_diag_log, bool, 0644);
+ module_param_named(frame_mode, ath10k_frame_mode, uint, 0644);
+ module_param_named(coredump_mask, ath10k_coredump_mask, ulong, 0444);
++EXPORT_SYMBOL(ath10k_coredump_mask);
+ 
+ MODULE_PARM_DESC(debug_mask, "Debugging mask");
+ MODULE_PARM_DESC(uart_print, "Uart target debugging");
+diff --git a/drivers/net/wireless/ath/ath10k/qmi.c b/drivers/net/wireless/ath/ath10k/qmi.c
+index e7f90fd..0606de5 100644
+--- a/drivers/net/wireless/ath/ath10k/qmi.c
++++ b/drivers/net/wireless/ath/ath10k/qmi.c
+@@ -19,6 +19,7 @@
+ #include <linux/string.h>
+ #include <net/sock.h>
+ 
++#include "coredump.h"
+ #include "debug.h"
+ #include "snoc.h"
+ 
+@@ -163,6 +164,10 @@ static int ath10k_qmi_msa_mem_info_send_sync_msg(struct ath10k_qmi *qmi)
+ 		goto out;
+ 	}
+ 
++	/* The whole MSA area was given away before the modem started */
++	if (qmi->msa_assigned)
++		return 0;
++
+ 	max_mapped_addr = ar->msa.paddr + ar->msa.mem_size;
+ 	qmi->nr_mem_region = resp.mem_region_info_len;
+ 	for (i = 0; i < resp.mem_region_info_len; i++) {
+@@ -839,24 +844,43 @@ static void ath10k_qmi_event_server_arrive(struct ath10k_qmi *qmi)
+ 	 * and the XPU update to prevent SDM845 from crashing due to a security
+ 	 * violation, when running MPSS.AT.4.0.c2-01184-SDM845_GEN_PACK-1.
+ 	 */
+-	msleep(20);
++	if (!qmi->msa_assigned) {
++		msleep(20);
+ 
+-	ret = ath10k_qmi_setup_msa_permissions(qmi);
+-	if (ret)
+-		return;
++		ret = ath10k_qmi_setup_msa_permissions(qmi);
++		if (ret)
++			return;
++		qmi->msa_assigned = true;
++	}
+ 
+ 	ret = ath10k_qmi_msa_ready_send_sync_msg(qmi);
+ 	if (ret)
+-		goto err_setup_msa;
++		return;
+ 
+-	ret = ath10k_qmi_cap_send_sync_msg(qmi);
+-	if (ret)
+-		goto err_setup_msa;
++	ath10k_qmi_cap_send_sync_msg(qmi);
++}
+ 
+-	return;
++/*
++ * Changing the owner of the MSA area while the modem runs is what crashes
++ * SDM845, and the area is next to the memory of the modem. The driver is
++ * probed before the modem is started: give the area away here.
++ */
++static void ath10k_qmi_assign_msa_early(struct ath10k_qmi *qmi)
++{
++	struct ath10k *ar = qmi->ar;
++
++	if (qmi->msa_fixed_perm)
++		return;
+ 
+-err_setup_msa:
+-	ath10k_qmi_remove_msa_permission(qmi);
++	qmi->mem_region[0].addr = ar->msa.paddr;
++	qmi->mem_region[0].size = ar->msa.mem_size;
++	qmi->mem_region[0].secure = false;
++	qmi->nr_mem_region = 1;
++
++	if (ath10k_qmi_setup_msa_permissions(qmi))
++		qmi->nr_mem_region = 0;
++	else
++		qmi->msa_assigned = true;
+ }
+ 
+ static int ath10k_qmi_fetch_board_file(struct ath10k_qmi *qmi)
+@@ -905,7 +929,14 @@ static void ath10k_qmi_event_server_exit(struct ath10k_qmi *qmi)
+ 	struct ath10k *ar = qmi->ar;
+ 	struct ath10k_snoc *ar_snoc = ath10k_snoc_priv(ar);
+ 
+-	ath10k_qmi_remove_msa_permission(qmi);
++	/*
++	 * Leave the MSA area to the modem and WLAN, as the vendor driver does.
++	 * Only an MSA region dump, off by default, needs it back.
++	 */
++	if (test_bit(ATH10K_FW_CRASH_DUMP_RAM_DATA, &ath10k_coredump_mask)) {
++		ath10k_qmi_remove_msa_permission(qmi);
++		qmi->msa_assigned = false;
++	}
+ 	ath10k_core_free_board_files(ar);
+ 	if (!test_bit(ATH10K_SNOC_FLAG_UNREGISTERING, &ar_snoc->flags) &&
+ 	    !test_bit(ATH10K_SNOC_FLAG_MODEM_STOPPED, &ar_snoc->flags))
+@@ -1112,6 +1143,8 @@ int ath10k_qmi_init(struct ath10k *ar, u32 msa_size)
+ 	spin_lock_init(&qmi->event_lock);
+ 	INIT_WORK(&qmi->event_work, ath10k_qmi_driver_event_work);
+ 
++	ath10k_qmi_assign_msa_early(qmi);
++
+ 	ret = qmi_add_lookup(&qmi->qmi_hdl, WLFW_SERVICE_ID_V01,
+ 			     WLFW_SERVICE_VERS_V01, 0);
+ 	if (ret)
+diff --git a/drivers/net/wireless/ath/ath10k/qmi.h b/drivers/net/wireless/ath/ath10k/qmi.h
+index 0816eb4..8a06121 100644
+--- a/drivers/net/wireless/ath/ath10k/qmi.h
++++ b/drivers/net/wireless/ath/ath10k/qmi.h
+@@ -107,6 +107,7 @@ struct ath10k_qmi {
+ 	char fw_build_timestamp[MAX_TIMESTAMP_LEN + 1];
+ 	struct ath10k_qmi_cal_data cal_data[MAX_NUM_CAL_V01];
+ 	bool msa_fixed_perm;
++	bool msa_assigned;
+ 	bool no_msa_ready_indicator;
+ 	enum ath10k_qmi_state state;
+ };

@@ -82,6 +82,14 @@ for d, _, fs in os.walk(root + "/var/log/op6t-crash"):
         assert "12.345678" in t or "dmesg" not in f
 assert "паника ядра" not in go()
 
+# консоль из ramoops: паника после зависшего ядра; без паники, но тёплый сброс: сторож; чистая консоль штатному не мешает
+o = case([at("10:00:00", "x")], {"console-ramoops-0": "[1] Watchdog detected hard LOCKUP on cpu 2\n[1] Kernel panic - not syncing: Hard LOCKUP\n"},
+         {0x8C7: 0x80, 0x8C5: 2, 0x8C2: 2})[1]()
+assert "застрял" in o and "Hard LOCKUP" in o and "целиком" not in o, o
+o = case([at("10:00:00", "x")], {"console-ramoops-0": "[1] ok\n"}, {0x8C7: 0x80, 0x8C5: 2, 0x8C2: 2})[1]()
+assert "аппаратного сторожа" in o and "не записана" not in o, o
+assert "штатно" in case([at("09:00:00", "systemd-journald[1]: Journal stopped")], {"console-ramoops-0": "[1] ok\n"})[1]()
+
 # дампы: 0600, не больше трёх, ядру сказано освободить
 root, go = case([])
 dev = root + "/sys/class/devcoredump/devcd1"

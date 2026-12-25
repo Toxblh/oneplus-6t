@@ -144,9 +144,9 @@ def modem_crashes(log):
 
 
 def verdict(log, dumps):
-    """log: хвост журнала прошлой загрузки, dumps: тексты dmesg-* из pstore."""
+    """log: хвост журнала прошлой загрузки, dumps: тексты dmesg-* и console-* из pstore."""
     tail = log.splitlines()[-400:]
-    if not dumps and re.search(r"Journal stopped|Reached target System (Reboot|Power Off)",
+    if "Kernel panic" not in dumps and re.search(r"Journal stopped|Reached target System (Reboot|Power Off)",
                                "\n".join(tail[-60:])):
         return "штатно", []
     found = []
@@ -172,7 +172,9 @@ def report():
              for f in glob.glob(d + "/**", recursive=True) if os.path.isfile(f)}
     seen = read(seen_file).splitlines()
     fresh = sorted(f for f, key in files.items() if key not in seen)
-    state, why = verdict(log, "\n".join(read(f) for f in fresh if "dmesg" in f))
+    state, why = verdict(log, "\n".join(read(f) for f in fresh if "dmesg" in f or "console" in f))
+    if state != "штатно" and reg(0x8C2) and "Kernel panic" not in "".join(map(read, fresh)):
+        why = [w for w in why if "не записана" not in w] + ["похоже на аппаратного сторожа: система встала целиком, без паники"]
     last = next((x for x in reversed(log.splitlines()) if x), "журнала нет")
     lines = ["Прошлая загрузка: " + state, "Последняя запись журнала: " + redact(last)[:200]]
     lines += ["  - " + w for w in why]
