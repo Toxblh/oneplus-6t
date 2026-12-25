@@ -45,6 +45,15 @@ def vote(a, v, db):
         return None if not v & 0x0fffffff else "%s avg %d peak %d" % (n, v >> 14 & 0x3fff, v & 0x3fff)
     return "%s = %d" % (n, v) if v else None
 
+def votes(txt, db):
+    """debugfs rpmh_sleep_votes (kernel patch 0075) -> (what is asked for in sleep, active votes that stay because nobody set a sleep one)"""
+    ask, stay = [], []
+    for l in txt.splitlines():
+        a, s, w = (int(x, 16) for x in l.split())
+        if s == 0xffffffff: stay.append(vote(a, w, db) if w != s else None)
+        else: ask.append(vote(a, s, db))
+    return list(filter(None, ask)), list(filter(None, stay))
+
 def main():
     n = int(sys.argv[1]); dry = "--dry" in sys.argv; assert 5 <= n <= 7200
     B = glob.glob("/sys/class/power_supply/bq27*")[0]; bat = lambda: int(R(B + "/charge_now")) / 1e3
@@ -98,13 +107,20 @@ def main():
         print("  slept %6.1f s %s irq: %s; sources: %s" % (x, e, ", ".join("%d %s" % (q, i2.get(str(q), (0, "?"))[1]) for q in dict.fromkeys(near(wake))) or "-",
                                                              ", ".join(dict.fromkeys(near(src))) or "-"))
     for k in s: print("%-6s +%d sleeps, %.1f s, asleep now: %s" % (k, s2[k][0] - s[k][0], (s2[k][1] - s[k][1]) / 19.2e6, s2[k][2]))
-    print("domains on for more than 10%:", ", ".join("%s %.0f s" % (k, dt - (d2[k] - d[k])) for k in d2 if d2[k] - d.get(k, 0) < .9 * dt and "cpu" not in k) or "none")
+    up = m2 - m0  # genpd counts in a clock that stands still in sleep
+    print("domains on for more than 10%% of the %.0f s awake:" % up, ", ".join("%s %.0f s" % (k, up - (d2[k] - d.get(k, 0))) for k in d2 if d2[k] - d.get(k, 0) < .9 * up and "cpu" not in k) or "none")
     last = {}
     for m in re.finditer(r"\[sleep\].*addr: (0x[0-9a-f]+) data: (0x[0-9a-f]+)", log): last[int(m[1], 16)] = int(m[2], 16)
-    db = names(); print("sleep votes written: %d; not zero:" % len(last), "; ".join(filter(None, (vote(a, v, db) for a, v in sorted(last.items())))) or "none")
+    db = names(); f = D + "rpmh_sleep_votes"
+    if os.path.exists(f):
+        ask, stay = votes(R(f), db)
+        print("ASKED FOR IN THE LAST SLEEP (cx.lvl keeps cxsd at 0, xo.lvl and *clka* aosd):", "; ".join(ask) or "nothing")
+        print("active votes that stay in sleep:", "; ".join(stay) or "none")
+    print("sleep votes written, the time awake included: %d; not zero:" % len(last), "; ".join(filter(None, (vote(a, v, db) for a, v in sorted(last.items())))) or "none")
     print("clocks leaked over the test:", ", ".join("%s +%d" % (k, c2[k] - c.get(k, 0)) for k in c2 if c2[k] > c.get(k, 0)) or "none")
 
 if __name__ == "__main__":
     assert vote(0x50000, 0x601e0578, {0x50000: "MC0"}) == "MC0 avg 120 peak 1400" and vote(0x50000, 0x60000000, {}) is None
+    assert votes("0x30000 0x3 0x3\n0x30080 0x0 0x3\n0x42404 0xffffffff 0x1", {0x30000: "cx.lvl", 0x42400: "ldoa26"}) == (["cx.lvl = 3"], ["ldoa26+4 = 1"])
     assert vote(0x42404, 1, {0x42400: "ldoa26"}) == "ldoa26+4 = 1"
     main()

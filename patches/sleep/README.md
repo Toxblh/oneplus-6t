@@ -62,6 +62,60 @@ SIM в телефоне одна (Tele2, слот 1). Слот 2 пуст, но 
   телефона: 14 на `ca-watch` (каждые 5 с) и 7 на ModemManager; непрошеных сообщений не было.
 - `state_synced` принимает только `printf 1`, на `echo 1` отвечает EINVAL. Назад до перезагрузки не вернуть.
 
+## 25.12: в рабочее ядро op6t1
+
+`0070-0075` ложатся на дерево op6t1 (`git apply --check`), объекты собираются gcc 15. Общие структуры не меняются, прежние модули подходят.
+Ядром op6t2 с `0070-0074` телефон уже спал 43,6 с из 48, ADSP всё это время спал. На op6t1 эти патчи ещё не загружались.
+
+| Патч | Куда попадает |
+|---|---|
+| `0070`, `0075` | `Image` |
+| `0071` | `i2c-qcom-cci.ko` |
+| `0072` | `snd-soc-sdm845.ko` |
+| `0073` | `slim-qcom-ngd-ctrl.ko` |
+| `0074` | `snd-soc-wcd934x.ko` |
+
+`0075` добавляет `/sys/kernel/debug/rpmh_sleep_votes`: адрес, голос во сне, голос после сна, снимок последнего сна системы.
+**Без него причину `cxsd` = 0 не увидеть.** Голос, одинаковый для сна и бодрствования, ядро в TCS не пишет, и трассировка его не показывает;
+а «MC0, SH0» в опыте 23.12 могли быть записаны уже после пробуждения. Домены питания тот отчёт тоже считал неверно (исправлено в `sleep-exp.py`).
+
+Установка, в дереве ядра на телефоне (`patch` лежит там же), модули на ходу не менять:
+
+    for p in ~/op6t-k/sleep/007[0-5]-*.patch; do patch -p1 --dry-run < $p && patch -p1 < $p || break; done
+    make CC=gcc-15 -j4 Image
+    make CC=gcc-15 -j4 drivers/i2c/busses/i2c-qcom-cci.ko sound/soc/qcom/snd-soc-sdm845.ko \
+        drivers/slimbus/slim-qcom-ngd-ctrl.ko sound/soc/codecs/snd-soc-wcd934x.ko
+    # Image: как прошлая сборка, прежний сохранить. Модули:
+    U=/lib/modules/$(uname -r)/updates/sleep; sudo mkdir -p $U
+    for m in <четыре .ko>; do strip -g -o /tmp/m.ko $m; sudo install -m644 /tmp/m.ko $U/$(basename $m); done
+    sudo depmod $(uname -r)              # затем пересобрать initrd: в нём лежит старый i2c-qcom-cci, он загрузится первым
+    sync                                 # и перезагрузка
+
+Откат: прежний `Image`, удалить `updates/sleep`, `depmod`, перезагрузка.
+
+После загрузки, без сна: `bi_tcxo` в `clk_summary` не растёт (сейчас 332 и больше); `qcom_stats/adsp` прибавляет Count, когда звук молчит.
+Затем проверить динамик, микрофон и звонок.
+
+**Опыт без рук, кабель можно оставить** (USB во сне отключается и с ним, но SSH пропадёт до будильника):
+
+    sudo systemd-run --unit=sleep-exp -p StandardOutput=file:/home/toxblh/sleep-exp.txt python3 /home/toxblh/agent-sleep/sleep-exp.py 120
+
+Экран погасить заранее. Будит RTC через 120 с, если не раньше модем. Читать строку `ASKED FOR IN THE LAST SLEEP`:
+
+- `cx.lvl` не 0: CX держит Linux, искать среди устройств домена `cx`;
+- `xo.lvl` или `*clka*` не 0: Linux держит кварц;
+- нули, а `cxsd` = 0: держит не Linux, смотреть `modem`, `adsp`, `slpi`, `cdsp` в том же отчёте.
+
+Расход мерить без кабеля и 1800 с.
+
+Проверено по коду и отпало: параметр сна кластера (0xC24, как у OnePlus), время следующего пробуждения в RSC (во сне ставится предел),
+CoreSight (`qdss` выключен, блоки спят), часы криптоблока (отпускаются в `bam_dma_suspend`).
+
+**Как в Android, чтобы засыпал снова сам:** `op6t-sleep` с drop-in `systemd-suspend-op6t.conf`. Сейчас drop-in не включён, и сон срывается:
+25.12 в 1086 с после загрузки `gsd-power` попросил сон, ядро вышло из него через 0,2 с. Включать после удачного опыта:
+
+    sudo install -Dm644 systemd-suspend-op6t.conf /etc/systemd/system/systemd-suspend.service.d/op6t.conf && sudo systemctl daemon-reload
+
 ## Сон останавливал помощника ADSP
 
 В `hexagonrpcd-adsp-rootpd.service` из пакета стоит `Conflicts=suspend.target`: первый же сон останавливает службу, и обратно она не

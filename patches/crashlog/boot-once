@@ -1,0 +1,25 @@
+#!/bin/sh
+# boot-once ПУНКТ: загрузить пункт extlinux.conf один раз. Следующая загрузка снова пойдёт в «linux»,
+# если система поднялась до udev. Не поднялась: выбрать пункт в меню загрузчика руками.
+set -eu
+X=${X:-/boot/extlinux/extlinux.conf}; U=${U:-/etc/systemd/system/boot-once.service}
+[ $# = 1 ] && grep -qx "label $1" "$X" || { echo "нет пункта «${1:-}» в $X" >&2; exit 1; }
+grep -qx 'default linux' "$X" || { echo "основной пункт уже изменён" >&2; exit 1; }
+cat > "$U" <<EOF
+[Unit]
+Description=Вернуть основной пункт загрузки
+DefaultDependencies=no
+After=systemd-remount-fs.service op6t2-oneshot.service
+Before=systemd-udev-trigger.service
+ConditionPathIsReadWrite=/boot
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'sed "s/^default .*/default linux/" $X > $X.new && [ -s $X.new ] && mv $X.new $X; sync'
+
+[Install]
+WantedBy=sysinit.target
+EOF
+[ "$X" != /boot/extlinux/extlinux.conf ] || { systemctl daemon-reload; systemctl enable boot-once.service; }
+sed "s/^default linux\$/default $1/" "$X" > "$X.new"; [ -s "$X.new" ]; mv "$X.new" "$X"; sync
+grep '^default' "$X"

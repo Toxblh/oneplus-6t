@@ -1,0 +1,111 @@
+Subject: [PATCH] soc: qcom: rpmh: show the votes of the last system suspend
+
+cxsd and aosd stay at 0 as long as anybody votes for CX or the crystal in the
+sleep set. Votes that do not differ between sleep and wake are skipped when the
+TCSes are written, so tracing shows every vote but the interesting one.
+
+Keep a copy of the cached sleep votes from the last flush in system suspend in
+debugfs, rpmh_sleep_votes: address, sleep, wake (0xffffffff: never set).
+
+---
+diff --git a/drivers/soc/qcom/rpmh.c b/drivers/soc/qcom/rpmh.c
+index ca37da3..85decb3 100644
+--- a/drivers/soc/qcom/rpmh.c
++++ b/drivers/soc/qcom/rpmh.c
+@@ -5,6 +5,7 @@
+ 
+ #include <linux/atomic.h>
+ #include <linux/bug.h>
++#include <linux/debugfs.h>
+ #include <linux/interrupt.h>
+ #include <linux/jiffies.h>
+ #include <linux/kernel.h>
+@@ -13,6 +14,7 @@
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/seq_file.h>
+ #include <linux/slab.h>
+ #include <linux/spinlock.h>
+ #include <linux/types.h>
+@@ -417,6 +419,69 @@ static int send_single(struct rpmh_ctrlr *ctrlr, enum rpmh_state state,
+ 	return rpmh_rsc_write_ctrl_data(ctrlr_to_drv(ctrlr), &rpm_msg.msg);
+ }
+ 
++/*
++ * What the last system suspend left to the RPMh. A vote that is the same for
++ * sleep and wake is not written to the TCSes, so rpmh_send_msg can not show who
++ * keeps CX or the crystal on.
++ */
++static struct rpmh_sleep_vote {
++	u32 addr;
++	u32 sleep;
++	u32 wake;
++} rpmh_sleep_votes[256];
++static unsigned int rpmh_num_sleep_votes;
++
++static void rpmh_save_sleep_vote(u32 addr, u32 sleep, u32 wake)
++{
++	if (rpmh_num_sleep_votes < ARRAY_SIZE(rpmh_sleep_votes))
++		rpmh_sleep_votes[rpmh_num_sleep_votes++] =
++			(struct rpmh_sleep_vote){ addr, sleep, wake };
++}
++
++static void rpmh_save_sleep_votes(struct rpmh_ctrlr *ctrlr)
++{
++	struct batch_cache_req *b;
++	struct cache_req *p;
++	int i, j;
++
++	rpmh_num_sleep_votes = 0;
++
++	/* UINT_MAX: never set. Without a sleep vote the active one stays. */
++	list_for_each_entry(p, &ctrlr->cache, list)
++		rpmh_save_sleep_vote(p->addr, p->sleep_val, p->wake_val);
++
++	list_for_each_entry(b, &ctrlr->batch_cache, list)
++		for (i = 0; i < b->count; i++) {
++			const struct tcs_request *msg = &b->rpm_msgs[i].msg;
++
++			if (msg->state != RPMH_SLEEP_STATE)
++				continue;
++			for (j = 0; j < msg->num_cmds; j++)
++				rpmh_save_sleep_vote(msg->cmds[j].addr,
++						     msg->cmds[j].data, UINT_MAX);
++		}
++}
++
++static int rpmh_sleep_votes_show(struct seq_file *s, void *unused)
++{
++	unsigned int i;
++
++	for (i = 0; i < rpmh_num_sleep_votes; i++)
++		seq_printf(s, "%#x %#x %#x\n", rpmh_sleep_votes[i].addr,
++			   rpmh_sleep_votes[i].sleep, rpmh_sleep_votes[i].wake);
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(rpmh_sleep_votes);
++
++static int __init rpmh_debugfs_init(void)
++{
++	debugfs_create_file("rpmh_sleep_votes", 0400, NULL, NULL,
++			    &rpmh_sleep_votes_fops);
++	return 0;
++}
++late_initcall(rpmh_debugfs_init);
++
+ /**
+  * rpmh_flush() - Flushes the buffered sleep and wake sets to TCSes
+  *
+@@ -441,6 +506,10 @@ int rpmh_flush(struct rpmh_ctrlr *ctrlr)
+ 	if (!spin_trylock(&ctrlr->cache_lock))
+ 		return -EBUSY;
+ 
++	/* Also set in s2idle, by tick_freeze() on the last CPU */
++	if (system_state == SYSTEM_SUSPEND)
++		rpmh_save_sleep_votes(ctrlr);
++
+ 	if (!ctrlr->dirty) {
+ 		pr_debug("Skipping flush, TCS has latest data.\n");
+ 		goto write_next_wakeup;
