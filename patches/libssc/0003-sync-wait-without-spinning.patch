@@ -1,0 +1,16 @@
+Subject: [PATCH] common: sleep while waiting for a sensor to answer
+
+The synchronous calls ran the main loop without blocking. Opening a sensor waits for its first report, and a compass
+that is not calibrated yet sends none: iio-sensor-proxy then spun for hours at 43 % of a core (4400 ppoll a second).
+
+--- a/src/libssc-common.c
++++ b/src/libssc-common.c
+@@ -53,7 +53,7 @@
+ 	g_mutex_lock (&ctx->mutex);
+ 	while (!ctx->finished) {
+ 		g_mutex_unlock (&ctx->mutex);
+-		g_main_context_iteration (g_main_context_default (), FALSE);
++		g_main_context_iteration (g_main_context_default (), TRUE);
+ 		g_mutex_lock (&ctx->mutex);
+ 	}
+ 	g_mutex_unlock (&ctx->mutex);
