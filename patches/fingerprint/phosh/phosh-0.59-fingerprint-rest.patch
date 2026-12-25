@@ -1,0 +1,104 @@
+Subject: [PATCH] lockscreen: give the fingerprint sensor back while the screen is dark
+
+A claimed sensor is powered and its trusted application is loaded. On a OnePlus
+6T that alone kept the SoC out of aosd/cxsd: with the sensor released it is
+asleep 28 of 32 s, with it 0. Release it after 20 s of darkness, claim it again
+when the screen is on. Goes on top of phosh-0.59-lockscreen-fingerprint.patch.
+---
+--- a/src/lockscreen.c
++++ b/src/lockscreen.c
+@@ -43,6 +43,8 @@
+ /* Failed fingerprint matches per lock before only the PIN is offered */
+ #define LOCKSCREEN_FP_MAX_FAILURES 5
+ #define FPRINT_BUS_NAME "net.reactivated.Fprint"
++/* A claimed sensor stays powered, and that alone keeps the SoC out of its deepest sleep */
++#define LOCKSCREEN_FP_REST_SECONDS 20
+ 
+ /**
+  * PhoshLockscreen:
+@@ -141,6 +143,8 @@
+   gboolean           fp_busy;       /* a Verify call is in flight */
+   gboolean           fp_reclaimed;
+   guint              fp_failures;
++  guint              fp_rest_id;    /* the screen is dark: about to give the sensor back */
++  gboolean           fp_resting;    /* given back until the screen is on */
+ } PhoshLockscreenPrivate;
+ 
+ G_DEFINE_TYPE_WITH_PRIVATE (PhoshLockscreen, phosh_lockscreen, PHOSH_TYPE_LAYER_SURFACE)
+@@ -553,6 +557,51 @@
+ }
+ 
+ 
++static void on_fp_claimed (GObject *source_object, GAsyncResult *res, gpointer user_data);
++
++
++static gboolean
++on_fp_rest_timeout (gpointer user_data)
++{
++  PhoshLockscreen *self = PHOSH_LOCKSCREEN (user_data);
++  PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
++
++  if (priv->fp_busy)
++    return G_SOURCE_CONTINUE;
++
++  priv->fp_rest_id = 0;
++  fp_release (priv->fp_device, priv->fp_verifying);
++  priv->fp_verifying = FALSE;
++  priv->fp_claimed = FALSE;
++  priv->fp_resting = TRUE;
++  return G_SOURCE_REMOVE;
++}
++
++
++static void
++fp_update_rest (PhoshLockscreen *self)
++{
++  PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
++
++  if (priv->fp_disposed || !priv->fp_device)
++    return;
++
++  if (phosh_shell_get_blanked (phosh_shell_get_default ())) {
++    if (priv->fp_claimed && !priv->fp_rest_id)
++      priv->fp_rest_id = g_timeout_add_seconds (LOCKSCREEN_FP_REST_SECONDS, on_fp_rest_timeout, self);
++    return;
++  }
++
++  g_clear_handle_id (&priv->fp_rest_id, g_source_remove);
++  if (priv->fp_resting) {
++    priv->fp_resting = FALSE;
++    priv->fp_reclaimed = FALSE;
++    g_dbus_proxy_call (priv->fp_device, "Claim", g_variant_new ("(s)", ""), G_DBUS_CALL_FLAGS_NONE,
++                       -1, NULL, on_fp_claimed, g_object_ref (self));
++  }
++}
++
++
+ static void
+ on_fp_claimed (GObject *source_object, GAsyncResult *res, gpointer user_data)
+ {
+@@ -582,6 +631,7 @@
+   }
+   priv->fp_claimed = TRUE;
+   fp_update (self);
++  fp_update_rest (self);
+ }
+ 
+ 
+@@ -603,6 +653,8 @@
+   g_signal_connect_object (device, "g-signal", G_CALLBACK (on_fp_signal), self, G_CONNECT_SWAPPED);
+   g_signal_connect_object (device, "g-properties-changed",
+                            G_CALLBACK (on_fp_properties_changed), self, G_CONNECT_SWAPPED);
++  g_signal_connect_object (phosh_shell_get_default (), "notify::shell-state",
++                           G_CALLBACK (fp_update_rest), self, G_CONNECT_SWAPPED);
+   /* "" is the caller's own user */
+   g_dbus_proxy_call (device, "Claim", g_variant_new ("(s)", ""), G_DBUS_CALL_FLAGS_NONE,
+                      -1, NULL, on_fp_claimed, g_object_ref (self));
+@@ -1286,6 +1338,7 @@
+   if (!priv->fp_disposed && priv->fp_device)
+     phosh_shell_set_top_panel_hidden (phosh_shell_get_default (), FALSE);
+   priv->fp_disposed = TRUE;
++  g_clear_handle_id (&priv->fp_rest_id, g_source_remove);
+   if (priv->fp_device && priv->fp_claimed)
+     fp_release (priv->fp_device, priv->fp_verifying);
+   priv->fp_claimed = FALSE;

@@ -66,6 +66,7 @@ Patch10: %name-0.59-lockscreen-fingerprint.patch
 Patch11: %name-0.59-hide-top-panel-for-aod.patch
 Patch12: %name-0.59-brightness.patch
 Patch13: %name-0.59-less-work-per-frame.patch
+Patch14: %name-0.59-fingerprint-rest.patch
 
 %define gmobile_ver 0.1.0
 %define feedback_ver 0.7.0
@@ -211,6 +212,7 @@ mv libcall-ui-%callui_ver subprojects/libcall-ui
 %patch11 -p1 -b .aod
 %patch12 -p1 -b .brightness
 %patch13 -p1 -b .fast
+%patch14 -p1 -b .fprest
 sed -i 's|\(User=\)1000|\1%dev_uid|' data/%name.service
 # full path to capsh
 sed -i 's|\(capsh\)|/sbin/\1|' data/%name.service
@@ -365,6 +367,7 @@ xvfb-run %__meson_test
 %changelog
 * Fri Dec 25 2026 OnePlus 6T local build <root@localhost> 0.59.0-alt1.op6t5
 - high brightness mode: only after 3 s of sunlight, temperature checked every 10 s
+- lock screen: the fingerprint sensor is off while the screen is dark, the SoC can sleep
 
 * Thu Dec 24 2026 OnePlus 6T local build <root@localhost> 0.59.0-alt1.op6t4
 - less work per frame: icons, popovers, slider shadow
