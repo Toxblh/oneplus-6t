@@ -8,7 +8,7 @@
   op6t-bdf remove        back to the distribution's file (after a reboot)
   op6t-bdf selftest
 """
-import ctypes, lzma, mmap, os, re, struct, subprocess, sys, tempfile, time
+import ctypes, lzma, mmap, os, re, struct, subprocess, sys, tempfile, time, zlib
 
 STOCK = '/lib/firmware/ath10k/WCN3990/hw1.0/board-2.bin'
 OURS = '/lib/firmware/updates/ath10k/WCN3990/hw1.0/board-2.bin'
@@ -150,9 +150,14 @@ if __name__ == '__main__':
         prj, hw, rf = board()
         print('project %s, hw %d, rf %d: %s' % (prj, hw, rf, bdf_name(hw, rf)))
         print('installed:', 'ours' if os.path.exists(OURS) else 'distribution')
-        log = subprocess.run(['journalctl', '-kb', '-ocat', '-gath: EEPROM regdomain:'], capture_output=True, text=True).stdout
-        rd = log.split('\n')[0].rpartition(' ')[2]
-        print('loaded at boot: regdomain', rd or '?', '(0x0: bdwlan.bin, 0x60: the 6T files)')
+        sums = open('/sys/kernel/debug/ieee80211/phy0/ath10k/fw_checksums').read().split()
+        crc = sums[sums.index('board') + 1]  # crc32_le(0, ...) of the entry the driver sent
+        for f in ((lzma.open(STOCK + '.xz'), open(OURS, 'rb')) if os.path.exists(OURS) else (lzma.open(STOCK + '.xz'),)):
+            d = f.read()
+            j = d.index(NAME) + (len(NAME) + 3 & ~3)
+            e = d[j + 8:j + 8 + struct.unpack_from('<II', d, j)[1]]
+            if '%08x' % (zlib.crc32(e, 0xffffffff) ^ 0xffffffff) == crc:
+                print('loaded now:', 'ours' if getattr(f, 'name', '') == OURS else 'distribution')
     elif cmd == 'build' and len(sys.argv) == 3:
         write(sys.argv[2], build())
     elif cmd == 'trial':

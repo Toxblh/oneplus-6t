@@ -1,0 +1,28 @@
+Subject: [PATCH] wifi: ath10k: do not use 160 MHz on WCN3990
+
+The firmware advertises 160 and 80+80 MHz, mac80211 then joins a 160 MHz access
+point as VHT160. On OnePlus 6T (WLAN.HL.2.0.c8-00050) the association and the
+4-way handshake succeed, but no data gets through: the second chain hears the
+access point at -87 dBm instead of -31, and the firmware counts hundreds of
+thousands of aborted PPDUs. The same access point on the same channel works at
+40 MHz with no loss. The vendor driver limits this chip to 80 MHz
+(gVhtChannelWidth=2). Drop the capability, including the extended NSS bits that
+also mean 160 MHz.
+
+---
+diff --git a/drivers/net/wireless/ath/ath10k/mac.c b/drivers/net/wireless/ath/ath10k/mac.c
+--- a/drivers/net/wireless/ath/ath10k/mac.c
++++ b/drivers/net/wireless/ath/ath10k/mac.c
+@@ -4933,6 +4933,12 @@
+ 	vht_cap.vht_mcs.rx_mcs_map = cpu_to_le16(mcs_map);
+ 	vht_cap.vht_mcs.tx_mcs_map = cpu_to_le16(mcs_map);
+ 
++	/* The firmware claims 160 and 80+80 MHz, but no data passes there */
++	if (QCA_REV_WCN3990(ar))
++		vht_cap.cap &= ~(IEEE80211_VHT_CAP_SUPP_CHAN_WIDTH_MASK |
++				 IEEE80211_VHT_CAP_SHORT_GI_160 |
++				 IEEE80211_VHT_CAP_EXT_NSS_BW_MASK);
++
+ 	/* If we are supporting 160Mhz or 80+80, then the NIC may be able to do
+ 	 * a restricted NSS for 160 or 80+80 vs what it can do for 80Mhz.  Give
+ 	 * user-space a clue if that is the case.

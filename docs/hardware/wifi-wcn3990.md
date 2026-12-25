@@ -1,6 +1,6 @@
 # Wi-Fi: Qualcomm WCN3990
 
-Коротко: Wi-Fi 5 (802.11ac), две антенны, 2,4 и 5 ГГц. На 2,4 ГГц работает устойчиво. На 5 ГГц терялась связь, поэтому телефон закреплён на 2,4 ГГц и отдаёт около трети возможной скорости.
+Коротко: Wi-Fi 5 (802.11ac), две антенны, 2,4 и 5 ГГц. На 2,4 ГГц работает устойчиво. На 5 ГГц данные не идут, если роутер работает шириной 160 МГц; патч готов и ждёт сборки ядра ([разбор](../../patches/wifi/README.md)). Пока телефон закреплён на 2,4 ГГц.
 
 Метки: [К] код или DT, [Т] видно на телефоне 24.12.2026 (ядро op6t1), [Р] записано у нас, [Д] документация, [П] предположение.
 
@@ -9,7 +9,7 @@
 - Один чип на Wi-Fi и Bluetooth. MAC и процессор Wi-Fi стоят внутри SDM845, регистры `0x18800000` [К: `sdm845.dtsi`, `wifi@18800000`].
 - Питание VDD 0,8 / 1,8 / 1,3 / 3,3 В, у каждой антенны своя линия 3,3 В (`ch0`, `ch1`) [К: `sdm845-oneplus-common.dtsi`].
 - Прошивка `WLAN.HL.2.0.c8` от 10.09.2019, её запускает модем (`wlanmdsp.mbn`). Модем упал: Wi-Fi упал вместе с ним [Т, Р].
-- Плата отвечает номером `0xff`, драйвер берёт запись `oneplus_sdm845`. Она для ранних инженерных плат, 6T нужен файл `bdwlan.t0a` [Р: [patches/wifi](../../patches/wifi/README.md)].
+- Плата отвечает номером `0xff`, драйвер берёт запись `oneplus_sdm845`. Она для ранних инженерных плат; с 24.12 стоит и загружен верный `bdwlan.t0a` [Р: [patches/wifi](../../patches/wifi/README.md)].
 
 ## Драйвер
 
@@ -23,9 +23,9 @@
 | Стандарт, потоки | 802.11ac, 2x2, MU-MIMO [Д: 2, 3] | то же, `gEnable2x2=1` [Р: ini] | 2x2, антенны 0x3 [Т] | ничего |
 | Скорость 5 ГГц, 80 МГц | 867 Мбит/с (2 потока, MCS 9, расчёт по стандарту) | то же | заявлено MCS 0-9 на 2 потоках [Т], скорость не мерили | обрывы на 5 ГГц [Р] |
 | Скорость 2,4 ГГц | 300 Мбит/с при 40 МГц (расчёт) | 20 МГц: `gChannelBondingMode24GHz=0` [Р] | приём 270 Мбит/с, 40 МГц, MCS 15 [Т] | VHT на 2,4 ГГц ath10k не включает [К: `ath10k_mac_setup_ht_vht_cap`] |
-| 160 и 80+80 МГц | прошивка заявляет оба (VHT cap `0x739139fa`) [Т]; в документации не нашёл | разрешено: `gVhtChannelWidth=2` [Р, Д: 4] | заявлено, не проверено | нет `vht160_mcs_*` у WCN3990 в `ath10k_hw_params_list`, поэтому `ath10k_peer_assoc_h_vht` даёт на передачу 1 поток: выигрыша против 80 МГц на 2 потоках нет [К] |
+| 160 и 80+80 МГц | прошивка заявляет оба (VHT cap `0x739139fa`) [Т] | ограничено 80 МГц: `gVhtChannelWidth=2` [Р] | **заявлено, но данные не проходят** [Т] | патч `wifi/0001` убирает заявку |
 | MU-MIMO, направленный луч | приём MU, луч SU в обе стороны | `gEnableMuBformee=1` [Р] | заявлено: SU beamformer и beamformee, MU beamformee [Т] | нужен роутер с MU |
-| Каналы | 1-13, 36-165 | страна из сети [Р] | 12, 13 и 100-128 выключены, регион радио US [Т] | чужой board-файл, регион 0 [Р, Т: `EEPROM regdomain: 0x0`] |
+| Каналы | 1-13, 36-165 | страна из сети [Р] | 12, 13 и 100-128 выключены, регион радио US [Т] | в файлах платы OnePlus регион 0, ядро читает его как США [Т]; патч `wifi/0003` |
 | WPA3, 802.11r, 802.11w | не нашёл | не проверяли | дома вход по FT-SAE [Р]; сейчас сеть WPA2 с защитой кадров [Т] | - |
 | 802.11k/v | - | `gRrmEnable=1` [Р] | RRM заявлен [Т], переход не проверен | проверить |
 | OWE, DPP (вход по QR) | - | не проверяли | wpa_supplicant собран с DPP 2 [Т], не проверено | нет приложения |
@@ -48,18 +48,18 @@ WoWLAN: будить спящий телефон сообщением по се�
 
 ## Что улучшить
 
-1. **Поставить правильный board-файл `t0a`.** Всё готово: `op6t-bdf trial`. Должны вернуться каналы 12-13 и 100-128; починка 5 ГГц лишь предположение. Труд малый, нужна перезагрузка дома, откат сам. Самое полезное.
-2. После успеха снять закрепление на 2,4 ГГц: до трёх раз быстрее. Одна команда.
+1. **Собрать ядро с `wifi/0001-0003`** и проверить 5 ГГц на 80 МГц. Самое полезное.
+2. После успеха снять закрепление на 2,4 ГГц: до трёх раз быстрее по расчёту. Одна команда.
 3. WoWLAN по образцу: сообщения и звонки мессенджеров во сне. Труд средний. Риск: лишние пробуждения и расход батареи; сначала замер.
 4. RTT: свой код в ath10k (команда, разбор ответа, cfg80211 PMSR). Труд большой, нужна точка с FTM. Пока не стоит.
-5. 160 МГц, NAN: не делать. Первое на передачу ничего не даёт, для второго нет программ и собеседников.
+5. 160 МГц, NAN: не делать. На первом нет данных, для второго нет программ и собеседников.
 
 ## Источники
 
 1. [Настройки ядра OnePlus 6/6T в LineageOS](https://raw.githubusercontent.com/LineageOS/android_kernel_oneplus_sdm845/lineage-20/arch/arm64/configs/enchilada_defconfig): `CONFIG_QCA_CLD_WLAN=y`.
 2. [Snapdragon 845, описание Qualcomm](https://www.qualcomm.com/media/documents/files/snapdragon-845-mobile-platform-product-brief.pdf): 802.11ac 2x2 с MU-MIMO.
 3. [OnePlus 6T, характеристики](https://www.oneplus.com/global/6t/specs): 2x2 MIMO, 802.11 a/b/g/n/ac. [DeviWiki](https://deviwiki.com/wiki/Qualcomm): WCN3990, AC1200, MU-MIMO.
-4. [WCNSS_qcom_cfg.ini из LineageOS](https://raw.githubusercontent.com/LineageOS/android_device_oneplus_sdm845-common/lineage-21/wifi/WCNSS_qcom_cfg.ini): `gVhtChannelWidth=2`, `gSoftApMaxPeers=8`, NAN, RTT.
+4. [WCNSS_qcom_cfg.ini из LineageOS](https://raw.githubusercontent.com/LineageOS/android_device_oneplus_sdm845-common/lineage-21/wifi/WCNSS_qcom_cfg.ini): `gVhtChannelWidth=2` (80 МГц), `gSoftApMaxPeers=8`, NAN, RTT.
 5. [common.mk из LineageOS](https://raw.githubusercontent.com/LineageOS/android_device_oneplus_sdm845-common/lineage-21/common.mk): объявлены wifi, direct, passpoint; aware и rtt нет.
 6. [ath10k spectral scan](https://wireless.docs.kernel.org/en/latest/en/users/drivers/ath10k/spectral.html).
 7. [iw, util.c](https://git.kernel.org/pub/scm/linux/kernel/git/jberg/iw.git/plain/util.c): таблица `nss_ratio_tbl`.

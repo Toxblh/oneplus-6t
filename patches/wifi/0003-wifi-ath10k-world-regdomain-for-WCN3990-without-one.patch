@@ -1,0 +1,22 @@
+Subject: [PATCH] wifi: ath10k: world regdomain for WCN3990 without one
+
+NOT FOR MAINLINE: there 0 always means US (see the ath thread about regdomain 0).
+Every OnePlus 6/6T board file has 0 in the regdomain field. The vendor driver
+is told by its config (gRegulatoryChangeCountry=1) to start with the world rules
+0x60 and to take the country from the network. Do the same: passive scan until
+an access point is heard, then the rules of its country instead of the
+intersection with US.
+
+---
+diff --git a/drivers/net/wireless/ath/ath10k/mac.c b/drivers/net/wireless/ath/ath10k/mac.c
+--- a/drivers/net/wireless/ath/ath10k/mac.c
++++ b/drivers/net/wireless/ath/ath10k/mac.c
+@@ -9980,6 +9980,8 @@
+ 		ath10k_dbg(ar, ATH10K_DBG_BOOT,
+ 			   "fallback to eeprom programmed regulatory settings\n");
+ 		rd = ar->hw_eeprom_rd;
++		if (!rd && QCA_REV_WCN3990(ar))
++			rd = 0x60;
+ 	}
+ 
+ 	ar->ath_common.regulatory.current_rd = rd;

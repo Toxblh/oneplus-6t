@@ -1,0 +1,24 @@
+Subject: [PATCH] wifi: ath10k: do not wait 3 s for a pairwise key removal
+
+WCN3990 does not answer the removal of a pairwise key when it disconnects, so
+every disconnect and roam takes 3 seconds longer and ends in "failed to install
+key ... -110". Same as the RFC by Richard Acayan (linux-wireless, 2026-02-09),
+but keep a short wait for the firmwares that do answer, as the review asked.
+The group key is replaced by a random one, not removed: that is still waited for.
+
+---
+diff --git a/drivers/net/wireless/ath/ath10k/mac.c b/drivers/net/wireless/ath/ath10k/mac.c
+--- a/drivers/net/wireless/ath/ath10k/mac.c
++++ b/drivers/net/wireless/ath/ath10k/mac.c
+@@ -324,6 +324,11 @@
+ 	if (ret)
+ 		return ret;
+ 
++	if (cmd == DISABLE_KEY && !(flags & WMI_KEY_GROUP)) {
++		wait_for_completion_timeout(&ar->install_key_done, HZ / 10);
++		return 0;
++	}
++
+ 	time_left = wait_for_completion_timeout(&ar->install_key_done, 3 * HZ);
+ 	if (time_left == 0)
+ 		return -ETIMEDOUT;
