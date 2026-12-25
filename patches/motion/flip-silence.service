@@ -1,0 +1,13 @@
+[Unit]
+Description=Тишина переворотом телефона во время звонка
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/local/bin/flip-silence
+Restart=on-failure
+RestartSec=10
+Slice=background.slice
+
+[Install]
+WantedBy=graphical-session.target

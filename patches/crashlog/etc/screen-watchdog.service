@@ -1,0 +1,12 @@
+[Unit]
+Description=Сторож экрана: перезапуск зависшего композитора
+After=phrog.service
+
+[Service]
+ExecStart=/usr/local/sbin/screen-watchdog
+Restart=always
+RestartSec=10
+OOMScoreAdjust=-900
+
+[Install]
+WantedBy=multi-user.target

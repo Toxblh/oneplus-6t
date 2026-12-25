@@ -97,3 +97,11 @@
 Во сне (s2idle) подъём телефон не разбудит: у канала `IPCRTR` SLPI пробуждение выключено. Включать его
 (`…5c00000.remoteproc:glink-edge.IPCRTR.-1.-1/power/wakeup`, правило по образцу `../sleep/82-modem-wakeup.rules`) не стал: будить начнут
 все датчики, подписанные через `iio-sensor-proxy`, и пачки шагов. Не проверялось.
+
+## Тишина переворотом (`flip-silence`)
+Во время входящего телефон положили экраном вниз: `Silence` у «Телефона», звонок не сбрасывается. Наклон берётся у `iio-sensor-proxy`, датчик включён,
+только пока звонит. Проверено 25.12.2026 на телефоне с поддельным звонком на отдельной шине D-Bus; живым звонком не проверено.
+
+    sudo install -m755 flip-silence.py /usr/local/bin/flip-silence
+    sudo install -m644 flip-silence.service /etc/systemd/user/
+    sudo systemctl --global enable flip-silence   # со следующего входа; откат: disable

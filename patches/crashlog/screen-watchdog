@@ -1,0 +1,98 @@
+#!/usr/bin/python3 -I
+"""Сторож экрана: композитор не отвечает минуту -> снимок состояния и перезапуск phrog, не помогло -> перезагрузка.
+
+Аналог Watchdog из system_server в Android. Аппаратный сторож такого не видит: ядро и systemd живы, а экран стоит.
+Проверка: python3 screen-watchdog test
+"""
+import glob, os, socket, struct, subprocess, sys, tempfile, threading, time
+
+PERIOD, ANSWER, LIMIT, RETRY = 15, 5, 3, 600
+
+
+def alive(path, wait=ANSWER):
+    """wl_display.sync и ответ на него. False только при молчании: нет сокета или отказ значит, что композитора нет."""
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(wait)
+        try:
+            s.connect(path)
+            s.sendall(struct.pack('=III', 1, 12 << 16, 2))
+            s.recv(12)
+            return True
+        except (TimeoutError, BlockingIOError):
+            return False
+        except OSError:
+            return True
+
+
+def sockets():
+    return [p for p in glob.glob('/run/user/*/wayland-*') if not p.endswith('.lock')]
+
+
+def snapshot(path):
+    """Что делал композитор: в журнал, до перезапуска."""
+    print(f'композитор {path} молчит', flush=True)
+    uid = path.split('/')[3]
+    for pid in filter(str.isdigit, os.listdir('/proc')):
+        try:
+            if str(os.stat(f'/proc/{pid}').st_uid) != uid:
+                continue
+            comm = open(f'/proc/{pid}/comm').read().strip()
+            if comm not in ('phoc', 'phosh', 'niri', 'gnome-shell'):
+                continue
+            for task in glob.glob(f'/proc/{pid}/task/*'):
+                state = open(f'{task}/stat').read().rsplit(')', 1)[1].split()[0]
+                stack = open(f'{task}/stack').read().split('\n')[:6]
+                print(comm, task, state, ' < '.join(x.split()[-1] for x in stack if x), flush=True)
+        except OSError:
+            pass
+
+
+def main():
+    bad, restarted = {}, None
+    while True:
+        time.sleep(PERIOD)
+        now = time.monotonic()  # во сне не идёт
+        paths = sockets()
+        bad = {p: bad.get(p, 0) + 1 for p in paths if not alive(p)}
+        hung = [p for p, n in bad.items() if n >= LIMIT]
+        if not hung:
+            continue
+        snapshot(hung[0])
+        if restarted is not None and now - restarted < RETRY:
+            print('перезапуск экрана не помог, перезагружаю телефон', flush=True)
+            subprocess.run(['systemctl', 'reboot'], timeout=30)
+            time.sleep(60)
+            subprocess.run(['systemctl', 'reboot', '--force'])
+            return
+        restarted, bad = now, {}
+        subprocess.run(['systemctl', 'restart', '--no-block', 'phrog.service'], timeout=30)
+
+
+def test():
+    path = tempfile.mkdtemp() + '/s'
+    assert alive(path)  # сокета нет
+    srv = socket.socket(socket.AF_UNIX)
+    srv.bind(path)
+    assert alive(path)  # никто не слушает
+    srv.listen()
+    assert not alive(path, 0.2)  # принял и молчит
+
+    def answer():
+        for _ in range(2):  # первым в очереди стоит прошлый, уже закрытый запрос
+            c = srv.accept()[0]
+            got = c.recv(12)
+            try:
+                c.sendall(struct.pack('=III', 2, 12 << 16, 1))
+            except OSError:
+                pass
+        assert got == struct.pack('=III', 1, 12 << 16, 2)
+    t = threading.Thread(target=answer)
+    t.start()
+    assert alive(path, 2)
+    t.join(2)
+    assert not t.is_alive()
+    print('ok')
+
+
+if __name__ == '__main__':
+    test() if sys.argv[1:] == ['test'] else main()

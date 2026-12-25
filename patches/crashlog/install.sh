@@ -2,10 +2,11 @@
 # Безопасная часть: ./install.sh; сторож (README, шаг 6): ./install.sh watchdog; откат: ./install.sh remove
 set -eu
 cd "$(dirname "$0")"
-U="crash-report.service modem-crash-watch.service journal-pmsg.service"
+U="crash-report.service modem-crash-watch.service journal-pmsg.service screen-watchdog.service"
 case "${1:-}" in
 "")
     install -Dm755 crash-report /usr/local/sbin/crash-report
+    install -m755 screen-watchdog /usr/local/sbin/screen-watchdog
     install -m644 etc/*.service /etc/systemd/system/
     install -Dm644 etc/85-devcoredump.rules /etc/udev/rules.d/85-devcoredump.rules
     install -Dm644 etc/journald.conf /etc/systemd/journald.conf.d/op6t-crash.conf
@@ -19,7 +20,7 @@ case "${1:-}" in
     systemctl restart systemd-journald
     /usr/lib/systemd/systemd-sysctl /etc/sysctl.d/90-op6t-crash.conf # понимает «-», sysctl -p в ALT нет
     systemctl enable systemd-pstore.service $U
-    systemctl restart modem-crash-watch.service journal-pmsg.service ;;
+    systemctl restart modem-crash-watch.service journal-pmsg.service screen-watchdog.service ;;
 watchdog)
     grep -q panic /sys/class/watchdog/watchdog0/pretimeout_available_governors ||
         { echo "ядро без 0082, сторож не включаю" >&2; exit 1; }
@@ -33,6 +34,7 @@ remove)
         /etc/systemd/system/modem-crash-watch.service \
         /etc/systemd/system/journal-pmsg.service \
         /etc/systemd/system/devcoredump@.service \
+        /etc/systemd/system/screen-watchdog.service /usr/local/sbin/screen-watchdog \
         /usr/local/sbin/crash-report \
         /etc/udev/rules.d/85-devcoredump.rules \
         /etc/systemd/journald.conf.d/op6t-crash.conf \
