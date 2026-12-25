@@ -5,7 +5,7 @@ and go to the encoder as they are, except those the CPU has written: Venus does 
 data (640x480 from memory: 57.8 -> 35 dB).
 The kernel picks the clock by the frame rate; after the first frame ask for twice the rate, up to 533 MHz. Asked
 before the first frame it reached the firmware too and halved the bits of the I frame.
-Screen capture 906x1964: 13.6 -> 11.0 ms a frame (7.8 is the hardware), CPU for 300 frames 1.2 -> 0.64 s. Output is
+Screen capture 906x1964: 13.6 -> 11.0 ms a frame (7.8 is the hardware), no GPU copy. Output is
 the same to the byte. Goes on top of 0002.
 ---
 --- a/src/encoder.cpp
