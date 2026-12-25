@@ -1,0 +1,46 @@
+Subject: [PATCH] serial: qcom-geni: power the port off in system sleep
+
+uart_suspend_port() switches the port off through pm_runtime_put_sync(), but the
+PM core holds a runtime PM reference on every device during a system suspend, so
+the clock stays on. On OnePlus 6T that is the Bluetooth port: its clock keeps
+GPLL0 and the crystal (xo.lvl = 3 in the RPMh sleep set) on, and the SoC can not
+reach aosd. Force the runtime suspend once the port is suspended.
+---
+diff --git a/drivers/tty/serial/qcom_geni_serial.c b/drivers/tty/serial/qcom_geni_serial.c
+--- a/drivers/tty/serial/qcom_geni_serial.c
++++ b/drivers/tty/serial/qcom_geni_serial.c
+@@ -1975,6 +1975,7 @@ static int qcom_geni_serial_suspend(struct device *dev)
+ 	struct qcom_geni_serial_port *port = dev_get_drvdata(dev);
+ 	struct uart_port *uport = &port->uport;
+ 	struct qcom_geni_private_data *private_data = uport->private_data;
++	int ret;
+ 
+ 	/*
+ 	 * This is done so we can hit the lowest possible state in suspend
+@@ -1984,7 +1985,12 @@ static int qcom_geni_serial_suspend(struct device *dev)
+ 		geni_icc_set_tag(&port->se, QCOM_ICC_TAG_ACTIVE_ONLY);
+ 		geni_icc_set_bw(&port->se);
+ 	}
+-	return uart_suspend_port(private_data->drv, uport);
++	ret = uart_suspend_port(private_data->drv, uport);
++	/* A port that wakes the system or a live console stays on */
++	if (ret || !uport->suspended)
++		return ret;
++
++	return pm_runtime_force_suspend(dev);
+ }
+ 
+ static int qcom_geni_serial_resume(struct device *dev)
+@@ -1994,6 +2000,12 @@ static int qcom_geni_serial_resume(struct device *dev)
+ 	struct uart_port *uport = &port->uport;
+ 	struct qcom_geni_private_data *private_data = uport->private_data;
+ 
++	if (uport->suspended) {
++		ret = pm_runtime_force_resume(dev);
++		if (ret)
++			return ret;
++	}
++
+ 	ret = uart_resume_port(private_data->drv, uport);
+ 	if (uart_console(uport)) {
+ 		geni_icc_set_tag(&port->se, QCOM_ICC_TAG_ALWAYS);

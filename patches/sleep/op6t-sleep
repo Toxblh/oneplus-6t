@@ -9,6 +9,7 @@ GRACE_DATA=10   # s awake after incoming data or the heartbeat
 GRACE_ALARM=30  # s awake after somebody else's RTC alarm (alarm clock)
 HEARTBEAT=840   # s, wake to let the apps keep their connections alive
 [ -f /etc/default/op6t-sleep ] && . /etc/default/op6t-sleep
+PATH=$PATH:/usr/sbin:/sbin
 RTC=/sys/class/rtc/rtc0; A=$RTC/wakealarm # all alarm times are in the clock of the RTC, which counts from 1970
 now() { cat $RTC/since_epoch; }
 end=$(cat /run/op6t-sleep.max 2>/dev/null) # for tests: leave after so many seconds
@@ -34,6 +35,11 @@ systemctl freeze ca-watch.service 2>/dev/null
 # GPS reports once a second through the same channel as calls
 gps=$(mmcli -m any --location-status 2>/dev/null | grep 'enabled:' | grep -oE 'gps-(raw|nmea)' | sort -u)
 for g in $gps; do mmcli -m any --location-disable-$g >/dev/null; done
+
+# Like Android: Wi-Fi stays associated and wakes the phone when a packet comes for it. Without this ath10k stops the
+# radio on the way down, the modem reports that, and the report cancels the sleep every time.
+mac=$(cat /sys/class/net/wlan0/address 2>/dev/null)
+iw dev wlan0 link 2>/dev/null | grep -q freq && iw phy phy0 wowlan enable disconnect patterns "0+$mac"
 
 # the panel may still be on its way off
 for i in 1 2 3 4 5 6; do screen_on || break; sleep 0.5; done
