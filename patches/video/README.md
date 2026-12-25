@@ -19,6 +19,12 @@ mpv с `--hwdec=vaapi-copy` открывает venus. Браузеры не пр
 `0002-encoder-real-timestamps.patch`. Быстрая прокрутка 906x1964, 20 Мбит/с: 3,4 → 16,7 Мбит/с, PSNR 28,7 → 47,2 дБ, QP 51 → не выше 37.
 Нужно «Лучу» и браузерам; откат на телефоне: `~/msm_drv_video.so.before-ts`.
 
+`0003-encoder-zero-copy-top-clock.patch` (25.12): кадр с GPU идёт в кодер без копии, видеоядро сразу берёт до 533 МГц. Захват экрана
+906x1964: 13,6 → 11,0 мс на кадр, весь путь 17,6 → 15,0 мс, ЦП на 300 кадров 1,2 → 0,64 с, расход не вырос. Вывод `h264_vaapi` и `hevc_vaapi`
+совпал со старым до байта (H.264 720p и 1080p, HEVC 480p и 720p). Кадры, записанные процессором, по-прежнему копируются: venus не видит его кэш.
+Предел железа по одному кадру 906x1964: 17,0 мс при заявленных 30 к/с, 11,2 при 60, 7,8 при 110 (`venc-test 906 1964 110 20 90 pace=1`).
+Откат: `~/msm_drv_video.so.before-zerocopy`. `h264_vaapi` в mkv не пишется («Could not write header»), и до правки тоже; в `.h264` пишется.
+
     PKG_CONFIG_PATH=~/agent-video/dev/usr/lib64/pkgconfig meson setup build --prefix=/usr -Dlibdir=lib64 \
       -Dcdsp_vpp=disabled -Dvulkan_vpp=disabled -Dgpu_copy=enabled -Dv4l2_symlink=false && ninja -j4 -C build
     sudo install -m755 build/qcom_drv_video.so /usr/lib64/dri/msm_drv_video.so    # откат: sudo rm этот файл

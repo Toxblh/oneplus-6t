@@ -1,0 +1,58 @@
+Subject: [PATCH] encoder: no copy for GPU surfaces, top clock
+
+Surfaces lacked the tail Venus asks for after the planes, so every frame was copied by the GPU first. Now they fit
+and go to the encoder as they are, except those the CPU has written: Venus does not snoop its caches and read stale
+data (640x480 from memory: 57.8 -> 35 dB).
+The kernel picks the clock by the frame rate; after the first frame ask for twice the rate, up to 533 MHz. Asked
+before the first frame it reached the firmware too and halved the bits of the I frame.
+Screen capture 906x1964: 13.6 -> 11.0 ms a frame (7.8 is the hardware), CPU for 300 frames 1.2 -> 0.64 s. Output is
+the same to the byte. Goes on top of 0002.
+---
+--- a/src/encoder.cpp
++++ b/src/encoder.cpp
+@@ -875,7 +875,9 @@
+             (memory->origin == MemoryOrigin::MsmCoherent || memory->origin == MemoryOrigin::Iris ||
+              memory->origin == MemoryOrigin::DmaHeap) &&
+             memory->stride == e.stride && memory->storage_height == e.storage_height &&
+-            !memory->data_offset && !memory->chroma_skew && memory->size >= e.input_size;
++            !memory->data_offset && !memory->chroma_skew && memory->size >= e.input_size &&
++            // Venus does not snoop the CPU caches: a surface the CPU wrote reaches it stale. The GPU copy reads right.
++            (memory->origin == MemoryOrigin::Iris || !memory->mapping);
+         if (!e.import) {
+             auto raw = e.raw[index];
+             copy_surface(*raw, *memory, e.width, e.height);
+@@ -942,6 +944,21 @@
+         output.coded_ready = false;
+         output.coded = {};
+         checked(e.fd, VIDIOC_QBUF, &q.buffer, "encoder QBUF OUTPUT");
++        if (!e.token) {
++            // The kernel picks its clock by the frame rate, just enough to keep up, and VA clients wait for every
++            // frame. The first frame started the firmware with the real rate, by which it splits the bitrate; now
++            // ask the kernel for the top clock. ponytail: the limit is that of SDM845, 533 MHz at 675 cycles a
++            // macroblock; past it the kernel goes to the low power mode, worse and slower.
++            const uint64_t top =
++                uint64_t(780000) / (((e.width + 15) / 16) * ((e.height + 15) / 16)) * s.fps_den;
++            v4l2_streamparm speed{};
++            speed.type = OUTPUT;
++            speed.parm.output.timeperframe.numerator = s.fps_den;
++            speed.parm.output.timeperframe.denominator =
++                std::max<uint64_t>(s.fps_num, std::min<uint64_t>(uint64_t(s.fps_num) * 2, top));
++            if (call(e.fd, VIDIOC_S_PARM, &speed) < 0)
++                trace("encoder keeps the clock of its frame rate");
++        }
+         e.token = token;
+         e.last_reference = p.reconstruction(s.hevc);
+         trace("encoder queued token=%llu depth=%zu", (unsigned long long)token, e.jobs.size());
+--- a/src/surface-copy.cpp
++++ b/src/surface-copy.cpp
+@@ -81,7 +81,9 @@
+     check(page_size > 0, "cannot determine page size");
+     size_t size = size_t(m->stride) * m->storage_height;
+     if (!is_rgb(fourcc))
+-        size = size * 3 / 2;
++        // Venus wants a tail after the planes (get_framesize_raw_nv12 in its driver). Without it the surface is too
++        // small for the encoder, and every frame is copied first.
++        size = size * 3 / 2 + 4096 + std::max(8192u, 8 * m->stride);
+     m->size = (size + size_t(page_size) - 1) / size_t(page_size) * size_t(page_size);
+     int coherent = 0;
+     m->fd = irisva_msm_allocate(render_fd, m->size, &coherent);
