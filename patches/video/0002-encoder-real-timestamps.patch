@@ -4,3 +4,16 @@ The timestamp was a running number, so frames were 1 us apart. The Venus firmwar
 timestamps and left each frame next to no bits: QP 51 and smears as soon as the picture moved. A fast scroll of
 906x1964 at 20 Mbit/s: 3.4 -> 16.7 Mbit/s used, PSNR 28.7 -> 47.2 dB. Goes on top of 0001.
 ---
+--- a/src/encoder.cpp
++++ b/src/encoder.cpp
+@@ -927,7 +927,9 @@
+             q.plane.m.fd = memory->fd;
+         q.plane.length = memory->size;
+         q.plane.bytesused = e.input_size;
+-        const uint64_t token = e.token + 1;
++        // Also the timestamp in us: Venus firmware spreads the bitrate by it. A step of 1 us left a frame
++        // next to no bits, QP 51 whenever the picture moved.
++        const uint64_t token = e.token + uint64_t(1000000) * s.fps_den / s.fps_num;
+         q.buffer.timestamp.tv_sec = token / 1000000;
+         q.buffer.timestamp.tv_usec = token % 1000000;
+         auto job = std::make_shared<Impl::Job>();
