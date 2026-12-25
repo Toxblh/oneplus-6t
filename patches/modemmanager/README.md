@@ -9,7 +9,7 @@
 - `0004`: экстренные оповещения (Cell Broadcast) через QMI, из ветки main, вместе с исправлением CVE-2026-95622.
   В 1.24.2 `mmcli -m any --cell-broadcast-status` отвечает `modem has no cell broadcast capabilities`.
 
-**op6t3 собран, но не установлен:** установка перезапускает ModemManager, поэтому ставить прямо перед перезагрузкой:
+**op6t3 установлен (проверено 25.12).** Установка перезапускает ModemManager, поэтому ставить прямо перед перезагрузкой:
 
     cd ~/modem-ims/rpm/RPMS/aarch64 && sudo rpm -Uvh ModemManager-1*.rpm libmm-glib-1*.rpm libmm-glib-gir-1*.rpm ModemManager-devel-1*.rpm libmm-glib-devel-1*.rpm
     systemctl --user enable cellbroadcastd && sudo reboot

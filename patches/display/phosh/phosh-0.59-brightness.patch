@@ -1,5 +1,5 @@
 Smooth automatic brightness (a step every frame or two instead of every 150-400 ms), the high
-brightness mode of the OnePlus 6T's panel in direct sunlight, and DC dimming (GSettings
+brightness mode of the OnePlus 6T's panel after 3 s of direct sunlight, and DC dimming (GSettings
 mobi.phosh.shell.brightness dc-dimming). Needs ../kernel/0066 for the high brightness mode.
 On top of ../../aod/phosh/.
 
@@ -205,7 +205,6 @@ index 40a9656..d81cfae 100644
  
  
 diff --git a/src/brightness-manager.c b/src/brightness-manager.c
-index 1585fa1..d15d6e2 100644
 --- a/src/brightness-manager.c
 +++ b/src/brightness-manager.c
 @@ -16,6 +16,10 @@
@@ -219,7 +218,7 @@ index 1585fa1..d15d6e2 100644
  #define KEYBINDINGS_SCHEMA_ID "org.gnome.shell.keybindings"
  #define KEYBINDING_KEY_BRIGHTNESS_UP "screen-brightness-up"
  #define KEYBINDING_KEY_BRIGHTNESS_DOWN "screen-brightness-down"
-@@ -27,6 +31,17 @@
+@@ -27,6 +31,18 @@
  #define BRIGHTNESS_SCHEMA_ID "mobi.phosh.shell.brightness"
  #define BRIGHTNESS_KEY_AUTO_BRIGHTNESS_OFFSET "auto-brightness-offset"
  
@@ -232,24 +231,25 @@ index 1585fa1..d15d6e2 100644
 +#define HBM_MIN_BASE      1.25 /* Only the brightest bucket: on over 7000 lux, off below 5000 */
 +#define HBM_MAX_TEMP      450  /* Battery, 0.1 °C */
 +#define HBM_RESUME_TEMP   420
-+#define HBM_RENEW_SECONDS 60
++#define HBM_DELAY_SECONDS 3    /* Not for a glint of the sun */
++#define HBM_RENEW_SECONDS 10   /* Also comes back so soon after the screen was off */
 +
  /**
   * PhoshBrightnessManager:
   *
-@@ -75,6 +90,11 @@ struct _PhoshBrightnessManager {
-     gboolean can_night_light;
+@@ -76,6 +92,11 @@ struct _PhoshBrightnessManager {
    } auto_brightness;
  
-+  struct {
+   struct {
 +    gboolean on;
 +    uint     id;
 +  } hbm;
 +
-   struct {
++  struct {
      double target;
      double start;
-@@ -97,6 +117,69 @@ G_DEFINE_TYPE_WITH_CODE (PhoshBrightnessManager,
+     double interval;
+@@ -97,6 +118,72 @@ G_DEFINE_TYPE_WITH_CODE (PhoshBrightness
                           G_IMPLEMENT_INTERFACE (PHOSH_DBUS_TYPE_BRIGHTNESS,
                                                  phosh_brightness_manager_brightness_init))
  
@@ -275,7 +275,22 @@ index 1585fa1..d15d6e2 100644
 +}
 +
 +
-+static gboolean on_hbm_renew (gpointer user_data);
++static gboolean
++on_hbm_timeout (gpointer user_data)
++{
++  PhoshBrightnessManager *self = user_data;
++  gboolean want = !hbm_too_hot (self->hbm.on);
++
++  if (want || self->hbm.on)
++    self->hbm.on = hbm_write (want) && want;
++  g_debug ("High brightness mode: %d", self->hbm.on);
++
++  /* Renew it, or look again in case it was only too hot */
++  self->hbm.id = g_timeout_add_seconds (HBM_RENEW_SECONDS, on_hbm_timeout, self);
++
++  return G_SOURCE_REMOVE;
++}
++
 +
 +static void
 +update_hbm (PhoshBrightnessManager *self)
@@ -289,37 +304,25 @@ index 1585fa1..d15d6e2 100644
 +    phosh_auto_brightness_get_brightness (self->auto_brightness.tracker) > HBM_MIN_BASE &&
 +    phosh_backlight_get_relative (self->backlight) > 0.999;
 +
-+  /* Look again later in case it's only too hot */
-+  if (want && !self->hbm.id)
-+    self->hbm.id = g_timeout_add_seconds (HBM_RENEW_SECONDS, on_hbm_renew, self);
-+  else if (!want)
-+    g_clear_handle_id (&self->hbm.id, g_source_remove);
-+
-+  want = want && !hbm_too_hot (self->hbm.on);
-+  if (!want && !self->hbm.on)
++  if (want) {
++    if (!self->hbm.id)
++      self->hbm.id = g_timeout_add_seconds (HBM_DELAY_SECONDS, on_hbm_timeout, self);
 +    return;
++  }
 +
-+  self->hbm.on = hbm_write (want) && want;
-+  g_debug ("High brightness mode: %d", self->hbm.on);
-+}
-+
-+
-+static gboolean
-+on_hbm_renew (gpointer user_data)
-+{
-+  PhoshBrightnessManager *self = user_data;
-+
-+  self->hbm.id = 0;
-+  update_hbm (self);
-+
-+  return G_SOURCE_REMOVE;
++  g_clear_handle_id (&self->hbm.id, g_source_remove);
++  if (self->hbm.on) {
++    hbm_write (FALSE);
++    self->hbm.on = FALSE;
++    g_debug ("High brightness mode: 0");
++  }
 +}
 +
 +
  /* https://en.wikipedia.org/wiki/Smoothstep */
  static double
  smoothstep (float t)
-@@ -124,6 +207,7 @@ on_transition_step (gpointer user_data)
+@@ -124,6 +211,7 @@ on_transition_step (gpointer user_data)
    if (self->transition.elapsed >= self->transition.duration) {
      g_debug ("Brightness transition done at %f, target: %f", next, self->transition.target);
      phosh_backlight_set_relative (self->backlight, next);
@@ -327,7 +330,7 @@ index 1585fa1..d15d6e2 100644
      goto end;
    }
  
-@@ -142,12 +226,13 @@ on_transition_step (gpointer user_data)
+@@ -142,12 +230,13 @@ on_transition_step (gpointer user_data)
  #define AUTO_DOWN_INTERVAL 400 /* ms */
  #define AUTO_MAX_DURATION  4000 /* ms */
  #define AUTO_STEP_CHANGE   0.025
@@ -342,7 +345,7 @@ index 1585fa1..d15d6e2 100644
  
    g_clear_handle_id (&self->transition.id, g_source_remove);
  
-@@ -155,17 +240,13 @@ transition_to_brightness (PhoshBrightnessManager *self, double target)
+@@ -155,17 +244,13 @@ transition_to_brightness (PhoshBrightnes
    if (G_APPROX_VALUE (current, self->transition.target, DBL_EPSILON))
      return;
  
@@ -364,7 +367,7 @@ index 1585fa1..d15d6e2 100644
  
    g_debug ("Starting auto brightness transition from %.2f to %.2f, duration: %.2fms",
             self->transition.start, self->transition.target, self->transition.duration);
-@@ -251,6 +332,7 @@ on_auto_brightness_changed (PhoshBrightnessManager *self)
+@@ -251,6 +336,7 @@ on_auto_brightness_changed (PhoshBrightn
    new_brightness = calc_auto_brightness (self);
  
    transition_to_brightness (self, new_brightness);
@@ -372,7 +375,7 @@ index 1585fa1..d15d6e2 100644
  }
  
  
-@@ -321,6 +403,7 @@ on_ambient_auto_brightness_changed (PhoshBrightnessManager *self,
+@@ -321,6 +407,7 @@ on_ambient_auto_brightness_changed (Phos
    } else {
      if (self->backlight)
        value = phosh_backlight_get_relative (self->backlight);
@@ -380,7 +383,7 @@ index 1585fa1..d15d6e2 100644
    }
  
    gtk_adjustment_set_value (self->adjustment, value);
-@@ -397,6 +480,7 @@ phosh_brightness_manager_handle_set_dimming (PhoshDBusBrightness   *object,
+@@ -397,6 +484,7 @@ phosh_brightness_manager_handle_set_dimm
    double target;
  
    g_debug ("Dimming: %s", arg_enable ? "enabled" : "disabled");
@@ -388,7 +391,7 @@ index 1585fa1..d15d6e2 100644
  
    if (!self->backlight) {
      g_dbus_method_invocation_return_error (invocation,
-@@ -427,6 +511,7 @@ phosh_brightness_manager_handle_set_dimming (PhoshDBusBrightness   *object,
+@@ -427,6 +515,7 @@ phosh_brightness_manager_handle_set_dimm
      phosh_backlight_set_relative (self->backlight, target);
  
   done:
@@ -396,7 +399,7 @@ index 1585fa1..d15d6e2 100644
    phosh_dbus_brightness_complete_set_dimming (object, invocation);
    return TRUE;
  }
-@@ -511,6 +596,7 @@ on_value_changed (PhoshBrightnessManager *self, GtkAdjustment *adjustment)
+@@ -511,6 +600,7 @@ on_value_changed (PhoshBrightnessManager
    self->setting_brightness = TRUE;
    phosh_backlight_set_relative (self->backlight, new_brightness);
    self->setting_brightness = FALSE;
@@ -404,7 +407,7 @@ index 1585fa1..d15d6e2 100644
  }
  
  
-@@ -742,6 +828,7 @@ phosh_brightness_manager_dispose (GObject *object)
+@@ -742,6 +832,7 @@ phosh_brightness_manager_dispose (GObjec
    PhoshBrightnessManager *self = PHOSH_BRIGHTNESS_MANAGER (object);
  
    g_clear_handle_id (&self->transition.id, g_source_remove);

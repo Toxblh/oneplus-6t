@@ -11,11 +11,12 @@ color_mode  default (what the driver has always set), oneplus, srgb, p3, native.
 Sequences: qcom,mdss-dsi-panel-hbm-on-command-5, -aod-on-command-1/-3,
 -aod-off-new-command, -display-{srgb-color,p3,wide-color}-mode-on-command and
 -seed-command of dsi-panel-samsung_s6e3fc2x01.dtsi. All of them are sent under
-one lock and only to an enabled panel. On top of 0065; replaces the separate
-module aod/kernel/op6t_panel_aod.c.
+one lock and only to an enabled panel. If a transfer fails on the way, high
+brightness counts as on and turning it off is tried again every 5 s.
+On top of 0065; replaces the separate module aod/kernel/op6t_panel_aod.c.
 ---
---- a/drivers/gpu/drm/panel/panel-samsung-s6e3fc2x01.c	2026-12-23 22:22:31.942373886 +0000
-+++ b/drivers/gpu/drm/panel/panel-samsung-s6e3fc2x01.c	2026-12-23 22:22:46.115059564 +0000
+--- a/drivers/gpu/drm/panel/panel-samsung-s6e3fc2x01.c
++++ b/drivers/gpu/drm/panel/panel-samsung-s6e3fc2x01.c
 @@ -7,10 +7,13 @@
  #include <linux/delay.h>
  #include <linux/gpio/consumer.h>
@@ -30,12 +31,13 @@ module aod/kernel/op6t_panel_aod.c.
  #include <linux/backlight.h>
  
  #include <video/mipi_display.h>
-@@ -22,12 +25,46 @@
+@@ -22,12 +25,47 @@
  
  #define MCS_ELVSS_ON            0xb1
  
 +/* High brightness wears the panel and heats it: needs to be asked for again */
 +#define HBM_TIMEOUT_MS		(120 * MSEC_PER_SEC)
++#define HBM_RETRY_MS		(5 * MSEC_PER_SEC)
 +
  struct samsung_s6e3fc2x01 {
  	struct drm_panel panel;
@@ -77,7 +79,7 @@ module aod/kernel/op6t_panel_aod.c.
  
  static const struct regulator_bulk_data s6e3fc2x01_supplies[] = {
  	{ .supply = "vddio" },
-@@ -62,6 +99,19 @@
+@@ -62,6 +100,19 @@
  	usleep_range(5000, 6000);
  }
  
@@ -97,7 +99,7 @@ module aod/kernel/op6t_panel_aod.c.
  static int s6e3fc2x01_on(struct samsung_s6e3fc2x01 *ctx)
  {
  	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
-@@ -137,17 +187,7 @@
+@@ -137,17 +188,7 @@
  	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x78);
  	mipi_dsi_usleep_range(&dsi_ctx, 10000, 11000);
  
@@ -116,7 +118,7 @@ module aod/kernel/op6t_panel_aod.c.
  
  	mipi_dsi_usleep_range(&dsi_ctx, 10000, 11000);
  
-@@ -163,6 +203,10 @@
+@@ -163,6 +204,10 @@
  	mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
  	s6e3fc2x01_test_key_off_lvl1(&dsi_ctx);
  
@@ -127,7 +129,7 @@ module aod/kernel/op6t_panel_aod.c.
  	return dsi_ctx.accum_err;
  }
  
-@@ -200,6 +244,14 @@
+@@ -200,6 +245,14 @@
  {
  	struct samsung_s6e3fc2x01 *ctx = to_samsung_s6e3fc2x01(panel);
  
@@ -142,7 +144,7 @@ module aod/kernel/op6t_panel_aod.c.
  	s6e3fc2x01_off(ctx);
  
  	return 0;
-@@ -264,11 +316,22 @@
+@@ -264,11 +317,22 @@
  	.get_modes = s6e3fc2x01_get_modes,
  };
  
@@ -168,7 +170,7 @@ module aod/kernel/op6t_panel_aod.c.
  
  	/*
  	 * The DSI link may be going down: drm_panel_disable() blanks the backlight
-@@ -277,21 +340,207 @@
+@@ -277,21 +341,211 @@
  	if (backlight_is_blank(bl))
  		return 0;
  
@@ -216,8 +218,12 @@ module aod/kernel/op6t_panel_aod.c.
 +	} else {
 +		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_CONTROL_DISPLAY, 0x20);
 +	}
-+	if (dsi_ctx.accum_err)
++	if (dsi_ctx.accum_err) {
++		/* May have come through in part: count as on, to be turned off again */
++		ctx->hbm = true;
++		mod_delayed_work(system_percpu_wq, &ctx->hbm_off, msecs_to_jiffies(HBM_RETRY_MS));
 +		return dsi_ctx.accum_err;
++	}
 +
 +	ctx->hbm = on;
 +
@@ -300,7 +306,7 @@ module aod/kernel/op6t_panel_aod.c.
 +			return ret;
 +	}
 +	if (on)
-+		mod_delayed_work(system_wq, &ctx->hbm_off, msecs_to_jiffies(HBM_TIMEOUT_MS));
++		mod_delayed_work(system_percpu_wq, &ctx->hbm_off, msecs_to_jiffies(HBM_TIMEOUT_MS));
 +	else
 +		cancel_delayed_work(&ctx->hbm_off);
 +
@@ -383,7 +389,7 @@ module aod/kernel/op6t_panel_aod.c.
  static struct backlight_device *
  s6e3fc2x01_create_backlight(struct mipi_dsi_device *dsi)
  {
-@@ -333,6 +582,8 @@
+@@ -333,6 +587,8 @@
  				     "Failed to get reset-gpios\n");
  
  	ctx->dsi = dsi;
@@ -392,7 +398,7 @@ module aod/kernel/op6t_panel_aod.c.
  	mipi_dsi_set_drvdata(dsi, ctx);
  
  	dsi->lanes = 4;
-@@ -369,6 +620,7 @@
+@@ -369,6 +625,7 @@
  		dev_err(&dsi->dev, "Failed to detach from DSI host: %d\n", ret);
  
  	drm_panel_remove(&ctx->panel);
@@ -400,7 +406,7 @@ module aod/kernel/op6t_panel_aod.c.
  }
  
  static const struct of_device_id s6e3fc2x01_of_match[] = {
-@@ -383,6 +635,7 @@
+@@ -383,6 +640,7 @@
  	.driver = {
  		.name = "panel-samsung-s6e3fc2x01",
  		.of_match_table = s6e3fc2x01_of_match,

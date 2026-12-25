@@ -1,0 +1,29 @@
+Subject: [PATCH] ASoC: qcom: sdm845: 24 bits for SLIMBUS_1_RX
+
+Boots and probes fine on op6t1 #8, not listened to yet: see docs/hardware/audio-codec.md.
+
+Every back end is cut to S16_LE. SLIMBUS_1_RX feeds the headphones on the
+OnePlus 6/6T, the codec and the DSP port take S24_LE there (24 bits in a 32-bit
+slot, the format the vendor kernel uses). The rate stays 48 kHz.
+
+snd_mask_set_format() only adds a bit and params_format() returns the lowest
+one, so the mask is cleared first. For the other ports the result is the same.
+
+---
+--- a/sound/soc/qcom/sdm845.c
++++ b/sound/soc/qcom/sdm845.c
+@@ -532,10 +532,13 @@
+ 	struct snd_interval *channels = hw_param_interval(params,
+ 					SNDRV_PCM_HW_PARAM_CHANNELS);
+ 	struct snd_mask *fmt = hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT);
++	/* AIF2 of the codec: the headphones on OnePlus 6/6T */
++	bool hph = snd_soc_rtd_to_cpu(rtd, 0)->id == SLIMBUS_1_RX;
+ 
+ 	rate->min = rate->max = DEFAULT_SAMPLE_RATE_48K;
+ 	channels->min = channels->max = 2;
+-	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
++	snd_mask_none(fmt);
++	snd_mask_set_format(fmt, hph ? SNDRV_PCM_FORMAT_S24_LE : SNDRV_PCM_FORMAT_S16_LE);
+ 
+ 	return 0;
+ }

@@ -29,7 +29,7 @@
 
 Name: phosh
 Version: %ver_major.0
-Release: alt1.op6t4%beta
+Release: alt1.op6t5%beta
 
 Summary: A pure Wayland shell for mobile devices
 License: GPL-3.0-or-later
@@ -363,6 +363,9 @@ xvfb-run %__meson_test
 }
 
 %changelog
+* Fri Dec 25 2026 OnePlus 6T local build <root@localhost> 0.59.0-alt1.op6t5
+- high brightness mode: only after 3 s of sunlight, temperature checked every 10 s
+
 * Thu Dec 24 2026 OnePlus 6T local build <root@localhost> 0.59.0-alt1.op6t4
 - less work per frame: icons, popovers, slider shadow
 
