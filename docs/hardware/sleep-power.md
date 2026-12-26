@@ -100,3 +100,14 @@ Wi-Fi во сне теперь остаётся на связи (`patches/sleep/
 - [../../patches/kernel-next/README.md](../../patches/kernel-next/README.md): op6t2 на телефоне.
 - [qcom-stats.yaml](https://raw.githubusercontent.com/torvalds/linux/master/Documentation/devicetree/bindings/soc/qcom/qcom-stats.yaml): что считает статистика сна.
 - `sdm845.dtsi` (`idle-states`), `cpuidle-psci-domain.c`.
+
+**26.12, Luch без лишнего поиска.** Сборка ветки `quiet-discovery` на телефоне, по 100 с, список экранов закрыт, телефон не спит:
+
+| Отправлено телефоном | 0.8.1 | новая |
+|---|---|---|
+| подключения к порту 47800 | 17 | 0 |
+| SSDP по Wi-Fi / по LTE | 4 / 4 | 0 / 0 |
+| всего пакетов по Wi-Fi, все программы | 205 | 71 |
+
+Входящих подключений в обоих замерах по 10: их шлют другие устройства со старым Luch, пока их не обновят. Расход и сон с новой версией не измерены.
+Откат: программы 0.8.1 лежат в `~/luch.0.8.1`, скопировать в `~/.local/bin`, `luch-kms` ещё и в `/usr/local/libexec/luch` с `setcap cap_sys_admin=ep`.
