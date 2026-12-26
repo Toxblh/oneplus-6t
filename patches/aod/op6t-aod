@@ -144,16 +144,20 @@ def finger_picture(level):
     cr.translate(FS / 2, FS / 2)
     v = grey(NITS, level, PANEL_LP) * FINGER
     cr.set_source_rgb(v, v, v)
-    cr.set_line_width(2.4)
+    cr.scale(2, 2)
+    cr.set_line_width(1.2)
     cr.set_line_cap(cairo.LINE_CAP_ROUND)
-    cr.set_dash([4.5, 6.5])                                # the round ends add 2.4 to each dash
-    cr.arc(0, 2, 38, math.radians(232), math.radians(308))  # the ridge on top, then three loops, open below
-    cr.stroke()
-    for r, left, right in ((29, 14, 14), (19, 24, 20), (9, 30, 27)):
-        cr.move_to(-r * 0.93, left)
-        cr.curve_to(-r * 1.08, left * 0.6, -r, 6, -r, 2)
-        cr.arc(0, 2, r, math.pi, 2 * math.pi)
-        cr.curve_to(r, 6, r * 1.08, right * 0.6, r * 0.93, right)
+    cr.set_dash([2.2, 2.9])                                # the round ends add 1.2 to each dash
+    # a start, then curves of three points: two ridges on top, the whorl, the ridge below
+    for (x, y), *curves in (((-10, -15.5), (-3.5, -18.7, 3.5, -18.7, 10, -15.5)),
+                            ((-13, -5), (-7, -13.4, 7, -13.4, 13, -5)),
+                            ((-10.6, 9.8), (-14, -1, -7.5, -5, 0, -5), (7, -5, 11.4, 0, 11.4, 5.4),
+                             (11.4, 11.2, 5.4, 11.4, 3.8, 7.4), (2.5, 4.2, 2.2, 1.6, -1, 1.6),
+                             (-3.5, 1.6, -5, 3.5, -5, 5.6), (-5, 9, -3.2, 11.4, -.8, 13)),
+                            ((-8.2, 14.8), (-3.4, 19, 3.4, 19, 8.2, 14.8))):
+        cr.move_to(x, y)
+        for c in curves:
+            cr.curve_to(*c)
         cr.stroke()
     img.flush()
     return img
