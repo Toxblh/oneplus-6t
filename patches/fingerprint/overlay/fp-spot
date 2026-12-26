@@ -371,6 +371,19 @@ def test(secs):
     print("ok")
 
 
+def finger_needed(bus):
+    """Whether fprintd wants a finger right now."""
+    def call(path, iface, method, args=None):
+        return bus.call_sync("net.reactivated.Fprint", path, iface, method, args, None,
+                             Gio.DBusCallFlags.NO_AUTO_START, 2000, None).unpack()[0]
+    try:
+        dev = call("/net/reactivated/Fprint/Manager", "net.reactivated.Fprint.Manager", "GetDefaultDevice")
+        return call(dev, "org.freedesktop.DBus.Properties", "Get",
+                    GLib.Variant("(ss)", ("net.reactivated.Fprint.Device", "finger-needed")))
+    except GLib.Error:                                    # not running, or no sensor
+        return False
+
+
 def main():
     if sys.argv[1:2] == ["--test"]:
         return test(float(sys.argv[2]) if len(sys.argv) > 2 else 2)
@@ -385,6 +398,8 @@ def main():
         if mon is None or mon.poll() is not None:
             mon = subprocess.Popen(["gdbus", "monitor", "--system", "--dest", "net.reactivated.Fprint"],
                                    stdout=subprocess.PIPE, text=True, bufsize=1)
+            if finger_needed(bl.bus):                     # since before we listened: no signal will tell
+                spot.show()
         ready = wait(spot, hide_at, mon.stdout, aod.stdout)
         if aod.stdout in ready:
             line = aod.stdout.readline()

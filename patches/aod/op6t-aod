@@ -44,7 +44,8 @@ FULL_NITS, GAMMA = 430, 2.2             # the panel at full backlight, and its g
 W, H = 1080, 2340                       # panel, physical pixels
 CW, CH = 760, 420                       # the clock's picture
 FX, FY = map(int, os.environ.get("FP_SPOT", "531 2053 100").split()[:2])  # the sensor, as in fp-spot
-FS, FMOVE = 132, 28                     # its mark, and how far that wanders: stays within the sensor's 200 x 200
+FS, FMOVE = 84, 28                      # its mark, and how far that wanders: stays within the sensor's 200 x 200
+FINGER = 0.45                           # pixel value of the mark against the clock: about 1/6 of the light
 BACKLIGHT = "/sys/class/backlight/ae94000.dsi.0/"
 LP_ATTR = BACKLIGHT + "device/aod"      # ../display/kernel/0066
 NAME = "ru.op6t.Aod"                    # on the session bus while shown: phosh hides its top bar
@@ -137,23 +138,23 @@ def picture(level, icons, now):
 
 
 def finger_picture(level):
-    """A fingerprint in thin grey lines, FS x FS, half as bright as the clock."""
+    """A small fingerprint in thin dashed lines, FS x FS, much darker than the clock; the manner of Android's."""
     img = cairo.ImageSurface(cairo.FORMAT_ARGB32, FS, FS)
     cr = cairo.Context(img)
-    cr.translate(FS / 2, FS / 2 + 16)                    # the ridges reach further up than down
-    v = grey(NITS / 2, level, PANEL_LP)
+    cr.translate(FS / 2, FS / 2)
+    v = grey(NITS, level, PANEL_LP) * FINGER
     cr.set_source_rgb(v, v, v)
-    cr.set_line_width(2.5)
+    cr.set_line_width(2.4)
     cr.set_line_cap(cairo.LINE_CAP_ROUND)
-    # ridges: radius, then from and to in degrees, 270 is up
-    for r, *arcs in ((7, (150, 395)), (17, (130, 300), (325, 420)), (27, (115, 215), (235, 410)),
-                     (37, (140, 330), (350, 400)), (47, (160, 250), (268, 385)), (56, (205, 335))):
-        for a, b in arcs:
-            cr.save()
-            cr.scale(0.86, 1.08)
-            cr.arc(0, 0, r, math.radians(a), math.radians(b))
-            cr.restore()
-            cr.stroke()
+    cr.set_dash([4.5, 6.5])                                # the round ends add 2.4 to each dash
+    cr.arc(0, 2, 38, math.radians(232), math.radians(308))  # the ridge on top, then three loops, open below
+    cr.stroke()
+    for r, left, right in ((29, 14, 14), (19, 24, 20), (9, 30, 27)):
+        cr.move_to(-r * 0.93, left)
+        cr.curve_to(-r * 1.08, left * 0.6, -r, 6, -r, 2)
+        cr.arc(0, 2, r, math.pi, 2 * math.pi)
+        cr.curve_to(r, 6, r * 1.08, right * 0.6, r * 0.93, right)
+        cr.stroke()
     img.flush()
     return img
 
