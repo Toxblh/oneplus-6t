@@ -4,7 +4,8 @@
 
 When phosh turns the locked screen off, puts a black overlay with a clock on it and turns the
 screen back on. Any reason to use the phone (power key, double tap, finger on the sensor, call,
-notification) removes the overlay; pocket, night and suspend turn the screen off as usual.
+notification) removes the overlay; pocket, lying face down, AOD_OFF and suspend turn the screen off as usual.
+While the clock shows, the phone does not go to sleep by itself: in sleep the panel is off.
 
 Proximity is not watched all the time: one reading before the clock shows, one a minute, and one
 for a finger or a double tap, as pocketd does. Pocketd leaves the screen alone while NAME is owned.
@@ -14,6 +15,7 @@ Raw Wayland client on the connection class of fp-spot, proximity from pocketd. K
   AOD_OFF=23:00-07:00    hours without it, empty = never off
   AOD_WARM=20:00-23:00   hours of a warm white, as a night light
   AOD_RED=23:00-07:00    hours of red, which spares eyes used to the dark
+  AOD_SLEEP_BELOW=20     % of battery without a charger from which the phone may sleep under the clock
   AOD_PANEL_LP=0         10 or 50 = use the panel's low power mode of so many nits (../display/kernel/0066)
 Usage: op6t-aod | op6t-aod --selftest | op6t-aod --png FILE
 """
@@ -54,6 +56,7 @@ BACKLIGHT = "/sys/class/backlight/ae94000.dsi.0/"
 LP_ATTR = BACKLIGHT + "device/aod"      # ../display/kernel/0066
 NAME = "ru.op6t.Aod"                    # on the session bus while shown: phosh hides its top bar
 TAP, GAP, NEAR = 0.25, 0.3, 120         # double tap as in dt2w: s, s, panel pixels
+SLEEP_BELOW = int(os.environ.get("AOD_SLEEP_BELOW", "20"))
 ASK = 0.3                               # s to wait for proximity
 RESUME_DELAY = 5                        # s after a suspend, the phone often goes right back
 
@@ -101,6 +104,19 @@ def battery():
             return f.read().strip() + " %"
     except OSError:
         return ""
+
+
+def plugged():
+    try:
+        with open("/sys/class/power_supply/pmi8998-charger/online") as f:
+            return f.read().strip() == "1"
+    except OSError:
+        return False
+
+
+def stay_awake(on_charger, percent):
+    """Whether the clock is worth the battery; percent as from battery()."""
+    return on_charger or not percent or int(percent.split()[0]) > SLEEP_BELOW
 
 
 def app_icon(names):
@@ -180,13 +196,13 @@ def finger_picture(level):
     return img
 
 
-def charge_lines(facts, plugged, percent):
+def charge_lines(facts, on_charger, percent):
     """What to say of the charger, a line each; facts are those of op6t-charge."""
     if facts:
         kind, watts, limit, left = facts
         goal = "полной зарядки" if limit >= 100 else f"{limit} %"
         return [f"{left} до {goal}" if left else "Идёт зарядка", f"{kind} • {watts}"]
-    return [f"Заряжено: {percent}"] if plugged else []
+    return [f"Заряжено: {percent}"] if on_charger else []
 
 
 def text_picture(level, lines):
@@ -247,6 +263,7 @@ class Aod:
             self.pocket = load("pocketd")
         except (OSError, ImportError) as e:
             log("no proximity:", e)
+        self.watch_facing()
         try:
             self.charge = load("op6t-charge")
         except (OSError, ImportError) as e:
@@ -297,6 +314,8 @@ class Aod:
         self.taps, self.down = None, None
         self.icons, self.owner, self.tick, self.key_timer = [], 0, 0, 0
         self.inhibit = None
+        self.face_down = False
+        self.awake = None               # cookie of the session manager: no sleep by itself
 
     # Wayland
 
@@ -405,10 +424,8 @@ class Aod:
 
     def charging(self):
         try:
-            with open("/sys/class/power_supply/pmi8998-charger/online") as f:
-                plugged = f.read().strip() == "1"
-            return charge_lines(self.charge.current(self.charge.facts), plugged, battery())
-        except (OSError, AttributeError) as e:            # no op6t-charge
+            return charge_lines(self.charge.current(self.charge.facts), plugged(), battery())
+        except AttributeError as e:                       # no op6t-charge
             log("charging:", e)
             return []
 
@@ -433,7 +450,8 @@ class Aod:
 
     def update(self):
         """Bring the screen in line with the state; call after any change."""
-        idle = self.wanted and self.locked and not self.sleeping and not night(OFF, datetime.datetime.now().time())
+        idle = (self.wanted and self.locked and not self.sleeping and not self.face_down
+                and not night(OFF, datetime.datetime.now().time()))
         if not idle:
             self.near = None
         elif self.near is None:
@@ -454,6 +472,7 @@ class Aod:
         if self.owner and not show:
             Gio.bus_unown_name(self.owner)
             self.owner = 0
+        self.keep_awake(show and stay_awake(plugged(), battery()))
         # the clock, and the end of the night
         if self.tick:
             GLib.source_remove(self.tick)
@@ -470,6 +489,61 @@ class Aod:
         else:
             self.check()
         return False
+
+    def keep_awake(self, on):
+        if on == (self.awake is not None):
+            return
+        call = (lambda m, v: self.ses.call_sync("org.gnome.SessionManager", "/org/gnome/SessionManager",
+                                                "org.gnome.SessionManager", m, v, None, 0, 2000, None).unpack())
+        try:
+            if on:
+                self.awake = call("Inhibit", GLib.Variant("(susu)", ("op6t-aod", 0, "always-on clock", 4)))[0]
+            else:
+                cookie, self.awake = self.awake, None
+                call("Uninhibit", GLib.Variant("(u)", (cookie,)))
+        except GLib.Error as e:
+            log("sleep:", e.message)
+
+    def watch_facing(self):
+        """The sensor hub tells when the phone is turned over; nothing runs here until then."""
+        try:
+            import see                                    # found by pocketd
+            sock = see.See()
+            uid = {k: v[0] for k, v in sock.lookup(["facing", "gravity"]).items()}
+            sock.request(uid["facing"], 514)
+        except (OSError, ImportError, LookupError) as e:
+            return log("no facing:", e)
+
+        def side():
+            """The codes of "facing" are not documented, gravity is plain: z is up from the screen."""
+            one = see.See()
+            try:
+                one.request(uid["gravity"], 513, b"\x0d" + struct.pack("<f", 10))
+                end = time.monotonic() + 0.5
+                while (left := end - time.monotonic()) > 0:
+                    for u, mid, _, p in one.recv(left) or []:
+                        if u == uid["gravity"] and mid == 1025:
+                            return see.floats(see.parse(p))[2]
+            finally:
+                one.s.close()
+            return 0
+
+        def ready(*_):
+            try:
+                if not any(u == uid["facing"] and mid == 1024 for u, mid, _, _ in sock.recv(0.01) or []):
+                    return True
+                down = side() < -8
+            except (OSError, LookupError, ValueError) as e:
+                log("facing:", e)                         # the sensor hub is gone: do without
+                self.face_down = False
+                return False
+            if down != self.face_down:
+                print("face", "down" if down else "up", flush=True)
+                self.face_down = down
+                self.update()
+            return True
+        GLib.io_add_watch(sock.fileno(), GLib.PRIORITY_DEFAULT, GLib.IO_IN | GLib.IO_ERR | GLib.IO_HUP, ready)
+        self.facing = sock
 
     def wake(self, why):
         """Give the screen back to phosh."""
@@ -696,6 +770,7 @@ def selftest():
     assert ink(.5, t(12)) == (.5, .5, .5) and ink(.5, t(3))[1:] == (0, 0) and ink(.5, t(21))[0] > ink(.5, t(21))[2] > 0
     assert charge_lines(("USB PD", "6,7 Вт", 80, "45 мин"), True, "35 %") == ["45 мин до 80 %", "USB PD • 6,7 Вт"]
     assert charge_lines(None, True, "80 %") == ["Заряжено: 80 %"] and charge_lines(None, False, "80 %") == []
+    assert stay_awake(True, "5 %") and stay_awake(False, "21 %") and not stay_awake(False, "20 %")
     a = (0, 0.1, 500, 900, 3)
     assert double_tap(a, (0.3, 0.4, 520, 910, 0)) and not double_tap(None, a)
     assert not double_tap(a, (0.6, 0.7, 500, 900, 0)), "too slow"
@@ -706,6 +781,7 @@ def selftest():
     class Fake(Aod):
         def __init__(self, near=False):
             self.init_state()
+            self.kept = []
             self.out, self.covered, self.ses = [], near, None
             self.locked, self.on = True, True
 
@@ -715,6 +791,7 @@ def selftest():
 
         def unmap(self): self.surf = self.ready = None
         def draw(self): pass
+        def keep_awake(self, on): self.kept = on
         def ask(self, fn): fn(self.covered)
 
         def set_power(self, on):
@@ -736,6 +813,9 @@ def selftest():
         a.on_power(False); assert a.on and a.surf, "blanked again"
         a.key_at = time.monotonic(); a.on_power(False); assert a.on and not a.surf, "power key"
         a.on_power(False); a.on_power(False)
+        assert a.kept, "awake under the clock"
+        a.face_down = True; a.update(); assert not a.on and not a.surf and not a.kept, "on its face"
+        a.face_down = False; a.update(); assert a.on and a.surf and a.kept, "turned back"
         a.sleeping = True; a.update(); assert not a.on and not a.surf and not a.owner, "suspend"
         a.on_power(True); assert not a.wanted, "lit by phosh"
         a = Fake(); a.locked = False; a.on_power(False); assert a.out == [], "not locked: stays off"
