@@ -131,6 +131,7 @@ def align(late, period, line, room):
 
 
 def cmd_sof(csid, n=60):
+    awake()
     prev = None
     for i, (seq, t) in enumerate(Sof(csid)):
         print(seq, f'{t:.6f}', f'{(t - prev) * 1e3:.3f} мс' if prev else '')
@@ -174,7 +175,18 @@ def cmd_ois(sensor, seconds=5):
         print(*out, sep=',')
 
 
+def awake():
+    """FRAME_SYNC and buffer times are taken in the interrupt: a sleeping CPU answers up to 2.6 ms late. Held awake: 0.01 ms."""
+    try:
+        f = os.open('/dev/cpu_dma_latency', os.O_WRONLY)
+        os.write(f, struct.pack('i', 50))
+        return f            # in force while it is open
+    except OSError:
+        print('нет прав на /dev/cpu_dma_latency: метки времени гуляют до 2,6 мс, запустите от root', file=sys.stderr)
+
+
 def cmd_sync(csid0, csid1, sensor1):
+    awake()
     a, b = Sof(csid0), Sof(csid1)
     fd = os.open(sensor1, os.O_RDWR)
     w, h = size(sensor1)
@@ -196,7 +208,8 @@ def cmd_sync(csid0, csid1, sensor1):
         period = (times[0][-1] - times[0][0]) / (len(times[0]) - 1)
         base = max(low, round(period / line) - h)
         late = (times[1][-1] - times[0][-1]) % period
-        extra = align(late, period, line, base - low)
+        near = min(late, period - late) < 150e-6    # good enough: a line too many would cost a whole period
+        extra = 0 if near else align(late, period, line, base - low)
         print(f'период {period * 1e3:.3f} мс, вторая {(late if late < period / 2 else late - period) * 1e3:+.3f} мс, поправка {extra} строк')
         put(fd, vblank=base + extra)
         collect(SPREAD)

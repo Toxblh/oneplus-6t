@@ -1,0 +1,248 @@
+From 46f34db7a79a671523c3572ed2f388aea7f51461 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 21:25:36 +0000
+Subject: [PATCH] 4K 60: two sessions of the encoder by turns
+
+One session makes 49-52 pictures of 4K a second. Two of them, each on a core of its own, take turns by groups of 20
+pictures, and the groups go to the file in order. The GPU no longer waits between pictures, the viewfinder shows 15 a
+second meanwhile. 4501 pictures in 75 s without a loss. "4K 60" is in the menu.
+---
+ src/camera.c |  6 ++--
+ src/video.c  | 96 +++++++++++++++++++++++++++++++++-------------------
+ 2 files changed, 65 insertions(+), 37 deletions(-)
+
+diff --git a/src/camera.c b/src/camera.c
+index 8db558e..e6e0a4b 100644
+--- a/src/camera.c
++++ b/src/camera.c
+@@ -54,7 +54,7 @@ static const Film FILMS[] = {
+ 	{ "720p 480", F519(ppp_imx519_480, 1288, 726, 4, 10, .0464f, .1876f, .9536f, .8124f), 1280, 720, 480, 16, 160000000 },
+ 	{ "4K 60", F519(ppp_imx519_4k, 4656, 2616, 8, 12, 0, .1236f, 1, .8719f), 3840, 2160, 60, 1, 40000000 },
+ };
+-#define FILMS_GOOD 5             /* 4K 30 loses up to 4 pictures of 180 in the dark; the slowed ones pass through memory; 4K 60 loses far more and is for tools/film.c */
++#define FILMS_GOOD ((int) G_N_ELEMENTS(FILMS))   /* the slowed ones pass through memory; 4K 60 needs both cores of the encoder */
+ static int film_kind;
+ int ppp_films(int which) { return !is_op6t() ? 0 : which ? 1 : FILMS_GOOD; }
+ const char *ppp_film_name(int kind) { return FILMS[CLAMP(kind, 0, (int) G_N_ELEMENTS(FILMS) - 1)].name; }
+@@ -771,7 +771,9 @@ static gpointer run(gpointer p)
+ 		 * comes first, it is quick, and every picture must be shown by its own brightness or lamp flicker shows. */
+ 		if (c->film) ppp_film_path(c);
+ 		g_mutex_lock(&c->lock); meter(c, q); movement(c, q, ms);
+-		g_mutex_lock(&c->vlock); c->view = (View) { TRUE, b.index, q->gain, q->mean, c->level, c->white, c->rg, c->bg, c->step, c->px, c->py, c->sx, c->sy, { c->px, c->py }, { 0 }, t }; if (c->film) ppp_film_view(c, &c->view); g_mutex_unlock(&c->vlock); g_atomic_int_set(&c->shown, c->seq); if (c->film && (c->film->slow == 1 || ppp_film_store(c, q->raw, t))) ppp_film_push(c, b.index, t, c->view.mean, FALSE);
++		g_mutex_lock(&c->vlock); c->view = (View) { TRUE, b.index, q->gain, q->mean, c->level, c->white, c->rg, c->bg, c->step, c->px, c->py, c->sx, c->sy, { c->px, c->py }, { 0 }, t }; if (c->film) ppp_film_view(c, &c->view); g_mutex_unlock(&c->vlock);
++		/* 4K at 60 a second leaves the GPU 2 ms a picture: the viewfinder shows 15 meanwhile */
++		if (!(c->rolling && c->film->fps > 30 && c->film->h > 1080) || c->seq - (guint) c->shown >= 4) g_atomic_int_set(&c->shown, c->seq); if (c->film && (c->film->slow == 1 || ppp_film_store(c, q->raw, t))) ppp_film_push(c, b.index, t, c->view.mean, FALSE);
+ 		g_mutex_unlock(&c->lock); if (c->isp) ppp_isp_follow(c, &c->view); g_mutex_lock(&c->lock); cells_probe(c, q); focus(c, q);
+ 		if (c->seq % (c->seq < 40 ? 8 : 24) == 1 && c->us > 200) { /* not from frames without light */ float rg, bg; c->m->eng->scene(q->gain, c->tev); g_mutex_unlock(&c->lock); if (q->raw && !q->whole) unpack(c, q); c->m->eng->estimate_light(q->map + (size_t) c->m->oy * c->stride + c->m->ox * 2, c->stride, PPP_LIVE, &rg, &bg); g_mutex_lock(&c->lock); float a = c->seq < 20 ? 1 : fabsf(rg - c->rgoal) + fabsf(bg - c->bgoal) > .08f ? .6f : .25f; /* another lamp */ c->rgoal += a * (rg - c->rgoal); c->bgoal += a * (bg - c->bgoal); }
+ 		if (c->rgoal > 0) { const float a = c->seq < 40 ? 1 : .08f; /* no steps of colour */ c->rg += a * (c->rgoal - c->rg); c->bg += a * (c->bgoal - c->bg); }
+diff --git a/src/video.c b/src/video.c
+index 2304c15..932dc01 100644
+--- a/src/video.c
++++ b/src/video.c
+@@ -210,21 +210,26 @@ static const char *NFS = "#version 300 es\nprecision highp float;out vec4 o;unif
+ /* 4K goes out as HEVC: the encoder is as fast with it and 1-2 dB cleaner. The rest is H.264, that opens everywhere. */
+ #define HEVC(w, h) ((w) * (h) > 1920 * 1088)
+ /* The hardware encoder, driven directly. The GPU draws into its input buffers, nothing is copied. */
+-#define NF 6
++#define NF 12          /* for one of a pair; alone it has FEW */
++#define FEW 6
++/* 4K at 60 a second is more than one session makes (49-52), but the chip has two cores and two sessions add up. So they take turns by
++ * groups of GROUP pictures, each beginning with a key frame, and the ready ones go to the file in the order of the groups. */
++#define GROUP 20
+ #define NC 6
+ #define OUT V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE
+-typedef struct Encoder { int fd; int dma[NF]; gboolean busy[NF]; int stride, chroma, rate, slow, fed; guint size; guint8 *coded[NC]; size_t clen[NC]; int inside; gboolean on; } Encoder;
++typedef struct Encoder { int fd; int dma[NF]; gboolean busy[NF]; int stride, chroma, rate, slow, fed; guint size; guint8 *coded[NC]; size_t clen[NC]; int inside, nf; gboolean on; struct Encoder *mate, *lead; GQueue out; int turn, given; /* the last two of the lead: whose group goes to the file, and how much of it went */ } Encoder;
++#define NONE ((GstBuffer *) 1)   /* a picture the encoder spoiled: it has its place in the group */
+ static void enc_free(Encoder *e)
+ {
+-	if (!e) return; int t = OUT; if (e->on) { ioctl(e->fd, VIDIOC_STREAMOFF, &t); t = CAPTURE; ioctl(e->fd, VIDIOC_STREAMOFF, &t); }
++	if (!e) return; enc_free(e->mate); GstBuffer *g; while ((g = g_queue_pop_head(&e->out))) if (g != NONE) gst_buffer_unref(g); int t = OUT; if (e->on) { ioctl(e->fd, VIDIOC_STREAMOFF, &t); t = CAPTURE; ioctl(e->fd, VIDIOC_STREAMOFF, &t); }
+ 	for (int i = 0; i < NC; i++) if (e->coded[i]) munmap(e->coded[i], e->clen[i]); for (int i = 0; i < NF; i++) if (e->dma[i] >= 0) close(e->dma[i]); if (e->fd >= 0) close(e->fd); g_free(e);
+ }
+ static gboolean enc_queue_coded(Encoder *e, int i) { struct v4l2_plane p = { .length = e->clen[i] }; struct v4l2_buffer b = { .index = i, .type = CAPTURE, .memory = V4L2_MEMORY_MMAP, .length = 1, .m.planes = &p }; return ioctl(e->fd, VIDIOC_QBUF, &b) == 0; }
+ /* the driver makes only the first picture an IDR, and a film without them cannot be wound: ask for one every 30 pictures */
+-static int enc_queue(Encoder *e, struct v4l2_buffer *b) { if (e->fed++ % 30 == 0) ppp_set_ctrl(e->fd, V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, 1); return ioctl(e->fd, VIDIOC_QBUF, b); }
+-static Encoder *enc_new(int w, int h, int fps, int bitrate)
++static int enc_queue(Encoder *e, struct v4l2_buffer *b) { if (e->fed++ % (e->lead ? GROUP : 30) == 0) ppp_set_ctrl(e->fd, V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, 1); return ioctl(e->fd, VIDIOC_QBUF, b); }
++static Encoder *enc_new(int w, int h, int fps, int bitrate, int nf)
+ {
+-	Encoder *e = g_new0(Encoder, 1); e->fd = -1; e->rate = 30; e->slow = 1; for (int i = 0; i < NF; i++) e->dma[i] = -1; const char *step = "open";
++	Encoder *e = g_new0(Encoder, 1); e->nf = nf; g_queue_init(&e->out); e->fd = -1; e->rate = 30; e->slow = 1; for (int i = 0; i < NF; i++) e->dma[i] = -1; const char *step = "open";
+ 	for (int i = 0; i < 40 && e->fd < 0; i++) { g_autofree char *p = g_strdup_printf("/sys/class/video4linux/video%d/name", i), *n = NULL, *d = g_strdup_printf("/dev/video%d", i); if (g_file_get_contents(p, &n, NULL, NULL) && (strstr(n, "enc-h264") || strstr(n, "venus-encoder"))) e->fd = open(d, O_RDWR | O_CLOEXEC | O_NONBLOCK); }
+ 	if (e->fd < 0) goto bad;
+ 	struct v4l2_format f = { .type = CAPTURE }; f.fmt.pix_mp.width = w; f.fmt.pix_mp.height = h; f.fmt.pix_mp.pixelformat = HEVC(w, h) ? V4L2_PIX_FMT_HEVC : V4L2_PIX_FMT_H264; f.fmt.pix_mp.num_planes = 1; f.fmt.pix_mp.plane_fmt[0].sizeimage = MAX(2 << 20, ((w + 31) & ~31) * ((h + 31) & ~31)); /* the firmware wants a byte a pixel; with less, 4K made it write out of bounds */ step = "coded format"; if (ioctl(e->fd, VIDIOC_S_FMT, &f)) goto bad;
+@@ -235,14 +240,19 @@ static Encoder *enc_new(int w, int h, int fps, int bitrate)
+ 		struct v4l2_selection cut = { .type = V4L2_BUF_TYPE_VIDEO_OUTPUT, .target = V4L2_SEL_TGT_CROP, .r = { 0, 0, w, h } }; step = "cut-out"; if (ioctl(e->fd, VIDIOC_S_SELECTION, &cut)) goto bad; e->chroma = e->stride * ((h + 31) & ~31); }
+ 	struct v4l2_streamparm sp = { .type = OUT }; sp.parm.output.timeperframe = (struct v4l2_fract) { 1, fps }; ioctl(e->fd, VIDIOC_S_PARM, &sp);
+ 	ppp_set_ctrl(e->fd, V4L2_CID_MPEG_VIDEO_BITRATE, bitrate); ppp_set_ctrl(e->fd, V4L2_CID_MPEG_VIDEO_GOP_SIZE, 300); if (HEVC(w, h)) ppp_set_ctrl(e->fd, V4L2_CID_MPEG_VIDEO_HEVC_LEVEL, V4L2_MPEG_VIDEO_HEVC_LEVEL_5_1); /* main tier: up to 40 Mbit/s */ else ppp_set_ctrl(e->fd, V4L2_CID_MPEG_VIDEO_H264_LEVEL, w * h * fps > 63000000 ? V4L2_MPEG_VIDEO_H264_LEVEL_5_1 : V4L2_MPEG_VIDEO_H264_LEVEL_4_0); ppp_set_ctrl(e->fd, V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, 1);
+-	struct v4l2_requestbuffers q = { .count = NF, .type = OUT, .memory = V4L2_MEMORY_MMAP }; step = "raw buffers"; if (ioctl(e->fd, VIDIOC_REQBUFS, &q) || q.count < NF) goto bad;
+-	for (int i = 0; i < NF; i++) { struct v4l2_exportbuffer x = { .type = OUT, .index = i, .flags = O_RDWR | O_CLOEXEC }; if (ioctl(e->fd, VIDIOC_EXPBUF, &x)) goto bad; e->dma[i] = x.fd; }
++	struct v4l2_requestbuffers q = { .count = nf, .type = OUT, .memory = V4L2_MEMORY_MMAP }; step = "raw buffers"; if (ioctl(e->fd, VIDIOC_REQBUFS, &q) || q.count < nf) goto bad;
++	for (int i = 0; i < nf; i++) { struct v4l2_exportbuffer x = { .type = OUT, .index = i, .flags = O_RDWR | O_CLOEXEC }; if (ioctl(e->fd, VIDIOC_EXPBUF, &x)) goto bad; e->dma[i] = x.fd; }
+ 	q = (struct v4l2_requestbuffers) { .count = NC, .type = CAPTURE, .memory = V4L2_MEMORY_MMAP }; step = "coded buffers"; if (ioctl(e->fd, VIDIOC_REQBUFS, &q) || q.count < NC) goto bad;
+ 	for (int i = 0; i < NC; i++) { struct v4l2_plane p = { 0 }; struct v4l2_buffer b = { .index = i, .type = CAPTURE, .memory = V4L2_MEMORY_MMAP, .length = 1, .m.planes = &p }; if (ioctl(e->fd, VIDIOC_QUERYBUF, &b)) goto bad; e->clen[i] = p.length; void *m = mmap(NULL, p.length, PROT_READ, MAP_SHARED, e->fd, p.m.mem_offset); if (m == MAP_FAILED) goto bad; e->coded[i] = m; if (!enc_queue_coded(e, i)) goto bad; }
+ 	g_debug("encoder: %dx%d, raw %u bytes, stride %d, coded %zu", w, h, e->size, e->stride, e->clen[0]);
+ 	int t = OUT; step = "start"; if (ioctl(e->fd, VIDIOC_STREAMON, &t)) goto bad; t = CAPTURE; if (ioctl(e->fd, VIDIOC_STREAMON, &t)) goto bad; e->on = TRUE; return e;
+ bad:	g_warning("encoder: %s: %s", step, g_strerror(errno)); enc_free(e); return NULL;
+ }
++static void enc_out(Encoder *e, GstAppSrc *src, GstBuffer *g)
++{
++	Encoder *l = e->lead, *n; if (!l) { if (g != NONE) gst_app_src_push_buffer(src, g); return; }
++	for (g_queue_push_tail(&e->out, g); (n = l->turn ? l->mate : l, g = g_queue_pop_head(&n->out)); ) { if (g != NONE) gst_app_src_push_buffer(src, g); if (++l->given == GROUP) { l->given = 0; l->turn = !l->turn; } }
++}
+ /* fetch finished pictures and free input buffers; wait up to ms for the first event */
+ static void enc_drain(Encoder *e, GstAppSrc *src, int ms)
+ {
+@@ -250,7 +260,7 @@ static void enc_drain(Encoder *e, GstAppSrc *src, int ms)
+ 	for (;;) { struct v4l2_plane p = { 0 }; struct v4l2_buffer b = { .type = OUT, .memory = V4L2_MEMORY_MMAP, .length = 1, .m.planes = &p }; if (ioctl(e->fd, VIDIOC_DQBUF, &b)) break; e->busy[b.index] = FALSE; }
+ 	for (;;) {
+ 		struct v4l2_plane p = { 0 }; struct v4l2_buffer b = { .type = CAPTURE, .memory = V4L2_MEMORY_MMAP, .length = 1, .m.planes = &p }; if (ioctl(e->fd, VIDIOC_DQBUF, &b)) break; e->inside--;
+-		if (p.bytesused > p.data_offset && !(b.flags & V4L2_BUF_FLAG_ERROR)) { gsize n = p.bytesused - p.data_offset; GstBuffer *g = gst_buffer_new_allocate(NULL, n, NULL); gst_buffer_fill(g, 0, e->coded[b.index] + p.data_offset, n); GST_BUFFER_PTS(g) = GST_BUFFER_DTS(g) = (b.timestamp.tv_sec * GST_SECOND + b.timestamp.tv_usec * GST_USECOND) * e->slow; GST_BUFFER_DURATION(g) = GST_SECOND / e->rate; if (!(b.flags & V4L2_BUF_FLAG_KEYFRAME)) GST_BUFFER_FLAG_SET(g, GST_BUFFER_FLAG_DELTA_UNIT); gst_app_src_push_buffer(src, g); }
++		if (p.bytesused > p.data_offset && !(b.flags & V4L2_BUF_FLAG_ERROR)) { gsize n = p.bytesused - p.data_offset; GstBuffer *g = gst_buffer_new_allocate(NULL, n, NULL); gst_buffer_fill(g, 0, e->coded[b.index] + p.data_offset, n); GST_BUFFER_PTS(g) = GST_BUFFER_DTS(g) = (b.timestamp.tv_sec * GST_SECOND + b.timestamp.tv_usec * GST_USECOND) * e->slow; GST_BUFFER_DURATION(g) = GST_SECOND / e->rate; if (!(b.flags & V4L2_BUF_FLAG_KEYFRAME)) GST_BUFFER_FLAG_SET(g, GST_BUFFER_FLAG_DELTA_UNIT); enc_out(e, src, g); } else enc_out(e, src, NONE);
+ 		enc_queue_coded(e, b.index);
+ 	}
+ }
+@@ -259,16 +269,16 @@ static gpointer film(gpointer p)
+ {
+ 	PppCamera *c = p; Video *v = c->v; EGLDisplay d = eglGetPlatformDisplayEXT(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL); eglInitialize(d, NULL, NULL); eglBindAPI(EGL_OPENGL_ES_API);
+ 	EGLint ca[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE }; EGLContext cx = eglCreateContext(d, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, ca); eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, cx);
+-	GError *e = NULL; guint prog = ppp_program_gl(PPP_VS, NFS, &e), vao, fb[NF][2] = { { 0 } }, tg[NF][2] = { { 0 } }, ty[NB] = { 0 }, tuv[NB] = { 0 }; EGLImage iy[NB], iuv[NB], ig[NF][2]; Encoder *r = v->enc; v->enc = NULL; if (!prog) { g_warning("film: %s", e->message); g_clear_error(&e); }
++	GError *e = NULL; guint prog = ppp_program_gl(PPP_VS, NFS, &e), vao, fb[NF][2] = { { 0 } }, tg[NF][2] = { { 0 } }, ty[NB] = { 0 }, tuv[NB] = { 0 }; EGLImage iy[NB], iuv[NB], ig[NF][2]; Encoder *r = v->enc; v->enc = NULL; const int nf = r ? r->nf : 0; if (!prog) { g_warning("film: %s", e->message); g_clear_error(&e); }
+ 	glGenVertexArrays(1, &vao); glBindVertexArray(vao); glUseProgram(prog); glUniform1i(glGetUniformLocation(prog, "ty"), 0); glUniform1i(glGetUniformLocation(prog, "tuv"), 1); double busy = 0;
+-	gboolean ready = prog && r; for (int i = 0; i < NF && ready; i++) for (int k = 0; k < 2; k++) {
++	gboolean ready = prog && r; for (int i = 0; i < nf && ready; i++) for (int k = 0; k < 2; k++) {
+ 		ready = ready && ppp_plane(d, r->dma[i], k ? 0x38385247 : 0x20203852, FW >> k, FH >> k, r->stride, k ? r->chroma : 0, &tg[i][k], &ig[i][k]); if (!ready) break;
+ 		glGenFramebuffers(1, &fb[i][k]); glBindFramebuffer(GL_FRAMEBUFFER, fb[i][k]); glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tg[i][k], 0); ready = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE; }
+ 	if (!ready) g_warning("film: the GPU cannot draw into encoder memory");
+ 	for (;;) {
+ 		Job *j = g_async_queue_pop(v->jobs); if (j->last) { g_free(j); break; } int i = j->buf, o = 0; gint64 t0 = g_get_monotonic_time(); glActiveTexture(GL_TEXTURE0);
+-		if (ready) for (int k = 0; k < 3; k++) { enc_drain(r, GST_APP_SRC(v->src), k ? 20 : 0); for (o = 0; o < NF && r->busy[o]; o++); if (o < NF) break; }
+-		gboolean ok = ready && o < NF && (ty[i] || (ppp_plane(d, v->b[i].fd, 0x20203852, c->m->sw, c->m->sh, c->stride, 0, &ty[i], &iy[i]) && ppp_plane(d, v->b[i].fd, 0x38385247, c->m->sw / 2, c->m->sh / 2, c->stride, c->stride * c->m->sh, &tuv[i], &iuv[i])));
++		if (ready) for (int k = 0; k < 3; k++) { enc_drain(r, GST_APP_SRC(v->src), k ? 20 : 0); for (o = 0; o < nf && r->busy[o]; o++); if (o < nf) break; }
++		gboolean ok = ready && o < nf && (ty[i] || (ppp_plane(d, v->b[i].fd, 0x20203852, c->m->sw, c->m->sh, c->stride, 0, &ty[i], &iy[i]) && ppp_plane(d, v->b[i].fd, 0x38385247, c->m->sw / 2, c->m->sh / 2, c->stride, c->stride * c->m->sh, &tuv[i], &iuv[i])));
+ 		GstClockTime base = gst_element_get_base_time(v->pipe), now = (GstClockTime) j->ts * 1000;
+ 		if (ok && base && now > base) {
+ 			glBindTexture(GL_TEXTURE_2D, ty[i]); glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, tuv[i]); warp_uniforms(prog, c, &j->w);
+@@ -276,12 +286,12 @@ static gpointer film(gpointer p)
+ 			glFinish();
+ 			struct v4l2_plane q = { .bytesused = r->size, .length = r->size }; struct v4l2_buffer b = { .index = o, .type = OUT, .memory = V4L2_MEMORY_MMAP, .length = 1, .m.planes = &q, .flags = V4L2_BUF_FLAG_TIMESTAMP_COPY }; b.timestamp.tv_sec = (now - base) / GST_SECOND; b.timestamp.tv_usec = (now - base) % GST_SECOND / 1000;
+ 			if (enc_queue(r, &b)) { if (!v->lost++) g_warning("encoder: %s", g_strerror(errno)); } else { r->busy[o] = TRUE; r->inside++; v->frames++; } busy += (g_get_monotonic_time() - t0) / 1e3;
+-		} else if (ok || !ready || o == NF) { if (base && now > base) v->lost++; }
++		} else if (ok || !ready || o == nf) { if (base && now > base) v->lost++; }
+ 		g_mutex_lock(&c->lock); give(c, i); g_mutex_unlock(&c->lock); g_free(j);
+ 	}
+ 	if (r) for (int k = 0; k < 40 && r->inside > 0; k++) enc_drain(r, GST_APP_SRC(v->src), 50);
+ 	g_message("film: %.1f ms per frame, %d frames left in the encoder", busy / MAX(v->frames, 1), r ? r->inside : 0);
+-	for (int i = 0; i < NB; i++) if (ty[i]) { glDeleteTextures(1, &ty[i]); glDeleteTextures(1, &tuv[i]); eglDestroyImageKHR(d, iy[i]); eglDestroyImageKHR(d, iuv[i]); } for (int i = 0; i < NF; i++) for (int k = 0; k < 2; k++) if (tg[i][k]) { glDeleteFramebuffers(1, &fb[i][k]); glDeleteTextures(1, &tg[i][k]); eglDestroyImageKHR(d, ig[i][k]); }
++	for (int i = 0; i < NB; i++) if (ty[i]) { glDeleteTextures(1, &ty[i]); glDeleteTextures(1, &tuv[i]); eglDestroyImageKHR(d, iy[i]); eglDestroyImageKHR(d, iuv[i]); } for (int i = 0; i < nf; i++) for (int k = 0; k < 2; k++) if (tg[i][k]) { glDeleteFramebuffers(1, &fb[i][k]); glDeleteTextures(1, &tg[i][k]); eglDestroyImageKHR(d, ig[i][k]); }
+ 	enc_free(r); eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT); eglDestroyContext(d, cx); return NULL;
+ }
+ /* hand frames with enough future behind them to the film thread */
+@@ -416,21 +426,33 @@ void ppp_film_push(PppCamera *c, int id, gint64 t, float mean, gboolean between)
+ 	Video *v = c->v; if (!v || !v->filmer) return; if (!c->view.ok) { if (c->film->slow > 1) v->wrote--; return; }
+ 	RawJob *j = g_new0(RawJob, 1); *j = (RawJob) { c->view, t, c->zoom, c->ev, FALSE, between, v->n }; j->view.id = id; j->view.mean = mean; j->view.ts = t; if (c->film->slow > 1) { j->raw = v->store + (gsize) ((v->wrote - 1) % v->slots) * v->slot; j->view.id = 0; } g_queue_push_tail(&v->line, j); film_feed(c, FALSE);
+ }
++static gboolean enc_give(Encoder *r, int o, GstClockTime at)
++{
++	struct v4l2_plane pl = { .bytesused = r->size, .length = r->size }; struct v4l2_buffer b = { .index = o, .type = OUT, .memory = V4L2_MEMORY_MMAP, .length = 1, .m.planes = &pl, .flags = V4L2_BUF_FLAG_TIMESTAMP_COPY }; b.timestamp.tv_sec = at / GST_SECOND; b.timestamp.tv_usec = at % GST_SECOND / 1000;
++	if (enc_queue(r, &b)) return FALSE; r->busy[o] = TRUE; r->inside++; return TRUE;
++}
++/* a picture the GPU still draws, while the next one is made ready */
++typedef struct { GLsync drawn; Encoder *r; int o; GstClockTime at; } Late;
++static void late_give(Video *v, Late *l)
++{
++	if (!l->drawn) return; glClientWaitSync(l->drawn, GL_SYNC_FLUSH_COMMANDS_BIT, GST_SECOND); glDeleteSync(l->drawn); l->drawn = NULL;
++	if (enc_give(l->r, l->o, l->at)) v->frames++; else { l->r->busy[l->o] = FALSE; enc_out(l->r, GST_APP_SRC(v->src), NONE); if (!v->lost++) g_warning("encoder: %s", g_strerror(errno)); }
++}
+ static gpointer film_raw(gpointer p)
+ {
+-	PppCamera *c = p, *g = g_new0(PppCamera, 1); Video *v = c->v; Encoder *r = v->enc; v->enc = NULL; GError *e = NULL; double busy = 0; const Film *f = c->film; const gboolean up = v->orient == 6 || v->orient == 8; const int w = up ? f->h : f->w, h = up ? f->w : f->h; if (r) { r->rate = f->fps / f->slow; r->slow = f->slow; }
++	PppCamera *c = p, *g = g_new0(PppCamera, 1); Video *v = c->v; Encoder *r = v->enc, *pair[2] = { r, r ? r->mate : NULL }; v->enc = NULL; const int nf = r ? r->nf : 0, all = pair[1] ? 2 * nf : nf; int side = 0, sent = 0; GError *e = NULL; double busy = 0; const Film *f = c->film; const gboolean up = v->orient == 6 || v->orient == 8; const int w = up ? f->h : f->w, h = up ? f->w : f->h; for (int k = 0; k < 2; k++) if (pair[k]) { pair[k]->rate = f->fps / f->slow; pair[k]->slow = f->slow; }
+ 	EGLDisplay d = eglGetPlatformDisplayEXT(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL); eglInitialize(d, NULL, NULL); eglBindAPI(EGL_OPENGL_ES_API);
+ 	EGLint ca[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE }; EGLContext cx = eglCreateContext(d, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, ca); eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, cx);
+ 	/* a second camera with only what the drawing needs; the GL objects in it belong to this thread */
+ 	g->m = c->m; g->w = c->w; g->h = c->h; g->rw = c->rw; g->rh = c->rh; g->stride = c->stride; g->rstride = c->rstride; g->bin = c->bin; g->bx = c->bx; g->by = c->by; g->film = f; g->native = TRUE; g->turn = v->orient; g->crop = c->crop; g->isp = c->isp; for (int i = 0; i < NBUF; i++) g->b[i].fd = c->b[i].fd;
+ 	const PppEngine *eng = c->m->eng; const int cw = eng->w / 2, ch = eng->h / 2; const char *vs = "#version 310 es\nvoid main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.-1.,0,1);}";
+ 	g_autofree char *defs = ppp_raw_defines(c), *cs = g_strconcat("#version 310 es\nprecision highp float;precision highp int;\n", eng == &ppp_imx376 ? "#define PHASE\n" : "", defs, PPP_RAW, PPP_CELLS, NULL), *ds = g_strconcat("#version 310 es\n", PPP_DEVELOP, NULL);
+-	guint pc = ppp_program_gl(vs, cs, &e), pd = pc ? ppp_program_gl(vs, ds, &e) : 0, vao, cells, cfb, fb[NF][2] = { { 0 } }, tg[NF][2] = { { 0 } }; EGLImage ig[NF][2]; if (!pd) { g_warning("film: %s", e->message); g_clear_error(&e); }
++	guint pc = ppp_program_gl(vs, cs, &e), pd = pc ? ppp_program_gl(vs, ds, &e) : 0, vao, cells, cfb, fb[2 * NF][2] = { { 0 } }, tg[2 * NF][2] = { { 0 } }; EGLImage ig[2 * NF][2]; if (!pd) { g_warning("film: %s", e->message); g_clear_error(&e); }
+ 	glGenVertexArrays(1, &vao); glBindVertexArray(vao); glGenTextures(1, &g->tone); ppp_lens_texture(g); glGenTextures(1, &cells); glBindTexture(GL_TEXTURE_2D, cells); glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA16F, cw, ch);
+ 	for (int i = 0; i < 4; i++) glTexParameteri(GL_TEXTURE_2D, (GLenum[]) { GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER, GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T }[i], i < 2 ? GL_LINEAR : GL_CLAMP_TO_EDGE);
+ 	glGenFramebuffers(1, &cfb); glBindFramebuffer(GL_FRAMEBUFFER, cfb); glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, cells, 0);
+-	gboolean ready = pd && r && glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE; for (int i = 0; i < NF && ready; i++) for (int k = 0; k < 2; k++) {
+-		ready = ready && ppp_plane(d, r->dma[i], k ? 0x38385247 : 0x20203852, w >> k, h >> k, r->stride, k ? r->chroma : 0, &tg[i][k], &ig[i][k]); if (!ready) break;
++	gboolean ready = pd && r && glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE; for (int i = 0; i < all && ready; i++) for (int k = 0; k < 2; k++) {
++		ready = ready && ppp_plane(d, pair[i / nf]->dma[i % nf], k ? 0x38385247 : 0x20203852, w >> k, h >> k, r->stride, k ? r->chroma : 0, &tg[i][k], &ig[i][k]); if (!ready) break;
+ 		glGenFramebuffers(1, &fb[i][k]); glBindFramebuffer(GL_FRAMEBUFFER, fb[i][k]); glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tg[i][k], 0); ready = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE; }
+ 	if (!ready) g_warning("film: the GPU cannot draw into encoder memory");
+ 	/* up to 30 pictures a second in Full HD there is time to clean them the way the viewfinder is cleaned */
+@@ -442,37 +464,39 @@ static gpointer film_raw(gpointer p)
+ 	if (pd) { glUseProgram(pc); glUniform1i(UC("raw"), 0); glUniform1i(UC("lens"), 1); glUniform2i(UC("org"), c->m->ox + c->bx, c->m->oy + c->by); glUniform2f(UC("size"), eng->w, eng->h); glUseProgram(pd); glUniform1i(UD("cells"), 0); glUniform1i(UD("look"), 2); glUniform2f(UD("size"), eng->w, eng->h); glUniform2f(UD("half1"), 1.f / cw, 1.f / ch); }
+ 	Second s2 = { ready && c->isp && CALM(c) ? g->ipe = ppp_ipe_new(g, MAX(w, h), MIN(w, h)) : NULL, v->jobs, v->jobs }; GThread *aside = NULL; if (s2.ipe) { s2.out = g_async_queue_new(); aside = g_thread_new("ipe", second, &s2); }
+ 	const int uf = UD("full"), uk = UD("chroma"); glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); g_atomic_int_set(&v->ready, 1);
+-	for (;;) {
+-		RawJob *j = g_async_queue_pop(s2.out); if (j->last) { g_free(j); break; } int o = NF; const View *q = &j->view;
+-		if (ready) for (int k = 0; k < 3; k++) { enc_drain(r, GST_APP_SRC(v->src), k ? 20 : 0); for (o = 0; o < NF && r->busy[o]; o++); if (o < NF) break; }
++	Late late = { 0 }; for (;;) {
++		RawJob *j = late.drawn ? g_async_queue_try_pop(s2.out) : NULL; if (!j) { late_give(v, &late); j = g_async_queue_pop(s2.out); } if (j->last) { late_give(v, &late); g_free(j); break; } int o = nf; const View *q = &j->view;
++		r = pair[side]; if (pair[1]) enc_drain(pair[!side], GST_APP_SRC(v->src), 0);
++		if (ready) for (int k = 0; k < 3; k++) { enc_drain(r, GST_APP_SRC(v->src), k ? 20 : 0); for (o = 0; o < nf && r->busy[o]; o++); if (o < nf) break; }
+ 		gint64 t0 = g_get_monotonic_time(); GstClockTime base = gst_element_get_base_time(v->pipe), now = (GstClockTime) j->ts * 1000; if (!base || now <= base) { if (j->from) ppp_ipe_done(g->ipe, j->from); if (j->raw) g_atomic_int_inc(&v->read); g_free(j); continue; }
+-		if (ready && j->raw && o == NF) for (int k = 0; k < 50 && o == NF; k++) { enc_drain(r, GST_APP_SRC(v->src), 40); for (o = 0; o < NF && r->busy[o]; o++); } /* in memory nothing hurries */
++		if (ready && j->raw && o == nf) for (int k = 0; k < 50 && o == nf; k++) { enc_drain(r, GST_APP_SRC(v->src), 40); for (o = 0; o < nf && r->busy[o]; o++); } /* in memory nothing hurries */
+ 		glActiveTexture(GL_TEXTURE0); if (j->raw) ppp_upload(g, j->raw);
+ 		/* the IPE's picture is ready; the ISP's in good light goes straight to the encoder, else through the viewfinder's cleaning */
+-		g->from = j->from; gboolean done = o < NF && c->isp && (g->from || q->gain < 1.5f); for (int l = 0; l < 2 && done; l++) { glBindFramebuffer(GL_FRAMEBUFFER, fb[o][l]); done = ppp_isp_draw(g, q, j->zoom, j->ev, w >> l, h >> l, l); }
+-		if (o < NF && (done || c->isp || g->tex[q->id] || ppp_import(g, q->id, &e))) {
++		g->from = j->from; gboolean done = o < nf && c->isp && (g->from || q->gain < 1.5f); for (int l = 0; l < 2 && done; l++) { glBindFramebuffer(GL_FRAMEBUFFER, fb[side * nf + o][l]); done = ppp_isp_draw(g, q, j->zoom, j->ev, w >> l, h >> l, l); }
++		if (o < nf && (done || c->isp || g->tex[q->id] || ppp_import(g, q->id, &e))) {
+ 			if (done) ; else if (py) { g->view = *q; g->zoom = j->zoom; g->ev = j->ev; glBindFramebuffer(GL_FRAMEBUFFER, pfb); if (!ppp_camera_render(g, w, h, &e)) { g_warning("film: %s", e->message); g_clear_error(&e); }
+ 				glBindVertexArray(vao); glDisable(GL_SCISSOR_TEST); glUseProgram(py); glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, pic); glUniform1i(glGetUniformLocation(py, "pic"), 0);
+-				for (int l = 0; l < 2; l++) { glBindFramebuffer(GL_FRAMEBUFFER, fb[o][l]); glViewport(0, 0, w >> l, h >> l); glUniform1i(glGetUniformLocation(py, "chroma"), l); glUniform2f(glGetUniformLocation(py, "full"), w >> l, h >> l); glDrawArrays(GL_TRIANGLES, 0, 3); }
++				for (int l = 0; l < 2; l++) { glBindFramebuffer(GL_FRAMEBUFFER, fb[side * nf + o][l]); glViewport(0, 0, w >> l, h >> l); glUniform1i(glGetUniformLocation(py, "chroma"), l); glUniform2f(glGetUniformLocation(py, "full"), w >> l, h >> l); glDrawArrays(GL_TRIANGLES, 0, 3); }
+ 			} else {
+ 			float m[9], wb[3], black[4], map[6], k = exp2f(j->ev) / MAX(q->white, .015f); if (q->mean > 0) k *= CLAMP(q->level / q->mean, .4f, 2.5f);
+ 			eng->color(q->rg, q->bg, m, wb); eng->black_sites(q->gain, black); const float b8 = eng->black10 / 4; ppp_mapping(g, j->zoom, 0, 0, map);
+ 			glBindTexture(GL_TEXTURE_2D, g->tex[q->id]); glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, g->lens); glActiveTexture(GL_TEXTURE2); ppp_look(g, m); glActiveTexture(GL_TEXTURE0);
+ 			glUseProgram(pc); glUniform3fv(UC("wb"), 1, wb); glUniform4f(UC("black"), b8 + black[0] / 4, b8 + black[1] / 4, b8 + black[2] / 4, b8 + black[3] / 4); glBindFramebuffer(GL_FRAMEBUFFER, cfb); glViewport(0, 0, cw, ch); glDrawArrays(GL_TRIANGLES, 0, 3);
+ 			glUseProgram(pd); glBindTexture(GL_TEXTURE_2D, cells); glUniformMatrix3x2fv(UD("map"), 1, GL_FALSE, map); glUniform1f(UD("k"), k); glUniform1f(UD("crisp"), .6f * CLAMP((6 - q->gain) / 4, 0, 1)); /* noise is not to be sharpened */
+-			for (int l = 0; l < 2; l++) { glBindFramebuffer(GL_FRAMEBUFFER, fb[o][l]); glViewport(0, 0, w >> l, h >> l); glUniform1i(uk, l); glUniform2f(uf, w >> l, h >> l); glDrawArrays(GL_TRIANGLES, 0, 3); } }
+-			glFinish(); const GstClockTime at = j->raw ? (j->ts - v->first) * GST_USECOND : now - base; /* the encoder lives in the sensor's time, enc_drain slows it */
+-			struct v4l2_plane pl = { .bytesused = r->size, .length = r->size }; struct v4l2_buffer b = { .index = o, .type = OUT, .memory = V4L2_MEMORY_MMAP, .length = 1, .m.planes = &pl, .flags = V4L2_BUF_FLAG_TIMESTAMP_COPY }; b.timestamp.tv_sec = at / GST_SECOND; b.timestamp.tv_usec = at % GST_SECOND / 1000;
+-			if (enc_queue(r, &b)) { if (!v->lost++) g_warning("encoder: %s", g_strerror(errno)); } else { r->busy[o] = TRUE; r->inside++; v->frames++; } busy += (g_get_monotonic_time() - t0) / 1e3;
++			for (int l = 0; l < 2; l++) { glBindFramebuffer(GL_FRAMEBUFFER, fb[side * nf + o][l]); glViewport(0, 0, w >> l, h >> l); glUniform1i(uk, l); glUniform2f(uf, w >> l, h >> l); glDrawArrays(GL_TRIANGLES, 0, 3); } }
++			const GstClockTime at = j->raw ? (j->ts - v->first) * GST_USECOND : now - base; /* the encoder lives in the sensor's time, enc_drain slows it */
++			if (pair[1]) { const Late next = { glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0), r, o, at }; glFlush(); late_give(v, &late); late = next; r->busy[o] = TRUE; if (++sent == GROUP) { side = !side; sent = 0; } }
++			else { glFinish(); if (enc_give(r, o, at)) v->frames++; else if (!v->lost++) g_warning("encoder: %s", g_strerror(errno)); }
++			busy += (g_get_monotonic_time() - t0) / 1e3;
+ 		} else { if (!v->lost++) g_warning("film: %s", e ? e->message : "no room in the encoder"); g_clear_error(&e); }
+ 		if (j->from) ppp_ipe_done(g->ipe, j->from); if (j->raw) g_atomic_int_inc(&v->read); g_free(j);
+ 	}
+ 	if (aside) { g_thread_join(aside); g_async_queue_unref(s2.out); }
+-	if (r) for (int k = 0; k < 40 && r->inside > 0; k++) enc_drain(r, GST_APP_SRC(v->src), 50);
+-	g_message("film: %s, %.1f ms per frame, %d of %d by the ISP, %d frames left in the encoder", f->name, busy / MAX(v->frames, 1), g->ihits, (int) v->frames, r ? r->inside : 0); ppp_ipe_free(g->ipe); ppp_isp_release_gl(g);
+-	for (int i = 0; i < NF; i++) for (int k = 0; k < 2; k++) if (tg[i][k]) { glDeleteFramebuffers(1, &fb[i][k]); glDeleteTextures(1, &tg[i][k]); eglDestroyImageKHR(d, ig[i][k]); }
++	for (int i = 0; i < 2; i++) if ((r = pair[i])) for (int k = 0; k < 40 && r->inside > 0; k++) enc_drain(r, GST_APP_SRC(v->src), 50);
++	g_message("film: %s, %.1f ms per frame, %d of %d by the ISP, %d frames left in the encoder", f->name, busy / MAX(v->frames, 1), g->ihits, (int) v->frames, (pair[0] ? pair[0]->inside : 0) + (pair[1] ? pair[1]->inside : 0)); ppp_ipe_free(g->ipe); ppp_isp_release_gl(g);
++	for (int i = 0; i < all; i++) for (int k = 0; k < 2; k++) if (tg[i][k]) { glDeleteFramebuffers(1, &fb[i][k]); glDeleteTextures(1, &tg[i][k]); eglDestroyImageKHR(d, ig[i][k]); }
+ 	for (int i = 0; i < NBUF; i++) if (g->img[i]) eglDestroyImageKHR(d, g->img[i]);
+-	g_free(g); enc_free(r); eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT); eglDestroyContext(d, cx); return NULL;
++	g_free(g); enc_free(pair[0]); eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT); eglDestroyContext(d, cx); return NULL;
+ }
+ 
+ gpointer ppp_video_run(gpointer p)
+@@ -520,7 +544,9 @@ gboolean ppp_camera_record(PppCamera *c, const char *path, int orient, GError **
+ {
+ 	Video *v = c->v; if (!v || v->pipe) { g_set_error(error, G_IO_ERROR, G_IO_ERROR_BUSY, v->ended ? "Прошлый ролик ещё сохраняется" : "Запись уже идёт"); return FALSE; } if (!gst_init_check(NULL, NULL, error)) return FALSE;
+ 	if (v->saver) { g_thread_join(v->saver); v->saver = NULL; } const Film *f = c->film; if (f && f->slow > 1) { store_new(c); if (!v->store) { g_set_error(error, G_IO_ERROR, G_IO_ERROR_NO_SPACE, "Мало свободной памяти для замедленной съёмки"); return FALSE; } } int w = f ? f->w : FW, h = f ? f->h : FH; if (f) { /* players on the phone pass over the note of a turn in the file: these are drawn the right way up */ v->orient = orient; if (orient == 6 || orient == 8) { w = f->h; h = f->w; } orient = 1; }
+-	Encoder *enc = enc_new(w, h, f ? f->fps : 30, f ? f->bitrate : 17000000); if (!enc) { g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "Аппаратный кодер видео недоступен"); return FALSE; }
++	const gboolean two = f && f->w * f->h > 1920 * 1080 && f->fps > 30; Encoder *enc = enc_new(w, h, two ? f->fps / 2 : f ? f->fps : 30, two ? f->bitrate / 2 : f ? f->bitrate : 17000000, two ? NF : FEW);
++	if (enc && two) { enc->mate = enc_new(w, h, f->fps / 2, f->bitrate / 2, NF); if (enc->mate) enc->lead = enc->mate->lead = enc; }
++	if (!enc) { g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "Аппаратный кодер видео недоступен"); return FALSE; }
+ 	/* EXIF orientation -> container rotation */
+ 	const char *turn = orient == 6 ? "rotate-90" : orient == 3 ? "rotate-180" : orient == 8 ? "rotate-270" : "rotate-0";
+ 	/* slowed films have no sound; every kind plays at 30 or 60 pictures a second */
+-- 
+2.50.1
+

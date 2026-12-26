@@ -1,0 +1,123 @@
+From c036c2fefc9b3bc06e47a18aa0521b05b6f13c9c Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 21:25:36 +0000
+Subject: [PATCH] Stars with the sensors of the OnePlus 6T
+
+The plan and the engine had the focal length, the noise and the phase pixels of the IMX258. With the IMX519's own the simulated
+sky keeps 22 stars for the alignment instead of 6 and the horizon is found (sky 0.73 of the picture, it was 1.00).
+The number of frames follows the exposure really used.
+---
+ src/astro.c          | 6 +++---
+ src/astro.h          | 3 ++-
+ src/camera.c         | 6 ++++--
+ src/process-imx376.c | 1 +
+ src/process-imx519.c | 1 +
+ src/process.c        | 6 +++++-
+ src/process.h        | 1 +
+ 7 files changed, 17 insertions(+), 7 deletions(-)
+
+diff --git a/src/astro.c b/src/astro.c
+index 29f86d3..fe7c1cc 100644
+--- a/src/astro.c
++++ b/src/astro.c
+@@ -98,14 +98,14 @@ static void rows(const Astro *a, int n, int step, void (*fn)(void *, int, int),
+ }
+ 
+ /* ---- the plan ---- */
+-AstroPlan astro_plan(double seconds, double line_us, int max_lines)
++AstroPlan astro_plan(double seconds, double line_us, int max_lines, double focal_px, double most, double least)
+ {
+-	AstroPlan p; const double px_per_s = SIDEREAL * 3.64e-3 / 1.12e-6;   /* at the celestial equator, picture centre */
++	AstroPlan p; const double px_per_s = SIDEREAL * (focal_px > 0 ? focal_px : 3250);   /* at the celestial equator, picture centre */
+ 	if (line_us <= 0) line_us = 10.94; if (max_lines <= 0) max_lines = 65515;
+ 	/* past one pixel of trail there is nothing to gain from a longer frame; the driver ends far earlier */
+ 	double want = 1.0 / px_per_s * 1e6; p.exposure_us = MIN(want, max_lines * line_us);
+ 	p.frame_s = (p.exposure_us + 10 * line_us) * 1e-6;                   /* IMX258: frame length = exposure + 10 lines */
+-	p.gain = 2;
++	p.gain = 2; if (most > 0 && p.exposure_us * p.gain > most) { p.gain = MAX(most / p.exposure_us, least); p.exposure_us = MIN(p.exposure_us, most / p.gain); p.frame_s = (p.exposure_us + 10 * line_us) * 1e-6; }
+ 	p.frames = MAX(1, (int) (seconds / p.frame_s)); p.trail_px = px_per_s * p.exposure_us * 1e-6; p.drift_px = px_per_s * p.frames * p.frame_s;
+ 	return p;
+ }
+diff --git a/src/astro.h b/src/astro.h
+index 1388a2e..3e97174 100644
+--- a/src/astro.h
++++ b/src/astro.h
+@@ -65,7 +65,8 @@ typedef struct {
+ } AstroPlan;
+ /* line_us: line time of the sensor mode (10.94 for the full IMX258 frame); max_lines: longest exposure the driver takes,
+  * in lines (IMX258: 65515). */
+-AstroPlan astro_plan(double seconds, double line_us, int max_lines);
++/* focal_px: 0: the IMX258's. gain, most: the light a frame may get in us x gain, 0: any; least: the lowest gain. */
++AstroPlan astro_plan(double seconds, double line_us, int max_lines, double focal_px, double most, double least);
+ 
+ Astro *astro_new(int w, int h, const AstroOptions *opt);   /* NULL when memory is short; 13 bytes a pixel, w and h multiples of 32 */
+ /* One frame: w*h 10-bit samples, RGGB. Defective and phase pixels are repaired in place. exposure in seconds, gain as in
+diff --git a/src/camera.c b/src/camera.c
+index 2d6ae45..8db558e 100644
+--- a/src/camera.c
++++ b/src/camera.c
+@@ -831,9 +831,11 @@ void ppp_camera_shoot(PppCamera *c, const char *path, int orient, PppMode mode,
+ 	if (mode == PPP_MODE_ASTRO && !c->m->front) {
+ 		/* The plan is for the dark sky; a lit scene would clip: no more light a frame than the meter asks for:
+ 		 * many frames keep the shadows clean anyway. */
+-		AstroPlan pl = astro_plan(60, c->line_us, 65515); float want = c->tus * c->tgain; if (pl.exposure_us * pl.gain > want) { pl.gain = MAX(want / pl.exposure_us, PPP_LEAST_GAIN(c)); pl.exposure_us = MIN(pl.exposure_us, want / pl.gain); }
++		const PppEngine *e = c->m->eng; const gboolean ours = e->focal > 0; AstroPlan pl = astro_plan(60, c->line_us, 65515, e->focal, c->tus * c->tgain, PPP_LEAST_GAIN(c));
++		/* no more pictures than the sensor gives in that time: a short exposure does not make them come faster */
++		const double least_s = (c->rh + c->m->vblank_min) * c->line_us * 1e-6; if (pl.frame_s < least_s) { pl.frame_s = least_s; pl.frames = MAX(1, (int) (60 / least_s)); }
+ 		float m[9], wb[3]; c->m->eng->color(c->rg, c->bg, m, wb);
+-		AstroOptions o = { .wb_r = wb[0], .wb_b = wb[2], .matrix = c->astro_m, .lens = { c->m->eng->lens_table(0), c->m->eng->lens_table(1), c->m->eng->lens_table(2) }, .phase_pixels = 1, .crop = (c->m->eng->w - c->m->eng->out_w) / 2, .threads = 2, .noise_a = .172f * 4, .noise_b = .04f * 16, .noise_c = .105f * 16 };
++		AstroOptions o = { .wb_r = wb[0], .wb_b = wb[2], .matrix = c->astro_m, .lens = { c->m->eng->lens_table(0), c->m->eng->lens_table(1), c->m->eng->lens_table(2) }, .phase_pixels = !ours /* the others need none, or are mended while unpacked */, .focal_px = e->focal, .black = ours ? e->black10 : 0, .crop = (c->m->eng->w - c->m->eng->out_w) / 2, .threads = 2, .noise_a = (ours ? e->noise : .172f) * 4, .noise_b = (ours ? e->read[0] : .04f) * 16, .noise_c = (ours ? e->read[1] : .105f) * 16 };
+ 		memcpy(c->astro_m, m, sizeof m);
+ 		if (!(s->astro = astro_new(c->m->eng->w, c->m->eng->h, &o))) { s->error = g_strdup("Не хватило памяти для снимка звёзд"); g_mutex_unlock(&c->lock); g_idle_add(finished, s); return; }
+ 		c->saved_us = c->tus; c->saved_gain = c->tgain; ppp_expose(c, pl.exposure_us, pl.gain); s->us = c->tus; s->gain = c->tgain; ppp_expose(c, 0, s->gain); s->target = pl.frames; s->limit = (gint64) (pl.frames * pl.frame_s * 1.6e6); s->fixed = TRUE; s->quick = c->quick; s->quick_data = c->quick_data;
+diff --git a/src/process-imx376.c b/src/process-imx376.c
+index 33dfeb7..35bd1a9 100644
+--- a/src/process-imx376.c
++++ b/src/process-imx376.c
+@@ -11,5 +11,6 @@
+ #define OP_NOISE_A .0206f
+ #define OP_NOISE_B .02f
+ #define OP_NOISE_C .001f
++#define OP_FOCAL (4250 / 2.f)   /* 1 um pixels in pairs */
+ #define OP_ENGINE ppp_imx376
+ #include "process.c"
+diff --git a/src/process-imx519.c b/src/process-imx519.c
+index 771d046..74032e5 100644
+--- a/src/process-imx519.c
++++ b/src/process-imx519.c
+@@ -13,5 +13,6 @@
+ #define OP_NOISE_A .027f
+ #define OP_NOISE_B .03f
+ #define OP_NOISE_C .0024f
++#define OP_FOCAL (4250 / 1.22f)
+ #define OP_ENGINE ppp_imx519
+ #include "process.c"
+diff --git a/src/process.c b/src/process.c
+index 07bcf1e..f46c091 100644
+--- a/src/process.c
++++ b/src/process.c
+@@ -1426,4 +1426,8 @@ const PppEngine OP_ENGINE
+ #else
+ const PppEngine ppp_rear
+ #endif
+-	= { W, H, PPP_OUT_W, PPP_OUT_H, develop, estimate_light, light_from_cells, color, lens_table, { .734f, .411f }, set_defects, BLACK, NOISE_A, BLACK10, scene, black_sites, set_plain };
++	= { W, H, PPP_OUT_W, PPP_OUT_H, develop, estimate_light, light_from_cells, color, lens_table, { .734f, .411f }, set_defects, BLACK, NOISE_A, BLACK10, scene, black_sites, set_plain,
++#ifdef OP_FOCAL
++		{ OP_NOISE_B, OP_NOISE_C }, OP_FOCAL
++#endif
++	};
+diff --git a/src/process.h b/src/process.h
+index e5f774f..765a21d 100644
+--- a/src/process.h
++++ b/src/process.h
+@@ -47,6 +47,7 @@ typedef struct {
+ 	void (*scene)(float gain, float ev);             /* before estimate_light on live frames and light_from_cells: gain, and time x gain in us */
+ 	void (*black_sites)(float gain, float over[4]);  /* what each colour site (R G / G B) has over black10 at this gain, 10-bit units */
+ 	void (*plain)(int on);  /* front: the sensor's pixel filter is off, for black_sites */
++	float read[2], focal;   /* for the stars: the read noise, constant and by gain^2, in 8-bit units; focal length in pixels, 0: those of the IMX258 */
+ } PppEngine;
+ extern const PppEngine ppp_rear, ppp_front, ppp_imx519, ppp_imx519_film, ppp_imx519_4k, ppp_imx519_240, ppp_imx519_480, ppp_imx376, ppp_imx371, ppp_imx371_full;   /* PinePhone Pro; OnePlus 6T */
+ #ifdef __cplusplus
+-- 
+2.50.1
+
