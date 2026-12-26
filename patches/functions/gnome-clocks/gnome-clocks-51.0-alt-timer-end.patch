@@ -1,0 +1,43 @@
+Subject: [PATCH] timer: tell when it ends, in $XDG_RUNTIME_DIR/gnome-clocks-timers/ID
+---
+--- a/src/timer-item.vala
++++ b/src/timer-item.vala
+@@ -38,6 +38,7 @@
+ 
+             _state = value;
+             update_state ();
++            publish ();
+ 
+ #if HAVE_WAKED
+             if (value == State.RUNNING) {
+@@ -71,6 +72,22 @@
+         update_state ();
+     }
+ 
++    // Unix time of the end while running, for a clock on the lock screen
++    private void publish () {
++        var dir = GLib.Path.build_filename (GLib.Environment.get_user_runtime_dir (), "gnome-clocks-timers");
++        var path = GLib.Path.build_filename (dir, id);
++        if (_state != State.RUNNING) {
++            GLib.FileUtils.unlink (path);
++            return;
++        }
++        GLib.DirUtils.create (dir, 0700);
++        try {
++            GLib.FileUtils.set_contents (path, "%lld\n".printf (GLib.get_real_time () / 1000000 + (int64) span));
++        } catch (GLib.FileError e) {
++            warning ("Timer not published: %s", e.message);
++        }
++    }
++
+     private double elapsed_seconds () {
+         return (GLib.get_real_time () - started) / 1000000.0;
+     }
+@@ -121,6 +138,7 @@
+     }
+ 
+     ~Item () {
++        GLib.FileUtils.unlink (GLib.Path.build_filename (GLib.Environment.get_user_runtime_dir (), "gnome-clocks-timers", id));
+ #if HAVE_WAKED
+         if (_state == State.RUNNING) {
+             Waked.get_default ().remove_timer.begin (id);

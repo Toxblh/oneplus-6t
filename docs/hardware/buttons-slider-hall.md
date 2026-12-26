@@ -38,6 +38,11 @@
 3. Долгое нажатие громкости при тёмном экране: следующая песня. Часы, польза средняя.
 4. Экстренный вызов пятью нажатиями питания: дни, риск ложных звонков. Только по просьбе.
 
+## Чего не хватает драйверу
+Железо раскрыто полностью. Осталось одно: слайдер не будит из сна. OnePlus держит все три линии пробуждающими
+([tri_state_key.c](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/drivers/extcon/tri_state_key.c#L306-L308)) [К], у нас [в DT](https://github.com/torvalds/linux/blob/master/arch/arm64/boot/dts/qcom/sdm845-oneplus-common.dtsi#L28) нет `wakeup-source`. Три строки в DT, час, риск: слайдер в кармане будит телефон.
+Звук или толчок при переключении есть готовый: [slider-feedback](https://github.com/mojavemesa-lgtm/oneplus6t-pmos-fixes/tree/master/25-alert-slider-feedback) (проверен автором на 6T, Plasma Mobile).
+
 ## Источники
 - Наш DT: `sdm845-oneplus-common.dtsi` (`alert-slider`, `gpio-hall-sensor`, `gpio-keys`), `pm8998.dtsi` (`pwrkey`, `resin`).
 - Заводской DT OnePlus, `fajita.dtsi`: `tri_state_key` (те же GPIO 24, 52, 126), `hallsensor_key` (GPIO 124, 15 мс), `vol_up` без пробуждения.

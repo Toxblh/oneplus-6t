@@ -20,7 +20,7 @@
 | Длительность | 1,28 с [К] | 1,28 с [К] | до 1,28 с, камера берёт 0,28 с [Т] | - |
 | Фонарик, на диод | 500 мА [К] | 300 мА [К] | 0-500 мА, 255 ступеней [Т]; видео 300 мА [Р] | - |
 | Тёплый и холодный вместе | два диода [К] | Dual LED [Д] | горит только белый | нет кода |
-| Строб от датчика | модуль умеет аппаратный пуск [К: `qpnp-flash-v2`, `FLASH_HW_STROBE_MASK`] | не нашёл | программный | разводка строба на плате неизвестна |
+| Строб от датчика | модуль умеет аппаратный пуск [К: `qpnp-flash-v2`, `FLASH_HW_STROBE_MASK`] | не нашёл | программный | в DT OnePlus вывода строба нет [К] |
 
 ## Для чего пригодится
 Снимок в полной темноте, подсветка документа, фонарик, сигнал о звонке.
@@ -32,7 +32,20 @@
 
 Смесь снимка со вспышкой и без неё у нас возможна: серия RAW уже складывается.
 
+## Чего не хватает драйверу (сверено 26.12.2026)
+| Возможность | Где есть код или описание | У нас | Труд и риск |
+|---|---|---|---|
+| Два диода одной командой | в драйвере нет: каждый диод отдельно, [сумма до 2 А](https://github.com/torvalds/linux/blob/master/drivers/leds/flash/leds-qcom-flash.c) [К] | горит белый | мал, правка в camera-ppp, не в ядре |
+| Вспышка в media-графе (V4L2) с таймером и ошибками | [в драйвере есть, строка 630](https://github.com/torvalds/linux/blob/master/drivers/leds/flash/leds-qcom-flash.c#L630) [К] | `CONFIG_V4L2_FLASH_LED_CLASS` выключен [К] | мал: включить в сборке. Польза только для чужих программ |
+| Пуск от датчика | регистры есть, [заводской драйвер, строка 429](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/drivers/leds/leds-qpnp-flash-v2.c#L429) [К] | программный | **мешает плата:** в DT OnePlus вывода строба нет, завод тоже пускал программно [П] |
+| Просадка батареи: ограничить ток заранее | [заводской драйвер, строка 823](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/drivers/leds/leds-qpnp-flash-v2.c#L823) [К] | только ошибка после импульса [К: `qcom_flash_fault_get`] | средний; нужен, если телефон гаснет от вспышки на холоде |
+
+Попадание в кадр без строба: [harmattan-native](https://github.com/YZune/harmattan-native/blob/main/ports/fajita/camera/flash.rs) на 6T ждёт окончания кадра и зажигает оба диода (75 и 50 мА) на 102-115 мс, целиком на один кадр [К].
+У нас кадр читается 33 мс, а не 98, так что импульс мог бы быть короче 280 мс, но тогда меньше кадров для сложения.
+
 ## Источники
+- [DT fajita, строка 1783](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/arch/arm64/boot/dts/qcom/fajita.dtsi#L1783): два источника, один ключ, строба нет.
+- [Заводской драйвер вспышки](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/drivers/leds/leds-qpnp-flash-v2.c): защита по батарее, пуск от датчика.
 - [Характеристики OnePlus 6T](https://www.oneplus.com/uk/6t/specs): «Dual LED Flash».
 - [pmi8998.dtsi в ядре OnePlus](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/arch/arm64/boot/dts/qcom/pmi8998.dtsi): токи 1500 / 1000 / 300 мА, 1280 мс, третий канал.
 - [haptics](../../patches/haptics/README.md): ручки и доступ; [camera-kernel](../../patches/camera-kernel/README.md), шаг 9.

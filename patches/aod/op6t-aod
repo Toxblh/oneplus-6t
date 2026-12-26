@@ -6,7 +6,9 @@ When phosh turns the locked screen off, puts a black overlay with a clock on it 
 screen back on. Any reason to use the phone (power key, double tap, finger on the sensor, call,
 notification) removes the overlay; pocket, lying face down, AOD_OFF and suspend turn the screen off as usual.
 On battery the phone sleeps under the clock: the panel shows it from its own memory (../display/kernel/0067), and
-op6t-sleep wakes the phone for every new minute. On a charger, or without that patch, it stays awake instead.
+op6t-sleep wakes the phone for every new minute. The scanner is off then: a finger on its place is known by the touch,
+which wakes the phone too, and the lock screen takes the scanner back for the same finger.
+On a charger, or without that patch, it stays awake instead.
 
 Proximity is not watched all the time: one reading before the clock shows, one a minute, and one
 for a finger or a double tap, as pocketd does. Pocketd leaves the screen alone while NAME is owned.
@@ -17,6 +19,8 @@ Raw Wayland client on the connection class of fp-spot, proximity from pocketd. K
   AOD_WARM=20:00-23:00   hours of a warm white, as a night light
   AOD_RED=23:00-07:00    hours of red, which spares eyes used to the dark
   AOD_SLEEP_BELOW=20     % of battery without a charger from which sleep turns the clock off
+  AOD_SHOW=weather,steps,alarm,timer,music   lines under the clock; the weather is that of the first place
+                         in GNOME Weather, asked from open-meteo.com once an hour
   AOD_PANEL_LP=0         10 or 50 = use the panel's low power mode of so many nits (../display/kernel/0066)
 Usage: op6t-aod | op6t-aod --selftest | op6t-aod --png FILE
 """
@@ -31,7 +35,9 @@ import random
 import signal
 import struct
 import sys
+import threading
 import time
+import urllib.request
 
 import cairo
 import gi
@@ -45,10 +51,15 @@ from gi.repository import GdkPixbuf, Gio, GioUnix, GLib, GLibUnix, Pango, PangoC
 NITS = min(50, max(1, float(os.environ.get("AOD_NITS", "2"))))
 OFF = os.environ.get("AOD_OFF", "23:00-07:00")
 WARM, RED = os.environ.get("AOD_WARM", "20:00-23:00"), os.environ.get("AOD_RED", "23:00-07:00")
+SHOW = os.environ.get("AOD_SHOW", "weather,steps,alarm,timer,music").split(",")
+STEPS = "/var/lib/motiond/steps.csv"    # ../motion
+TIMERS = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/run"), "gnome-clocks-timers")  # ../functions/gnome-clocks
+PLAYER = "org.mpris.MediaPlayer2"
+WEATHER_EVERY, WEATHER_OLD = 3600, 3 * 3600  # s
 PANEL_LP = int(os.environ.get("AOD_PANEL_LP", "0"))
 FULL_NITS, GAMMA = 430, 2.2             # the panel at full backlight, and its gamma
 W, H = 1080, 2340                       # panel, physical pixels
-CW, CH = 760, 420                       # the clock's picture
+CW, CH = 860, 620                       # the clock's picture
 FX, FY = map(int, os.environ.get("FP_SPOT", "531 2053 100").split()[:2])  # the sensor, as in fp-spot
 FS, FMOVE = 84, 28                      # its mark, and how far that wanders: stays within the sensor's 200 x 200
 FINGER = 0.6                            # pixel value of the mark against the clock: about 1/3 of the light
@@ -58,6 +69,7 @@ LP_ATTR = BACKLIGHT + "device/aod"      # ../display/kernel/0066
 HOLD_ATTR = BACKLIGHT + "device/hold"   # ../display/kernel/0067
 NAME = "ru.op6t.Aod"                    # on the session bus while shown: phosh hides its top bar
 TAP, GAP, NEAR = 0.25, 0.3, 120         # double tap as in dt2w: s, s, panel pixels
+REST = 0.15                             # s of a finger on the place of the sensor
 SLEEP_BELOW = int(os.environ.get("AOD_SLEEP_BELOW", "20"))
 ASK = 0.3                               # s to wait for proximity
 RESUME_DELAY = 5                        # s after a suspend, the phone often goes right back
@@ -121,6 +133,59 @@ def stay_awake(on_charger, percent):
     return on_charger or not percent or int(percent.split()[0]) > SLEEP_BELOW
 
 
+# WMO codes of open-meteo.com, up to and including each
+SKY = ((0, "ясно"), (2, "облачно с прояснениями"), (3, "пасмурно"), (48, "туман"), (57, "морось"), (67, "дождь"),
+       (77, "снег"), (82, "ливень"), (86, "снегопад"), (99, "гроза"))
+
+
+def weather_text(degrees, code):
+    t = round(degrees)
+    return f"{'−' if t < 0 else ''}{abs(t)}°, {next(name for top, name in SKY if code <= top)}"
+
+
+def steps_text(csv, today):
+    """Of the last line for today in "YYYY-MM-DD,steps"."""
+    n = next((int(v) for d, _, v in (x.strip().partition(",") for x in reversed(csv.splitlines()))
+              if d == today.isoformat() and v.isdigit()), 0)
+    word = "шагов" if 11 <= n % 100 <= 14 else {1: "шаг", 2: "шага", 3: "шага", 4: "шага"}.get(n % 10, "шагов")
+    return f"{n:,} {word}".replace(",", "\u202f") if n else ""
+
+
+def alarm_text(alarms, now):
+    """The next one of GNOME Clocks within a day; only those switched on have a ring_time."""
+    times = []
+    for a in alarms:
+        try:
+            times.append(datetime.datetime.fromisoformat(a["ring_time"]).astimezone())
+        except (KeyError, ValueError):
+            pass
+    t = min((t for t in times if t > now), default=None)
+    return t.strftime("Будильник %H:%M") if t and t - now < datetime.timedelta(days=1) else ""
+
+
+def timer_text(ends, now):
+    """When, not how long: the picture changes once a minute."""
+    t = min((e for e in ends if e > now), default=None)
+    return time.strftime("Таймер до %H:%M", time.localtime(t)) if t else ""
+
+
+def music_text(meta):
+    artist = ", ".join(a for a in meta.get("xesam:artist") or [] if a)
+    return " — ".join(filter(None, (artist, meta.get("xesam:title"))))
+
+
+def place(locations):
+    """Latitude and longitude of the first place of GNOME Weather, to about 10 km. GWeather keeps radians."""
+    try:
+        _, _, _, (own, *_), near = locations[0][1]
+    except (IndexError, ValueError, TypeError):
+        try:
+            own = locations[0][1][4][0]
+        except (IndexError, TypeError):
+            return None
+    return tuple(round(math.degrees(v), 1) for v in own)
+
+
 def app_icon(names):
     """Symbolic icon file of an application, by its desktop entry, icon or name."""
     for n in filter(None, names):
@@ -136,18 +201,22 @@ def app_icon(names):
     return None
 
 
-def picture(level, icons, now):
+def picture(level, icons, now, lines=()):
     """The clock, centred in CW x CH, as premultiplied ARGB8888."""
     img = cairo.ImageSurface(cairo.FORMAT_ARGB32, CW, CH)
     cr = cairo.Context(img)
     y = 0
     for text, font in ((now.strftime("%H:%M"), "Adwaita Sans Light 150px"),
-                       (now.strftime("%a, %-d %B") + "   " + battery(), "Adwaita Sans 38px")):
+                       (now.strftime("%a, %-d %B") + "   " + battery(), "Adwaita Sans 38px"),
+                       *((line, "Adwaita Sans 34px") for line in lines)):
         layout = PangoCairo.create_layout(cr)
         layout.set_font_description(Pango.FontDescription(font))
+        layout.set_width(CW * Pango.SCALE)                # long titles
+        layout.set_ellipsize(Pango.EllipsizeMode.END)
         layout.set_text(text, -1)
-        w, h = layout.get_pixel_size()
-        cr.move_to((CW - w) / 2, y)
+        h = layout.get_pixel_size()[1]
+        layout.set_alignment(Pango.Alignment.CENTER)
+        cr.move_to(0, y)
         PangoCairo.show_layout(cr, layout)
         y += h + 10
     x = (CW - 72 * len(icons) + 24) / 2
@@ -299,6 +368,9 @@ class Aod:
                                             "org.gnome.ScreenSaver", None)
         self.saver.connect("g-signal", self.on_saver)
         self.watch_notifications()
+        self.watch_music()
+        self.clocks, self.places = (Gio.Settings.new(i) if Gio.SettingsSchemaSource.get_default().lookup(i, True)
+                                    else None for i in ("org.gnome.clocks", "org.gnome.Weather"))
         self.take_inhibitor()
         self.on_power(not self.saver.call_sync("GetActive", None, 0, 5000, None).unpack()[0])
         GLib.io_add_watch(wl.sock.fileno(), GLib.PRIORITY_DEFAULT, GLib.IO_IN | GLib.IO_HUP, self.on_wl)
@@ -310,6 +382,7 @@ class Aod:
         self.wanted = False             # the user turned the screen off: show when possible
         self.surf = None
         self.ready = self.sleeping = self.locked = False
+        self.dozing = False             # the system sleeps under the clock
         self.near = None                # covered, None = not asked yet
         self.asking, self.pocket, self.charge = [], None, None
         self.scale = 1
@@ -317,6 +390,8 @@ class Aod:
         self.taps, self.down = None, None
         self.icons, self.owner, self.key_timer = [], 0, 0
         self.inhibit = None
+        self.players = {}               # unique bus name: [playing, title]
+        self.weather, self.weather_at, self.weather_try = "", 0, 0
         self.face_down = False
         self.awake = None               # cookie of the session manager: no sleep by itself
         self.holding = None             # the panel stays lit in sleep; None = not said yet
@@ -410,8 +485,8 @@ class Aod:
         except OSError:
             level = 1023
         # somewhere else every minute, so that nothing burns in
-        look = ((picture(level, self.icons, datetime.datetime.now()),
-                 random.randint(0, W - CW), random.randint(300, 1300)),
+        look = ((picture(level, self.icons, datetime.datetime.now(), self.lines()),
+                 random.randint(0, W - CW), random.randint(300, 1250)),
                 (finger_picture(level), FX - FS // 2 + random.randint(-FMOVE, FMOVE),
                  FY - FS // 2 + random.randint(-FMOVE, FMOVE)),
                 (text_picture(level, self.charging()), (W - TW) // 2 + random.randint(-60, 60),
@@ -427,6 +502,91 @@ class Aod:
         self.wl.send(self.surf, 6)
         for buf in old:
             self.wl.send(buf, 0)
+
+    def lines(self):
+        """What AOD_SHOW asks for, as far as there is something to say."""
+        now, got = time.time(), {}
+        def add(name, fn):
+            try:
+                got[name] = fn() if name in SHOW else ""
+            except (OSError, ValueError, TypeError, AttributeError) as e:
+                got[name] = ""
+                if not isinstance(e, FileNotFoundError):
+                    log(name + ":", e)
+
+        def read(path):
+            with open(path) as f:
+                return f.read()
+        add("weather", lambda: self.weather if now - self.weather_at < WEATHER_OLD else "")
+        add("steps", lambda: steps_text(read(STEPS), datetime.date.today()))
+        add("alarm", lambda: self.clocks and alarm_text(self.clocks.get_value("alarms").unpack(),
+                                                        datetime.datetime.now().astimezone()))
+        add("timer", lambda: timer_text([int(read(e.path)) for e in os.scandir(TIMERS)], now))
+        add("music", lambda: next((t for on, t in self.players.values() if on and t), ""))
+        return [line for line in ("  •  ".join(filter(None, (got[n] for n in row))) for row in
+                                  (("weather", "steps"), ("alarm", "timer"), ("music",))) if line]
+
+    def ask_weather(self):
+        """Once an hour, only the place goes out; after a failure again in 10 minutes."""
+        now = time.time()
+        if "weather" not in SHOW or not self.places or now - self.weather_at < WEATHER_EVERY or now - self.weather_try < 600:
+            return
+        where = place(self.places.get_value("locations").unpack())
+        if not where:
+            return
+        self.weather_try = now
+
+        def fetch():
+            try:
+                with urllib.request.urlopen(urllib.request.Request(
+                        "https://api.open-meteo.com/v1/forecast?latitude=%s&longitude=%s"
+                        "&current=temperature_2m,weather_code" % where, headers={"User-Agent": "op6t-aod"}), timeout=15) as f:
+                    cur = json.load(f)["current"]
+                text = weather_text(float(cur["temperature_2m"]), int(cur["weather_code"]))
+            except (OSError, ValueError, KeyError, TypeError, StopIteration) as e:
+                return log("weather:", e)
+            GLib.idle_add(done, text)
+
+        def done(text):
+            self.weather, self.weather_at = text, time.time()
+            if self.on and self.wanted:
+                self.draw()
+        threading.Thread(target=fetch, daemon=True).start()
+
+    def watch_music(self):
+        """Players tell of themselves by MPRIS."""
+        props, path = "org.freedesktop.DBus.Properties", "/org/mpris/MediaPlayer2"
+
+        def change(name, d):
+            p = self.players.setdefault(name, [False, ""])
+            old = [*p]
+            if "PlaybackStatus" in d:
+                p[0] = d["PlaybackStatus"] == "Playing"
+            if "Metadata" in d:
+                p[1] = music_text(d["Metadata"])
+            if p != old and self.on and self.wanted:
+                self.draw()
+
+        def owner(name, old, new):
+            self.players.pop(old, None)
+            if new:
+                self.ses.call(name, path, props, "GetAll", GLib.Variant("(s)", (PLAYER + ".Player",)), None, 0, 2000,
+                              None, first, new)
+
+        def first(bus, res, name):
+            try:
+                change(name, bus.call_finish(res).unpack()[0])
+            except GLib.Error:                            # not a player after all
+                pass
+        self.ses.signal_subscribe(None, props, "PropertiesChanged", path, PLAYER + ".Player", Gio.DBusSignalFlags.NONE,
+                                  lambda *a: change(a[1], a[5].unpack()[1]))
+        self.ses.signal_subscribe("org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged", None, PLAYER,
+                                  Gio.DBusSignalFlags.MATCH_ARG0_NAMESPACE, lambda *a: owner(*a[5].unpack()))
+        bus = lambda m, v=None: self.ses.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                                                   m, v, None, 0, 2000, None).unpack()[0]
+        for name in bus("ListNames"):
+            if name.startswith(PLAYER):
+                owner(name, "", bus("GetNameOwner", GLib.Variant("(s)", (name,))))
 
     def charging(self):
         try:
@@ -507,6 +667,7 @@ class Aod:
 
     def on_minute(self):
         if self.on:
+            self.ask_weather()
             self.draw()
         if self.near is None:
             self.update()
@@ -602,6 +763,7 @@ class Aod:
             return
         if on:
             if ours and self.wanted:
+                self.ask_weather()
                 self.draw()
                 self.panel_lp(True)
             else:
@@ -637,7 +799,10 @@ class Aod:
         if op == 0:
             x, y = (v * self.scale / 256 for v in struct.unpack_from("<ii", p, 16))
             # a second finger spoils the tap
-            self.down = (now, x, y, 1000 if self.down else 0)
+            self.down = down = (now, x, y, 1000 if self.down else 0)
+            if self.dozing and math.hypot(x - FX, y - FY) <= 100:
+                GLib.timeout_add(int(REST * 1000), lambda: self.down and self.down[0] == down[0]
+                                 and self.wake_open("finger in sleep") and False)
         elif op == 2 and self.down:
             x, y = (v * self.scale / 256 for v in struct.unpack_from("<ii", p, 8))
             t, x0, y0, moved = self.down
@@ -734,10 +899,13 @@ class Aod:
                     self.panel_lp(False)
                     self.blank_now()
                 self.update()
+            else:
+                self.dozing = True
             if self.inhibit is not None:
                 os.close(self.inhibit)
                 self.inhibit = None
         else:
+            self.dozing = False
             if self.inhibit is None:
                 self.take_inhibitor()
             GLib.timeout_add_seconds(RESUME_DELAY, self.on_resumed)
@@ -796,6 +964,18 @@ def selftest():
     assert charge_lines(("USB PD", "6,7 Вт", 80, "45 мин"), True, "35 %") == ["45 мин до 80 %", "USB PD • 6,7 Вт"]
     assert charge_lines(None, True, "80 %") == ["Заряжено: 80 %"] and charge_lines(None, False, "80 %") == []
     assert stay_awake(True, "5 %") and stay_awake(False, "21 %") and not stay_awake(False, "20 %")
+    assert weather_text(-3.4, 73) == "−3°, снег" and weather_text(-.2, 0) == "0°, ясно" and weather_text(9.6, 99) == "10°, гроза"
+    day = datetime.date(2026, 1, 3)
+    assert steps_text("2026-01-02,7\n2026-01-03,1234\n", day) == "1\u202f234 шага" and steps_text("2026-01-02,7", day) == ""
+    assert steps_text("2026-01-03,1", day)[2:] == "шаг" and steps_text("2026-01-03,11", day)[3:] == "шагов"
+    now = datetime.datetime(2026, 1, 3, 23, 0).astimezone()
+    rings = [{"ring_time": (now + datetime.timedelta(hours=h)).isoformat()} for h in (-1, 9, 8)] + [{"name": "off"}]
+    assert alarm_text(rings, now) == "Будильник 07:00" and alarm_text(rings[:1], now) == "" == alarm_text([], now)
+    assert alarm_text([{"ring_time": (now + datetime.timedelta(hours=30)).isoformat()}], now) == ""
+    assert timer_text([5, now.timestamp() + 600], now.timestamp()) == "Таймер до 23:10" and timer_text([5], 9) == ""
+    assert music_text({"xesam:artist": ["A"], "xesam:title": "B"}) == "A — B" and music_text({"xesam:title": "B"}) == "B"
+    assert place([(2, ("X", "Y", True, [(1.0, .5)], [(1.1, .6)]))]) == (57.3, 28.6) and place([]) is None
+    assert place([(2, ("X", "", False, [], [(1.0, .5)]))]) == (57.3, 28.6)
     a = (0, 0.1, 500, 900, 3)
     assert double_tap(a, (0.3, 0.4, 520, 910, 0)) and not double_tap(None, a)
     assert not double_tap(a, (0.6, 0.7, 500, 900, 0)), "too slow"
@@ -818,6 +998,7 @@ def selftest():
 
         def unmap(self): self.surf = self.ready = None
         def draw(self): pass
+        def ask_weather(self): pass
         def keep_awake(self, on): self.kept = on
         def hold(self, on): self.holding = on and self.can_hold
         def ask(self, fn): fn(self.covered)
@@ -849,6 +1030,12 @@ def selftest():
         a = Fake(); a.can_hold = True; a.on_power(False); a.update()
         assert a.holding and a.kept == plugged(), "the panel holds the clock"
         a.inhibit = None; a.on_sleep(True); assert a.on and a.surf and not a.sleeping, "sleep under the clock"
+        spot = struct.pack("<IIIiii", 0, 0, 0, 0, FX * 256, FY * 256)
+        a.on_touch(0, spot); a.on_touch(1, b""); time.sleep(REST + .1); GLib.MainContext.default().iteration(False)
+        assert a.surf, "only brushed"
+        a.on_touch(0, spot); time.sleep(REST + .1); GLib.MainContext.default().iteration(False)
+        assert not a.surf, "finger in sleep"
+        a = Fake(); a.can_hold = True; a.on_power(False); a.update()
         a.on_power(True); a.wake("key"); assert not a.holding and not a.surf, "woken from it"
         a = Fake(); a.locked = False; a.on_power(False); assert a.out == [], "not locked: stays off"
         a.on_session({"LockedHint": True}); assert a.on and a.surf, "locked later"
@@ -865,7 +1052,8 @@ if __name__ == "__main__":
         selftest()
     elif "--png" in sys.argv:
         img = picture(1023, [i for i in map(app_icon, (["sm.puri.Chatty"], ["org.gnome.Calls"])) if i],
-                      datetime.datetime.now())
+                      datetime.datetime.now(), ["−3°, снег  •  4\u202f512 шагов", "Будильник 07:30  •  Таймер до 14:35",
+                                                "Очень длинный исполнитель — И очень длинное название песни"])
         img.write_to_png(sys.argv[-1])
         finger_picture(1023).write_to_png(sys.argv[-1] + ".finger.png")
         text_picture(1023, charge_lines(("USB PD", "6,7 Вт", 80, "45 мин"), True, "")).write_to_png(sys.argv[-1] + ".text.png")

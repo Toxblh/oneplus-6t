@@ -34,8 +34,21 @@
 3. До нового ядра: служба, которая ограничивает частоту по датчику батареи и кристалла PMIC. Часы, но грубо.
 4. Пороги LMh **не трогать**: это последняя защита.
 
+## Чего не хватает драйверу (сравнено 26.12.2026)
+Датчики раскрыты. Не хватает политики: что замедлять и когда. У OnePlus её задаёт [закрытый thermal-engine](https://github.com/LineageOS/android_device_oneplus_sdm845-common/blob/lineage-21/proprietary-files.txt#L1046) [К], зато открыта настройка Pixel 3 на том же SDM845.
+
+| Возможность | Где есть готовый код или описание | У нас | Труд и риск |
+|---|---|---|---|
+| Ступени по нагреву корпуса | [Pixel 3 XL](https://android.googlesource.com/device/google/crosshatch/+/refs/tags/android-12.0.0_r1/thermal-engine-crosshatch-novr-prod.conf): большие ядра до 1,99 ГГц с 39 °C, 1,69 с 41, 1,36 с 43; всё сильнее с 45 и 47 °C | одна зона с 58 °C [К] | часы, низкий. Датчик у Pixel стоит в другом месте, числа подбирать |
+| Меньше заряжать горячий телефон | там же: четыре ступени на 39, 41, 43 и 48 °C | только по батарее, с 45 °C [К] | день, низкий |
+| Модем как охладитель | там же: с 48 °C | нет | дни, средний: модем лучше не трогать |
+| Делёж мощности между процессором и видеоядром | [power_allocator](https://docs.kernel.org/driver-api/thermal/power_allocator.html), собран [К] | работает `step_wise` | дни, низкий; сначала ступени |
+| Прерывание по порогу вместо опроса | adc-tm, см. [pmic.md](pmic.md) | опрос корпуса раз в 10 с [К] | часы, низкий; нужны две правки драйвера |
+| Размыкатель разъёма при 68 °C | [OnePlus](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-21/drivers/power/supply/qcom/smb-lib.c#L7491) | только отключение входа [Р] | день, средний |
+
 ## Источники
 - [qcom-lmh.yaml](https://www.kernel.org/doc/Documentation/devicetree/bindings/thermal/qcom-lmh.yaml): смысл трёх порогов.
 - [cpu-idle-cooling](https://docs.kernel.org/driver-api/thermal/cpu-idle-cooling.html): охлаждение паузами.
 - `sdm845.dtsi` (`thermal-zones`, `lmh@`), `fajita.dtsi` OnePlus (`pa1-therml-adc`), `smb-lib.c` (`get_usb_temp`).
 - [../../patches/minor/README.md](../../patches/minor/README.md): работа LMh.
+- [Пороги Pixel 3 XL](https://android.googlesource.com/device/google/crosshatch/+/refs/tags/android-12.0.0_r1/thermal_info_config_crosshatch.json): корпус 39..55 °C, разъём USB 60 °C.

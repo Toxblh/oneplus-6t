@@ -30,7 +30,22 @@
 2. Режим «Exposure» на время снимка: camera-ppp пока полагается на Auto. Труд мал, после пункта 1.
 3. Масштаб `stabilizer_state`: снять точку, двигая линзу, и посчитать пиксели на единицу. Открывает путь к исправлению «желе» по гироскопу. Труд средний.
 
+## Чего не хватает драйверу (сверено 26.12.2026)
+| Возможность | Где есть код или описание | У нас | Труд и риск |
+|---|---|---|---|
+| Сдвинуть линзу в заданную точку: режим 0x6020 = 4, X в 0x6064, Y в 0x6066 | [Motorola, строка 160](https://github.com/LineageOS/android_kernel_motorola_exynos9610/blob/lineage-20/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/ois/fimc_bu24218_factory.c#L160), [регистры](https://github.com/LineageOS/android_kernel_motorola_exynos9610/blob/lineage-20/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/ois/fimc_bu24218_factory.h#L18) [К] | нет | мал, риск средний: не выходить за заводские ±0x300 |
+| Точное положение: защёлка 0x6060 (0 = X, 1 = Y), 16 бит в 0x6062 | там же, строка 237 [К] | только 8 бит из 0x6058 и 0x6059 | мал |
+| Самопроверка гироскопа 0x6104, ответ 0x6105 | там же, в списке регистров [К] | нет | мал, смысл ответа не описан |
+| Смысл 0x6040-0x6046 | [Motorola, строка 451](https://github.com/LineageOS/android_kernel_motorola_exynos9610/blob/lineage-20/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/ois/fimc-is-ois-bu24218gwl.c#L451) зовёт их «Gyro output 1-4», 0x6058 и 0x6059 «Hall X, Y» [К] | читаем так же | масштаб не описан нигде |
+
+- **Это даёт пункт 3 без руки человека:** ставим линзу в известные точки, снимаем неподвижную сцену и считаем пиксели на единицу.
+  Рука нужна только для пункта 1. Программа внутри чипа у Motorola другая, поэтому сначала проверить, что режим 4 отвечает [П].
+- Режимы 0x7B (предпросмотр), 0x03 (выдержка), 0x61 (видео) у Motorola те же, что у нас [К]. Перед сменой там центрируют линзу и ждут 100 мс.
+- На 6T стабилизатор этим чипом включён и в [hakios-fajita](https://github.com/kiwiiiii-eth/hakios-fajita/blob/main/releases/v0.6-beta.md) [Д]; замеров пользы в описании выпуска нет.
+
 ## Источники
+- [BU24218 в ядре Motorola: работа](https://github.com/LineageOS/android_kernel_motorola_exynos9610/blob/lineage-20/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/ois/fimc-is-ois-bu24218gwl.c) и [заводская проверка](https://github.com/LineageOS/android_kernel_motorola_exynos9610/blob/lineage-20/drivers/media/platform/exynos/fimc-is2/sensor/module_framework/ois/fimc_bu24218_factory.c), GPL.
+- [DT fajita, строка 1850](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/arch/arm64/boot/dts/qcom/fajita.dtsi#L1850): питание 2,85 В, GPIO 40.
 - [Характеристики OnePlus 6T](https://www.oneplus.com/uk/6t/specs): «OIS: Yes, EIS: Yes».
 - [Обзор XDA](https://www.xda-developers.com/oneplus-6t-camera-review/): в каких режимах работала EIS.
 - [Ядро OnePlus в LineageOS](https://github.com/LineageOS/android_kernel_oneplus_sdm845/tree/lineage-20/drivers/media/platform/msm/camera): каталог `cam_sensor_module`.

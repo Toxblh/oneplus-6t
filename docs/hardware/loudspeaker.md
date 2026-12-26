@@ -33,8 +33,17 @@
 1. **Громкая связь на op6t2**: проверить звонком. Если собеседник слышит эхо, первым делом передать в DSP опорный сигнал QUAT_MI2S_TX, как делал OnePlus. Труд средний, проверка только на звонке.
 2. **Коррекция звука**: снять частотную характеристику `sound-check.py speaker` и поставить мягкий фильтр в PipeWire. Час вместе с человеком, риск малый, польза слышна в каждой песне.
 3. Отладочный вывод драйвера: 1478 из 4064 строк журнала ядра за сеанс [Т]. Убрать `DEBUG` в `dbgprint.h`: одна строка, журнал станет читаемым, старые сообщения перестанут вытесняться.
-4. 24 бита: одна строка вместе с [кодеком](audio-codec.md), разницу на этом динамике вряд ли слышно.
+4. 24 бита: правка порта MI2S и `sdm845.c` вместе с [кодеком](audio-codec.md), разницу на этом динамике вряд ли слышно.
 5. Поднимать мощность или менять профиль не надо: можно сжечь динамик.
+
+## Чего не хватает драйверу (сверено 26.12.2026)
+| Возможность | Где есть код или описание | У нас | Труд и риск |
+|---|---|---|---|
+| Громкость динамика в звонке | [патч для 6T](https://github.com/befinitiv/oneplus6t-postmarketos/blob/main/device/community/linux-postmarketos-qcom-sdm845/ASoC-tfa98xx-add-an-amplifier-volume-control.patch): регулятор `mono Amp Volume`, 0…-127 дБ шагом 0,5; автор [измерил](https://github.com/befinitiv/oneplus6t-postmarketos#call-volume) 21-22 дБ при заданных 24 | нет: звук идёт из DSP мимо PipeWire, ползунок не действует [Р] | около 80 строк, только убавляет, динамику не опасно. **Лучшая находка страницы** |
+| Опорный сигнал эха | [`q6voice.c`](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/techpack/audio/dsp/q6voice.c), `VSS_IVOCPROC_VOCPROC_MODE_EC_EXT_MIXING` и порт; [пути OnePlus](https://github.com/LineageOS/android_device_oneplus_sdm845-common/blob/lineage-20/audio/mixer_paths_tavil.xml): `VOC_EXT_EC MUX` = `QUAT_MI2S_TX` | константа есть, стоит `EC_INT_MIXING` и порт `NONE` [К] | дни: ещё формат опорного порта и запуск `QUAT_MI2S_TX`; без звонков не проверить |
+| 24 бита на шине динамика | [основное ядро](https://github.com/torvalds/linux/commit/e03e85ff7500): `S24_LE` и `S32_LE` для MI2S | `QUATERNARY_MI2S_RX` только `S16_LE` [К], так что «одной строки» мало | патч готов, на слух вряд ли заметно |
+| Отключение такта в тишине | [основное ядро](https://github.com/torvalds/linux/commit/cef5d087d681), найдено на OnePlus 6: без него ADSP не засыпал | **уже есть**, `sleep/0072` [К] | ничего |
+| Драйвер в основном ядре | `tfa989x.c` не знает TFA9894. Чужой [разбор запуска и загрузки DSP на 6T](https://github.com/MetalliumOS/Metallium-fajita/blob/HEAD/HARDWARE-NOTES.md) | код NXP в 7.1 | недели, пользы для телефона нет |
 
 ## Источники
 1. [TFA9894_SDS, NXP, 2019](https://mouser.com/datasheet/2/302/phgl_s_a0008141803_1-2279602.pdf): мощность, частоты, защита, сигнал для эхоподавления.

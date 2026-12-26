@@ -33,6 +33,13 @@
 4. Звонок в проводную гарнитуру: после `bt-headset/0006` путь можно пересоздать при смене порта, черновик UCM пора пересмотреть. День.
 5. USB-звук через DSP: экономия есть только при спящем процессоре. Не делать.
 
+## Чего не хватает драйверу (сверено 26.12.2026)
+| Возможность | Где есть код или описание | У нас | Труд и риск |
+|---|---|---|---|
+| Кнопки громкости на проводе | [sdm845-mainline !158](https://gitlab.com/sdm845-mainline/linux/-/merge_requests/158), проверено автором на OnePlus 6: кнопки 2 и 3 это громче и тише | пороги те же (`usb-headset`), но назначение старое: «громче» даёт голосовую команду, «тише» прибавляет [К: `sdm845.c`] | 3 строки, риска нет |
+| 24 бита в наушники | [исправление уровня](https://github.com/torvalds/linux/commit/f29b683543cc) | см. [кодек](audio-codec.md) | до проверки на слух |
+| USB-звук через DSP | [`q6usb.c`](https://github.com/torvalds/linux/blob/master/sound/soc/qcom/qdsp6/q6usb.c), у OnePlus `SND_USB_AUDIO_QMI` | модули собраны, узла нет; для SDM845 примера не нашли | дни, польза только во сне: не делать |
+
 ## Источники
 1. [OnePlus 6T, характеристики](https://www.oneplus.com/uk/6t/specs): переходник в комплекте, «standard USB Type-C Earphone».
 2. [Qualcomm WCD9341](https://www.qualcomm.com/audio/applications/compute-and-mobile-audio/products/wcd9341).

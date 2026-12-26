@@ -32,14 +32,28 @@
 1. **Проверить на op6t2 громкую связь, затем Bluetooth.** Код готов, нужен звонок с человеком. Самая большая польза за час.
 2. Опорный сигнал QUAT_MI2S_TX для громкой связи, если будет эхо.
 3. Второй микрофон, см. [микрофоны](microphones.md).
-4. **Запись звонка**: добавить порты записи разговора в `q6afe` и `q6routing` и команду начала записи в CVS. Неделя, риск средний; закон требует согласия собеседника во многих странах. Из этого же вырастет автоответчик.
+4. **Запись звонка**: добавить порты записи разговора в `q6afe` и `q6routing` и команду начала записи в CVS. Дни, код есть (таблица ниже), риск средний; закон требует согласия собеседника во многих странах. Из этого же вырастет автоответчик.
 5. mSBC 16 кГц: после проверки 8 кГц, день.
 6. Звонки в USB-гарнитуру: не делать, пока не понадобится.
 
 Не выгружать q6* и не перезапускать ADSP: телефон зависнет [Р].
+
+## Чего не хватает драйверу (сверено 26.12.2026)
+| Возможность | Где есть код или описание | У нас | Труд и риск |
+|---|---|---|---|
+| Запись звонка | [`q6voice: Add call recording`](https://github.com/a9y18qlte-open/android_kernel_samsung_a9y18qlte-ack/commit/1f324f06256f32527c0c1bd44d3aa4f2929460e3): свой голос слева, собеседник справа, 128 строк. Порты записи и маршруты: [сборный патч для SDM660](https://github.com/INFIYCOOL/sdm660-android-kernel/blob/80d67df1ce1f4bdf622f19a12a877f44427becc6/patches/0038-asoc-q6voice-followups.patch). У OnePlus: [`voice_cvs_start_record`](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/techpack/audio/dsp/q6voice.c#L5580) | `q6voice.c` не открывает сеанс CVS, портов записи нет [К] | **дни, а не неделя**: код под то же семейство `q6voice`; на SDM845 не проверен |
+| Отключение своего микрофона, вторая SIM | мьют в том же сборном патче; [`Add VoiceMMode2 routing`](https://github.com/a9y18qlte-open/android_kernel_samsung_a9y18qlte-ack/commit/2263d2e0de225994824ec7) | только VoiceMMode1 | малый и средний |
+| Bluetooth 16 кГц | для 6T: [частота порта](https://github.com/befinitiv/oneplus6t-postmarketos/blob/main/device/community/linux-postmarketos-qcom-sdm845/ASoC-qcom-sdm845-support-bluetooth-sco-on-slimbus-7.patch), [mSBC кодирует сам чип](https://github.com/befinitiv/oneplus6t-postmarketos/blob/main/device/community/linux-postmarketos-qcom-sdm845/Bluetooth-SCO-let-the-controller-encode-msbc.patch); автор [сообщает](https://github.com/befinitiv/oneplus6t-postmarketos#bluetooth-headsets-in-calls) о рабочих звонках | 8 кГц зашиты в `sdm845.c` и `q6cvp.c` [К] | день, после проверки 8 кГц с гарнитурой |
+| Громкость на динамике | [патч усилителя](https://github.com/befinitiv/oneplus6t-postmarketos/blob/main/device/community/linux-postmarketos-qcom-sdm845/ASoC-tfa98xx-add-an-amplifier-volume-control.patch) | нет | [динамик](loudspeaker.md) |
+| Верная раскладка каналов | OnePlus шлёт левый и правый (1, 2) | оба помечены левыми (1, 1) [К: `q6cvp.c`] | 2 строки; для второго микрофона обязательно |
+
+**Громкая связь на 6T у других работает**: [befinitiv](https://github.com/befinitiv/oneplus6t-postmarketos#calls) (PipeWire, проверено звонками на стенде) и [landerwl](https://github.com/landerwl/oneplus6t-nethunter-pro-notes/tree/HEAD/call-audio) (PulseAudio). Оба пишут о ловушках, их стоит проверить у нас:
+- смена профиля PipeWire посреди разговора закрывает порт микрофона, и собеседник перестаёт слышать. Наш `callaudiod` меняет именно профиль;
+- порт кодека и усилителя живёт, пока открыт обычный поток; PipeWire его усыпляет, и звук пропадает. Лечат тихим потоком на время звонка.
 
 ## Источники
 1. [mixer_paths_tavil.xml](https://raw.githubusercontent.com/LineageOS/android_device_oneplus_sdm845-common/lineage-20/audio/mixer_paths_tavil.xml): `voicemmode1-call *`, `incall-rec-*`, `voice-dmic-ef`, `afe-sidetone` (прочитана копия с телефона).
 2. `audio_policy_configuration.xml` OnePlus: `voice_tx`, `voice_rx`, «Telephony Tx/Rx» (копия с телефона).
 3. `audio_platform_info.xml` OnePlus: `USECASE_VOICEMMODE1_CALL`, `VOICEMMODE2_CALL` (копия с телефона).
 4. Наше: [ядро op6t2](../../patches/kernel-next/README.md), [эхо](../../patches/echo/README.md), [звук](../../patches/audio/README.md), [Bluetooth](../../patches/bt-headset/README.md), [кнопка громкой связи](../../patches/audio/callaudiod/README.md).
+5. [befinitiv/oneplus6t-postmarketos](https://github.com/befinitiv/oneplus6t-postmarketos): тот же телефон на postmarketOS, ядро 7.1, патчи звонков, Bluetooth и динамика; [рассказ о громкой связи](https://github.com/befinitiv/oneplus6t-postmarketos#calls).

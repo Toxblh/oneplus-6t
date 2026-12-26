@@ -38,8 +38,20 @@
 2. Датчик разъёма USB (0x36 на GPIO12): строка в таблице `adc5_chans_rev2` и таблица перевода в градусы из открытого ядра OnePlus. День, риск низкий.
 3. LPG, WLED, LAB/IBB, coincell, второй fuel gauge включать **не стоит**: на плате им нечего делать.
 
+## Чего не хватает драйверу (сравнено 26.12.2026)
+Датчики платы и разъёма с 24.12 работают через обычный АЦП, см. [thermal.md](thermal.md). Остальное по блокам:
+
+| Возможность | Где есть готовый код или описание | У нас | Труд и риск |
+|---|---|---|---|
+| Пороги АЦП с прерыванием (adc-tm) | драйвер есть, но в 7.1 с двумя ошибками: [чтение всегда даёт ошибку](https://patchwork.kernel.org/series/1142508/), [неверный масштаб для PM8998](https://patchwork.kernel.org/series/1052494/) | выключен. Первая ошибка у нас есть [К], в новом ядре строки уже нет [К]; вторая не исправлена и там [К] | часы, низкий. Без обеих правок включать бесполезно |
+| Просадка батареи и большой ток (BCL, `4200`) | [узел в DT Qualcomm](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-21/arch/arm64/boot/dts/qcom/pmi8998.dtsi#L247); [новый драйвер hwmon](https://patchwork.kernel.org/series/1220100/) для других микросхем | нет | дни, средний; польза на старой батарее в мороз [П] |
+| Второй датчик заряда (`4000`) | [новый драйвер](https://patchwork.kernel.org/series/1236412/), 6T в списке плат нет | старый `pmi8998_fg`, выключен | не нужен, есть BQ27411 |
+| Ток заряда по нагреву | [ступени 3 / 1,5 / 1 / 0,5 А](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-21/arch/arm64/boot/dts/qcom/pmi8998.dtsi#L103) в DT Qualcomm | зарядник не описан как охладитель [К] | день, низкий |
+| Датчик корпуса в PMI8998 (RRADC `skin`) | [драйвер](https://github.com/torvalds/linux/blob/master/drivers/iio/adc/qcom-spmi-rradc.c) канал знает | читается, без кабеля «нет данных» [Т] | проверить с кабелем, минуты |
+
 ## Источники
 - `arch/arm64/boot/dts/qcom/{pm8998,pmi8998,pm8005}.dtsi`, `sdm845-oneplus-common.dtsi`: состав блоков.
 - [fajita.dtsi, LineageOS](https://raw.githubusercontent.com/LineageOS/android_kernel_oneplus_sdm845/lineage-21/arch/arm64/boot/dts/qcom/fajita.dtsi): что включал OnePlus.
 - [../../patches/OXYGEN-DIFF.md](../../patches/OXYGEN-DIFF.md): сравнение с OxygenOS.
 - Открытого даташита PMI8998 не нашёл, поэтому пределы взяты из таблиц драйверов.
+- [pmi8998.dtsi OnePlus](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-21/arch/arm64/boot/dts/qcom/pmi8998.dtsi): все блоки, прерывания и адреса PMI8998.

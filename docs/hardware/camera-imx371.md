@@ -36,6 +36,21 @@
 
 На op6t2 нет модуля с `camera-kernel/0009` [Т]: режим 60 к/с там пропадёт.
 
+## Чего не хватает драйверу (сверено 26.12.2026)
+| Возможность | Где есть код или описание | У нас | Труд и риск |
+|---|---|---|---|
+| Драйвер в основном ядре | [серия от 23.11.2026](https://patchwork.linuxtv.org/project/linux-media/list/?series=34567): IMX371 и IMX376K через общий `mipi-ccs`, правки только в DT [Д] | свой `imx371.c`, вне основного ядра | не менять: v1 ждёт правок, а бин, 60 к/с и усиление 16x в нём не заявлены |
+| Калибровка мозаики 4-cell из EEPROM (чувствительность соседних точек) | [realme, строка 2014](https://github.com/realme-kernel-opensource/RM1_AND_RMU1-kernel-source/blob/master/drivers/misc/mediatek/imgsensor/src/common/v1_1/imx371_mipi_raw/imx371mipiraw_Sensor.c#L2014): читают и отдают закрытому remosaic [К] | не читаем, `ppp_imx371_full` без неё [Р] | средний, формат не описан |
+| Полный кадр быстрее 30 к/с, HDR, длинная выдержка | у realme их тоже нет: 30 к/с, `ihdr_support = 0`, кадр до 0xFFFF строк [К] | так же | материала нет |
+
+- Заводские тайминги полного кадра у realme (643,2 МГц, 6032x3552) те же, что в нашем драйвере [К]. Выжимать из датчика больше нечего.
+- Ручка `wide_dynamic_range` пишет 0x0220 и 0x0222 [К: `imx371.c`]. Ни realme, ни OnePlus HDR на нём не заявляют, поэтому ждать от неё пользы не стоит [П].
+- Открытые remosaic для сравнения с нашим: [Zinwa Q25](https://github.com/bellhopsw/q25-50mp/blob/main/src/shim/README.md) (MIT, C, есть выравнивание четвёрок и карта усилений 16x16),
+  [RawForge](https://github.com/colenator123-design/rawforge-cpp-isp) (MIT, C++, вместе с шумом). Оба не проверяли.
+
 ## Источники
+- [IMX371 в ядре realme](https://github.com/realme-kernel-opensource/RM1_AND_RMU1-kernel-source/blob/master/drivers/misc/mediatek/imgsensor/src/common/v1_1/imx371_mipi_raw/imx371mipiraw_Sensor.c): тайминги, 4-cell, пределы.
+- [Серия для основного ядра](https://patchwork.linuxtv.org/project/linux-media/list/?series=34567), автор David Heidelberg.
+- [Камеры 6T у lolren](https://github.com/lolren/oneplus6t-pmos-fixes/blob/main/docs/CAMERA.md): те же бин и усиление для postmarketOS, полный кадр там без remosaic.
 - [Характеристики OnePlus 6T](https://www.oneplus.com/uk/6t/specs): 16 Мп, 1,0 мкм, f/2,0, EIS, 1080p и 720p 30 к/с, Screen Flash.
 - [camera-kernel](../../patches/camera-kernel/README.md), [camera-ppp, 0014-0022](../../patches/camera-ppp/README.md).

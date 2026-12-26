@@ -8,7 +8,7 @@
 
 Name: gnome-clocks
 Version: %ver_major.0
-Release: alt1.op6t1%beta
+Release: alt1.op6t2%beta
 
 Summary: Clock application designed for GNOME 3
 Group: Graphical desktop/GNOME
@@ -25,6 +25,7 @@ Source: %name-%version%beta.tar
 # https://bugzilla.altlinux.org/51204
 Patch10: %name-51.0-alt-waked.patch
 Patch20: %name-51.0-alt-phone-alarms.patch
+Patch21: %name-51.0-alt-timer-end.patch
 
 %define glib_ver 2.80
 %define gweather_ver 3.99
@@ -56,6 +57,7 @@ Clock application designed for GNOME 3
 %setup -n %name-%version%beta
 %patch10 -p1 -b .waked
 %patch20 -p1
+%patch21 -p1
 
 %build
 %meson \

@@ -30,6 +30,19 @@
 2. Растянуть шкалу драйвера на 0-2088 мВ и заодно поправить тему: сила станет одинаково понятна всем программам, а не только feedbackd. Час, риск малый, менять оба места сразу.
 3. Свои формы волны: не делать, на 235 Гц щелчок длится 2-3 периода, разницу почти не почувствовать [П].
 
+## Чего не хватает драйверу
+Сравнено с [leds-qpnp-haptics.c OnePlus](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/drivers/leds/leds-qpnp-haptics.c) 26.12.2026 [К].
+
+| Возможность | Где готово | У нас | Труд и риск |
+|---|---|---|---|
+| Слежение за резонансом: частоту, найденную блоком, прочесть и записать как рабочую | [`update_lra_frequency`](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/drivers/leds/leds-qpnp-haptics.c#L551-L608), после каждого пуска, с пределом ±5 % из DT | подстройка включена, но найденное не читаем и предел не проверяем | день, риск малый |
+| Ошибка подстройки: бит в `0xc00a`, подстройку выключить | там же, опрос через [20 мс](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/drivers/leds/leds-qpnp-haptics.c#L824-L837) | бит не читаем | вместе с первым. Возможно, связано с зависанием [П]: OnePlus тоже оставляет модуль включённым, но сбоев подстройки не терпит |
+| Короткий щелчок: пять сильных точек и три слабых | [`lra_auto_mode`](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/drivers/leds/leds-qpnp-haptics.c#L1193-L1206) | все 8 точек одинаковые | у 6T [в DT этого нет](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/arch/arm64/boot/dts/qcom/fajita.dtsi#L1105-L1118), то есть OnePlus не включал. Не делать |
+| Свои формы волны для программ | [драйвер Qualcomm для PMIH0108, v4, июль 2026](https://lkml.iu.edu/2607.2/02633.html): `FF_CONSTANT` и `FF_PERIODIC` с `FF_CUSTOM` | только `FF_RUMBLE` | код к PMI8998 не подходит, блок другой; годится как образец интерфейса |
+
+Имя `qcom-spmi-haptics.c` у того драйвера то же, что у нашего: если его примут, при обновлении ядра файлы столкнутся.
+Наш драйвер [предлагали в 2022 году, v7](https://lkml.iu.edu/hypermail/linux/kernel/2210.1/07718.html), в основном ядре его нет.
+
 ## Источники
 1. [OnePlus 6T, характеристики](https://www.oneplus.com/uk/6t/specs).
 2. [leds-qpnp-haptics.txt](https://raw.githubusercontent.com/LineageOS/android_kernel_oneplus_sdm845/lineage-20/Documentation/devicetree/bindings/leds/leds-qpnp-haptics.txt): пределы, режимы, торможение.

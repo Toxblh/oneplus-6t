@@ -33,7 +33,22 @@
 3. 9 В и PPS **не делать**: ток батареи всё равно 1,95 А.
 4. DisplayPort **не делать**: тупик, проверено.
 
+## Чего не хватает драйверу (сравнено 26.12.2026)
+Наш драйвер порта пришёл с ядром ALT, в основном ядре его нет. Там обсуждается другой, от того же железа.
+
+| Возможность | Где есть готовый код или описание | У нас | Труд и риск |
+|---|---|---|---|
+| Кабель или док, вставленный до загрузки | [разбор на Mi Mix 2S](https://github.com/mouse9527/pmos-polaris/pull/4): прерывание срабатывает только на перемену, порт завис в `TOGGLING`, PD нет. Лечится повторным чтением состояния через 300 мс | повторного чтения нет [К], но драйвер другой; проявляется ли у нас, не проверено [П] | проверка минуты; правка час, низкий |
+| Ток входа сразу от PD | там же, `set_current_limit` из TCPM в зарядник | `0003` сам смотрит раз в 5 с [К] | не нужно |
+| Перегрузка VCONN | [OnePlus](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-21/drivers/power/supply/qcom/smb-lib.c#L8245): выключить и повторить | бит описан, но не обрабатывается [К] | часы, низкий; нужно только кабелям с чипом |
+| Старые кабели A-C с неверным резистором | [OnePlus](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-21/drivers/power/supply/qcom/smb-lib.c#L8350) | нет [К] | часы, средний; браться, если такой кабель встретится |
+| Драйвер в основном ядре | [черновик «1st generation»](https://patchwork.kernel.org/series/1174720/), проверен автором на OnePlus 6 с доком; [отдельный модуль](https://github.com/samcday/qcom-pmic-typec-smb2) | свой, работает [Т] | менять при переходе на новое ядро |
+
+DisplayPort: в [черновике для 6 и 6T](https://patchwork.kernel.org/project/linux-arm-msm/patch/20260926-typec-v1-11-31adc19f32c6@ixit.cz/) прямо сказано, что линии USB 3 и DP на плате не подключены. Это слова автора патча, они совпадают с нашим тупиком.
+
 ## Источники
 - [../../patches/charging/README.md](../../patches/charging/README.md), [../../patches/displayport/README.md](../../patches/displayport/README.md), [../../patches/usb-headset](../../patches/usb-headset).
 - [fajita.dtsi, LineageOS](https://raw.githubusercontent.com/LineageOS/android_kernel_oneplus_sdm845/lineage-21/arch/arm64/boot/dts/qcom/fajita.dtsi): `disable-pd`.
 - `sdm845-oneplus-common.dtsi`, узел `&pmi8998_typec`: что мы обещаем и просим.
+- [sdm845-mainline, !155](https://gitlab.com/sdm845-mainline/linux/-/merge_requests/155): тот же порт на Poco F1, обе роли и 5 В наружу.
+- [smb-lib.c OnePlus](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-21/drivers/power/supply/qcom/smb-lib.c): как завод вёл Type-C.

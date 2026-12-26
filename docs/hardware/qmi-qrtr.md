@@ -35,7 +35,16 @@ EFS читается и пишется в копию `/var/lib/rmtfs-volte`, р�
 2. **Меньше пробуждений:** `ca-watch` опрашивает модем раз в 5 секунд. После решения по B1 его выключить. Труд малый, риска нет.
 3. Не стоит: перезапускать модем или `rmtfs` на ходу.
 
+## Чего не хватает драйверу (сверено 26.12.2026)
+| Возможность | Готовый код или описание | У нас | Труд и риск |
+|---|---|---|---|
+| Будить только звонком и SMS | готового нет. [Обсуждение #694](https://gitlab.freedesktop.org/mobile-broadband/ModemManager/-/issues/694): в ядре предлагали `EPOLLWAKEUP` для QRTR | в `net/qrtr` его нет [К]; пробуждение включено на весь канал `IPCRTR`, будит любое сообщение [Р] | средний, правка ядра и ModemManager |
+| Засыпать, не отключая модем | ключ [`--test-quick-suspend-resume`](https://gitlab.freedesktop.org/mobile-broadband/ModemManager/-/blob/1.24.2/src/mm-context.c#L285), его [советует вики OnePlus 6](https://wiki.postmarketos.org/wiki/OnePlus_6_(oneplus-enchilada)#Wake_from_calls_and_SMS) [Д] | ключ в 1.24.2 есть [К], в наших записях его нет; обошли правкой NetworkManager [Р] | малый, вики требует пакет 1.24.2-r4 с правками; после сна возможны сбои, их чинит [!1487](https://gitlab.freedesktop.org/mobile-broadband/ModemManager/-/merge_requests/1487), ещё не принята |
+| Не терять ответы службы LOC при запуске | [#1128](https://gitlab.freedesktop.org/mobile-broadband/ModemManager/-/issues/1128), правка приложена: иначе лишние 20 с | 1.24.2 [подписывается на ответ слишком поздно](https://gitlab.freedesktop.org/mobile-broadband/ModemManager/-/blob/1.24.2/src/mm-shared-qmi.c#L6683) [К] | малый, риск малый |
+| SMS мимо IMS, если сеть их отвергает | [libqmi !482](https://gitlab.freedesktop.org/mobile-broadband/libqmi/-/merge_requests/482), не принята | не нужно, SMS работают [Р] | запасной вариант |
+
 ## Источники
 - [Д1] README `81voltd` (в репозитории есть [описание протокола](../../patches/volte/81voltd-protocol.md)): служба 770, запросы 0x20 и 0x21, известные недостатки.
 - Код ядра 7.1: `net/qrtr/af_qrtr.c`, `net/qrtr/smd.c`.
 - [patches/volte](../../patches/volte/README.md), [patches/modem](../../patches/modem/README.md).
+- [Описания служб в libqmi 1.38](https://gitlab.freedesktop.org/mobile-broadband/libqmi/-/tree/1.38.0/data): что открыто описано, а чего нет.

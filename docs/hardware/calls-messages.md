@@ -17,10 +17,10 @@
 |---|---|---|---|---|
 | VoLTE | есть, с переходом в 3G/2G [Д1] | есть [Д2] | работает; 24.12 все 4 записанных разговора (исходящие) прошли по LTE [Т] | ничего |
 | Кодек EVS | есть [Д1] | не нашёл | какой кодек выбран, не проверено | сеть и профиль |
-| VoWiFi | в документах X20 не нашёл | по отзывам, включался через скрытое меню (по выдаче поиска) | нет [Р] | туннель держали закрытые `netmgrd` и `cnd` |
+| VoWiFi | в документах X20 не нашёл | в LineageOS разрешён (`persist.dbg.wfc_avail_ovr=1`) [К]; в OxygenOS, по отзывам, через скрытое меню | нет [Р] | туннель держали закрытые `netmgrd` и `cnd` |
 | SMS | есть | есть | работает [Р] | - |
 | MMS | через интернет | есть | настроен, предел вложений 1,1 МБ [Т]; не отправляли | живая проверка |
-| USSD | есть | есть | интерфейс отвечает `idle` [Т]; не проверено | - |
+| USSD | есть | есть | интерфейс отвечает `idle` [Т]; не проверено | возможна ложная ошибка, см. ниже |
 | Экстренные оповещения | Cell Broadcast | есть | каналы 4370-4379 и 4397 включены, служба работает [Т]; приёма не было | рассылают ли так в России, не выяснено |
 | Экстренный вызов | есть | есть | не проверено | без нужды проверять нельзя |
 | Запись звонка | через ADSP [П] | не нашёл | нет | нужен захват в `q6voice` |
@@ -34,7 +34,18 @@
 3. Запись звонка: патч ядра, труд средний, риск для звука средний.
 4. VoWiFi: недели или месяцы без гарантии. У Tele2 сервер есть, у Т-Мобайла стандартного адреса нет [Р]. Пока не стоит.
 
+## Чего не хватает драйверу (сверено 26.12.2026)
+| Возможность | Готовый код или описание | У нас | Труд и риск |
+|---|---|---|---|
+| USSD без ложной ошибки | [правка !1510](https://gitlab.freedesktop.org/mobile-broadband/ModemManager/-/merge_requests/1510), ещё не принята, автор проверял на OnePlus 6 с `*100#` [Д] | в 1.24.2 правки нет [К]: ответ сети может прийти, а программа покажет ошибку [П] | малый, риск малый |
+| Сообщение оператора после отказа («нет денег») | [разбор #1132](https://gitlab.freedesktop.org/mobile-broadband/ModemManager/-/issues/1132), готового кода нет | [1.24.2 считает такой звонок законченным](https://gitlab.freedesktop.org/mobile-broadband/ModemManager/-/blob/1.24.2/src/mm-broadband-modem-qmi.c#L10640) [К]; звонок может остаться висеть в модеме [Д] | малый или средний, проверка только живым звонком |
+| Запись звонка | [`voice_cvs_start_record`](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/techpack/audio/dsp/q6voice.c#L5580): команда начала записи в DSP, одна сторона или обе [К] | в `sound/soc/qcom` такой команды нет [К] | неделя, риск средний, подробно в [call-audio.md](call-audio.md) |
+| `q6voice` в основном ядре | [проект postmarketOS и Linaro](https://postmarketos.org/blog/2026/05/08/q6voice-project/), май 2026: звук звонка без отдельной службы [Д] | свои патчи и служба | ждать, самим не делать |
+| VoWiFi | [hyphae](https://github.com/ajmwagar/hyphae): открытый клиент IMS и туннеля ePDG на Rust; связь с модемом и звук автор оставил снаружи [Д] | нет | месяцы. Впервые есть от чего начать, но проверки в живой сети в описании нет |
+
 ## Источники
 - [Д1] [Qualcomm X20](https://www.qualcomm.com/modems/products/snapdragon-modems-4g-lte-x20.md): VoLTE с SRVCC, EVS, DSDV.
 - [Д2] [Википедия, OnePlus 6T](https://en.wikipedia.org/wiki/OnePlus_6T): 4G с VoLTE, dual VoLTE.
 - [patches/volte](../../patches/volte/README.md), [patches/chatty-mms](../../patches/chatty-mms/README.md), [patches/modemmanager](../../patches/modemmanager/README.md).
+- [LineageOS, system.prop](https://github.com/LineageOS/android_device_oneplus_sdm845-common/blob/lineage-20/system.prop): VoLTE и звонки по Wi-Fi разрешены.
+- [Osmocom ePDG](https://nlnet.nl/project/Osmocom-ePDG/), [Osmocom IMS client](https://projects.osmocom.org/projects/foss-ims-client/wiki): другие открытые работы по VoWiFi.

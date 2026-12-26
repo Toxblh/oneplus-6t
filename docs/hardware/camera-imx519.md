@@ -52,7 +52,23 @@
 4. Испытать `hdr_ratio` на неподвижной сцене. Дёшево, результат неизвестен.
 5. Длинная выдержка для звёзд: проверить 10-30 с на штативе. Дёшево.
 
+## Чего не хватает драйверу (сверено 26.12.2026)
+| Возможность | Где есть код или описание | У нас | Труд и риск |
+|---|---|---|---|
+| Поправка «левых» и «правых» точек фазы (LRC): 2x70 байт из EEPROM модуля в 0x7520 и 0x7568 | [OnePlus на MediaTek, строка 373](https://github.com/OnePlusOSS/android_kernel_oneplus_mt6833/blob/oneplus/mt6833_s_12.1_oneplus_n300/drivers/misc/mediatek/imgsensor/src/mt6768/imx519_mipi_raw/imx519mipiraw_Sensor.c#L373), [адреса в EEPROM, строка 60](https://github.com/OnePlusOSS/android_kernel_oneplus_mt6833/blob/oneplus/mt6833_s_12.1_oneplus_n300/drivers/misc/mediatek/imgsensor/src/mt6768/imx519_mipi_raw/imx519_eeprom.c#L60) [К] | регистры не пишем [К] | мал. Адрес в EEPROM нашего модуля неизвестен: у них 0x700 или 0x14FE |
+| Кривая «фаза → шаг мотора» (DCC), 96 байт EEPROM | там же, 0xB06 или 0x763 [К] | ход подобран на стенде [Р] | средний, формат не описан |
+| Полный кадр 60 к/с | [Motorola, строка 105](https://github.com/MotorolaMobilityLLC/vendor-mediatek-kernel_modules-mtkcam/blob/android-14-release-u3uc34.63-31-6/imgsensor/src-v4l2/common/imx519_mipi_raw/imx519mipiraw_Sensor.c#L105) (3 тройки, строка 6400, кадр 3604) и заводской файл 6T [К] | 30 к/с | средний: поток вдвое больше. У Motorola режим выключен |
+| Термометр датчика: включить 0x0138, читать 0x013A, °C | [OnePlus, строка 2464](https://github.com/OnePlusOSS/android_kernel_oneplus_mt6833/blob/oneplus/mt6833_s_12.1_oneplus_n300/drivers/misc/mediatek/imgsensor/src/mt6768/imx519_mipi_raw/imx519mipiraw_Sensor.c#L2464) [К] | нет [К] | мал, риск мал |
+| Раскладка точек DT 0x34 | открыто нет | поток не читается | закрыто, обходится статистикой DT 0x36 |
+
+- Термометр пригодится шуму и тёплым точкам: сейчас судим о нагреве по датчику корпуса.
+- **Ложный след:** в файле OnePlus есть таблица `imgsensor_pd_info` (строка 255), но она выключена `#if 0`. В ней 32 точки на клетку 64x64,
+  а в наших 560x832 их выходит около 120, то есть она не про этот поток. Похоже на остаток от другого датчика [П].
+- В основном ядре драйвера IMX519 нет: последняя попытка, [v6 2023 года](https://patchwork.linuxtv.org/project/linux-media/patch/20230908124344.171662-3-umang.jain@ideasonboard.com/), ждёт правок автора [Д].
+
 ## Источники
+- [IMX519 в ядре OnePlus для MediaTek](https://github.com/OnePlusOSS/android_kernel_oneplus_mt6833/blob/oneplus/mt6833_s_12.1_oneplus_n300/drivers/misc/mediatek/imgsensor/src/mt6768/imx519_mipi_raw/imx519mipiraw_Sensor.c) и [его EEPROM](https://github.com/OnePlusOSS/android_kernel_oneplus_mt6833/blob/oneplus/mt6833_s_12.1_oneplus_n300/drivers/misc/mediatek/imgsensor/src/mt6768/imx519_mipi_raw/imx519_eeprom.c): D-PHY, режимы, LRC, термометр.
+- [IMX519 у Motorola](https://github.com/MotorolaMobilityLLC/vendor-mediatek-kernel_modules-mtkcam/blob/android-14-release-u3uc34.63-31-6/imgsensor/src-v4l2/common/imx519_mipi_raw/imx519mipiraw_Sensor.c): C-PHY, 3 тройки, как у нас; режимы до 480 к/с.
 - [Характеристики OnePlus 6T](https://www.oneplus.com/uk/6t/specs): датчик, пиксель, OIS, PDAF, режимы видео.
 - [Commonlands, IMX519](https://commonlands.com/pages/image-sensors/imx519): 1/2,53", 5,68x4,27 мм. [Обзор XDA](https://www.xda-developers.com/oneplus-6t-camera-review/): 1/2,6", ограничения видео.
 - [Драйвер Raspberry Pi](https://raw.githubusercontent.com/raspberrypi/linux/rpi-6.12.y/drivers/media/i2c/imx519.c): пять режимов до 60-80 к/с, усиление 960, сдвиг выдержки до 7.

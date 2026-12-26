@@ -36,7 +36,21 @@
 
 На op6t2 модуль ставится без `camera-kernel/0008`: в `updates` там лежат только camss и imx519 [Т], режима 20 Мп не будет.
 
+## Чего не хватает драйверу (сверено 26.12.2026)
+| Возможность | Где есть код или описание | У нас | Труд и риск |
+|---|---|---|---|
+| Драйвер в основном ядре | [серия от 23.11.2026](https://patchwork.linuxtv.org/project/linux-media/list/?series=34567): IMX376K и IMX371 через общий `mipi-ccs` [Д] | свой `imx376.c` | не менять, пока серия не принята; проверить, даёт ли она бин 2592x1940 |
+| 20 Мп, 24 к/с | [realme, строка 119](https://github.com/realme-kernel-opensource/realme1_realmeU1_AndroidP-kernel-source/blob/master/drivers/misc/mediatek/imgsensor/src/common/v1_1/imx376_mipi_raw/imx376mipiraw_Sensor.c#L119): 801,6 МГц, 6208x5380 [К] | режим есть, на сцене не снят | нужен remosaic с пропуском фазовых точек, польза мала |
+| Калибровка мозаики: 560 байт EEPROM с 0x1400 | [realme, строка 1951](https://github.com/realme-kernel-opensource/realme1_realmeU1_AndroidP-kernel-source/blob/master/drivers/misc/mediatek/imgsensor/src/common/v1_1/imx376_mipi_raw/imx376mipiraw_Sensor.c#L1951) [К] | не читаем | мал, но адрес для модуля LiteOn не подтверждён |
+| Фокус по точкам в кадре | открытого кода нет: у realme `PDAF_Support = 0` [К] | точки закрашиваются | средний, считать самим |
+| Быстрее 30 к/с, HDR | у realme нет [К] | нет | материала нет |
+
+Ручка `wide_dynamic_range` пишет 0x0220 и 0x0222 [К: `imx376.c`], а realme объявляет `ihdr_support = 0` [К]: пользы скорее всего не будет [П].
+
 ## Источники
+- [IMX376 в ядре realme](https://github.com/realme-kernel-opensource/realme1_realmeU1_AndroidP-kernel-source/blob/master/drivers/misc/mediatek/imgsensor/src/common/v1_1/imx376_mipi_raw/imx376mipiraw_Sensor.c): 5184x3880 на 24 к/с, бин 30 к/с, калибровка 4-cell. Датчик там без буквы K, таблицы могут отличаться.
+- [Серия для основного ядра](https://patchwork.linuxtv.org/project/linux-media/list/?series=34567), автор David Heidelberg.
+- [Open remosaic для Zinwa Q25](https://github.com/bellhopsw/q25-50mp/blob/main/src/shim/README.md): как чинят фазовые точки внутри 4-cell (другой датчик).
 - [Характеристики OnePlus 6T](https://www.oneplus.com/uk/6t/specs): 20 Мп, 1,0 мкм, f/1,7, PDAF.
 - [Обзор XDA](https://www.xda-developers.com/oneplus-6t-camera-review/): камера нужна только для глубины в портрете.
 - [Листок Snapdragon 845](https://www.qualcomm.com/content/dam/qcomm-martech/dm-assets/documents/qcomm_4743_845productbrief_may2018.pdf): две камеры по 16 Мп, 30 к/с.

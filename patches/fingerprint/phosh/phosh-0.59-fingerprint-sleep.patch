@@ -1,0 +1,86 @@
+Subject: [PATCH] lockscreen: give the fingerprint sensor back for system sleep
+
+Under an always-on clock the screen counts as on, so the sensor stayed claimed
+while the phone slept, and CX never went off. With it released CX was off for
+23.7 of 24 s. Goes on top of phosh-0.59-fingerprint-rest.patch.
+---
+--- a/src/lockscreen.c
++++ b/src/lockscreen.c
+@@ -145,6 +145,8 @@
+   guint              fp_failures;
+   guint              fp_rest_id;    /* the screen is dark: about to give the sensor back */
+   gboolean           fp_resting;    /* given back until the screen is on */
++  gboolean           fp_suspending; /* the phone sleeps, perhaps under an always-on clock */
++  guint              fp_sleep_id;   /* logind's PrepareForSleep */
+ } PhoshLockscreenPrivate;
+ 
+ G_DEFINE_TYPE_WITH_PRIVATE (PhoshLockscreen, phosh_lockscreen, PHOSH_TYPE_LAYER_SURFACE)
+@@ -586,6 +588,9 @@
+   if (priv->fp_disposed || !priv->fp_device)
+     return;
+ 
++  if (priv->fp_suspending)
++    return;
++
+   if (phosh_shell_get_blanked (phosh_shell_get_default ())) {
+     if (priv->fp_claimed && !priv->fp_rest_id)
+       priv->fp_rest_id = g_timeout_add_seconds (LOCKSCREEN_FP_REST_SECONDS, on_fp_rest_timeout, self);
+@@ -603,6 +608,30 @@
+ 
+ 
+ static void
++on_fp_prepare_for_sleep (GDBusConnection *connection,
++                         const char      *sender,
++                         const char      *path,
++                         const char      *interface,
++                         const char      *signal,
++                         GVariant        *params,
++                         gpointer         user_data)
++{
++  PhoshLockscreen *self = PHOSH_LOCKSCREEN (user_data);
++  PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
++
++  if (priv->fp_disposed || !g_variant_is_of_type (params, G_VARIANT_TYPE ("(b)")))
++    return;
++
++  g_variant_get (params, "(b)", &priv->fp_suspending);
++  g_clear_handle_id (&priv->fp_rest_id, g_source_remove);
++  if (!priv->fp_suspending)
++    fp_update_rest (self);
++  else if (priv->fp_claimed)
++    priv->fp_rest_id = g_timeout_add (100, on_fp_rest_timeout, self);
++}
++
++
++static void
+ on_fp_claimed (GObject *source_object, GAsyncResult *res, gpointer user_data)
+ {
+   g_autoptr (PhoshLockscreen) self = PHOSH_LOCKSCREEN (user_data);
+@@ -655,6 +684,15 @@
+                            G_CALLBACK (on_fp_properties_changed), self, G_CONNECT_SWAPPED);
+   g_signal_connect_object (phosh_shell_get_default (), "notify::shell-state",
+                            G_CALLBACK (fp_update_rest), self, G_CONNECT_SWAPPED);
++  /* An always-on clock keeps the screen on while the phone sleeps */
++  priv->fp_sleep_id =
++    g_dbus_connection_signal_subscribe (g_dbus_proxy_get_connection (device),
++                                        "org.freedesktop.login1",
++                                        "org.freedesktop.login1.Manager",
++                                        "PrepareForSleep",
++                                        "/org/freedesktop/login1",
++                                        NULL, G_DBUS_SIGNAL_FLAGS_NONE,
++                                        on_fp_prepare_for_sleep, self, NULL);
+   /* "" is the caller's own user */
+   g_dbus_proxy_call (device, "Claim", g_variant_new ("(s)", ""), G_DBUS_CALL_FLAGS_NONE,
+                      -1, NULL, on_fp_claimed, g_object_ref (self));
+@@ -1339,6 +1377,11 @@
+     phosh_shell_set_top_panel_hidden (phosh_shell_get_default (), FALSE);
+   priv->fp_disposed = TRUE;
+   g_clear_handle_id (&priv->fp_rest_id, g_source_remove);
++  if (priv->fp_sleep_id) {
++    g_dbus_connection_signal_unsubscribe (g_dbus_proxy_get_connection (priv->fp_device),
++                                          priv->fp_sleep_id);
++    priv->fp_sleep_id = 0;
++  }
+   if (priv->fp_device && priv->fp_claimed)
+     fp_release (priv->fp_device, priv->fp_verifying);
+   priv->fp_claimed = FALSE;

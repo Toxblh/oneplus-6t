@@ -45,8 +45,18 @@ OnePlus называет ещё B30, B32, B46 и B71 [Д3]. Модем их не
 3. **Замерить скорость** в хорошем месте вместе с `ca-watch`. Труд малый, риска нет, нужен трафик.
 4. Не стоит: ограничивать число несущих через `max_cc_supported`, формат неизвестен, опыт не удался [Р].
 
+## Чего не хватает драйверу (сверено 26.12.2026)
+Сам драйвер запуска (`qcom_q6v5_mss.c`) нужное делает. Не хватает настроек внутри закрытой прошивки.
+
+| Возможность | Готовый код или описание | У нас | Труд и риск |
+|---|---|---|---|
+| Вернуть B1, убрав одно сочетание 1A-7A-40A | [ca-combos-editor](https://github.com/denysvitali/ca-combos-editor): разбор и сборка NV 28874 [Д] | читаем своим `ca-combos.py`, не меняли [Р] | средний, риск высокий: автор предупреждает о порче телефона. OnePlus переписывает этот файл из NV Backup [Д], надо менять и копию |
+| Новые сочетания несущих | [qcom-rfcard-efs-override](https://github.com/jason5545/qcom-rfcard-efs-override): своя таблица радиочасти в EFS `/rfc/` | нет | проверено автором только на OnePlus 13 и 15 [Д]; примет ли прошивка 2019 года, неизвестно [П]. Не пробовать |
+
 ## Источники
 - [Д1] [Qualcomm, Snapdragon X20](https://www.qualcomm.com/modems/products/snapdragon-modems-4g-lte-x20.md): категории, 5x20 и 2x20 МГц, 4x4 на трёх несущих, LAA, DSDV.
 - [Д2] [Qualcomm, выпуск X20, 2017](https://www.qualcomm.com/news/releases/2017/02/qualcomm-extends-connectivity-leadership-second-generation-gigabit-lte): 12 потоков, 100 Мбит/с на поток, 64QAM на передачу.
 - [Д3] [OnePlus UK, характеристики 6T](https://www.oneplus.com/uk/6t/specs): Cat 16/13, 5CA/256QAM, UL CA/64QAM, 4x4 MIMO, диапазоны.
 - [patches/modem](../../patches/modem/README.md): падения, списки сочетаний, опыты с диапазонами.
+- [ca-combos-editor](https://github.com/denysvitali/ca-combos-editor): формат NV 28874 и почему OnePlus возвращает старый файл.
+- [pdctl](https://github.com/n1s/pdctl): выбор профиля оператора через QRTR на самом телефоне, то же делает наш `qmi-pdc.py`.

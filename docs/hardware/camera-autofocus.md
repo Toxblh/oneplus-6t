@@ -11,7 +11,7 @@
 - У фронтальной камеры мотора нет.
 
 ## Драйвер
-`drivers/media/i2c/lc898217xc.c` (Vasiliy Doylov), открытый; в основное ядро шла версия v3, проверена автором на OnePlus 6 [Д]. Ход 0-2047, 11 бит. Свою прошивку чип хранит сам. Для SA3103 драйвера у нас нет.
+`drivers/media/i2c/lc898217xc.c` (Vasiliy Doylov), открытый; в основное ядро шла версия v3, проверена автором на OnePlus 6 [Д]. Ход 0-2047, 11 бит. Свою прошивку чип хранит сам. Для SA3103 драйвера у нас нет, чужой есть (ниже).
 Программы: camera-ppp, libcamera (автофокус SoftISP по резкости, [патчи](../../patches/libcamera/)).
 
 ## Возможности
@@ -33,9 +33,24 @@
 1. **Сделано 24.12:** модули с фазами на рабочем ядре.
 2. Фото на основной тоже наводить по статистике фаз: взять её в видоискателе (режим 2328x1746), перед снимком перейти в полный кадр. Раскладка точек тогда не нужна. Труд средний.
 3. Ход дальше 1400: проверить на предмете вплотную. Минуты.
-4. Драйвер SA3103: только если такой модуль попадётся.
+4. Драйвер SA3103: готовый патч есть, брать, если такой модуль попадётся.
+5. Питание мотора вместе с датчиком: см. таблицу ниже.
+
+## Чего не хватает драйверу (сверено 26.12.2026)
+| Возможность | Где есть код или описание | У нас | Труд и риск |
+|---|---|---|---|
+| **Питание мотора только вместе с датчиком** | [mojavemesa, два патча](https://github.com/mojavemesa-lgtm/oneplus6t-pmos-fixes/tree/master/26-camera-focus-motor-sleep-drain): питание по `lens-focus`, учёт сна [Д] | мотор включён, пока открыт его `/dev/v4l-subdev*` [К: `lc898217xc_open`]; монитор libcamera в WirePlumber у нас включён [Р] | мал, риск мал |
+| Мотор SA3103 (0x0C, у второй камеры 0x0D) | [патч Wild OS](https://github.com/wildorigins/wildos-mobile/blob/main/kernel/sdm845/patches/linux-7.2-sdm845/0006-media-lc898217xc-drive-the-SA3103-some-OnePlus-6T-modules-have.patch), [драйвер в harmattan-native, строка 640](https://github.com/YZune/harmattan-native/blob/main/ports/fajita/camera/camss.rs#L640): 0x81 = 1, позиция в 0x82 и 0x83 [К] | нет | мал, но проверить не на чем |
+| Заводские концы хода: 4 байта EEPROM модуля (0x50) с 0x24, ближний и дальний | [harmattan-native, строка 647](https://github.com/YZune/harmattan-native/blob/main/ports/fajita/camera/camss.rs#L647) [К] | ход 0-1400 подобран [Р] | мал. У них модуль с SA3103, для нашего мотора проверить |
+| Готовность и сон чипа: 0xF0 = 0x72, пуск 0xE0, ждать 0xB3; сон 0x98, 0x96, 0xF6 | [OnePlus на MediaTek, строка 151](https://github.com/OnePlusOSS/android_kernel_oneplus_mt6877/blob/oneplus/mt6877_r_11.0/drivers/misc/mediatek/lens/main/common/lc898217af/LC898217AF.c#L151) [К], модель без «XC» | ждём 8 мс вслепую [К] | мал, польза мала |
+| Чтение положения линзы (Холл) | открыто не нашли и у MediaTek | нет | материала нет |
+
+**Проверить первым:** у mojavemesa два мотора во сне брали около 30 мА [Д]. У нас сон всего около 12 мА ([sleep-power.md](sleep-power.md)), значит во сне этой беды, похоже, нет [П],
+а в работе с закрытой камерой возможна. Смотреть: `cat /sys/bus/i2c/drivers/lc898217xc/*/power/runtime_status`, должно быть `suspended`.
 
 ## Источники
+- [Патч драйвера, v5 от 11.04.2026](https://patchwork.linuxtv.org/project/linux-media/patch/20260411-media-i2c-lc898217xc-initial-driver-v5-2-c71ddcf40bad@mainlining.org/): последняя версия, замечания Sakari Ailus от 21.04 ещё не учтены; в основном ядре драйвера нет.
+- [LC898217AF в ядре OnePlus для MediaTek](https://github.com/OnePlusOSS/android_kernel_oneplus_mt6877/blob/oneplus/mt6877_r_11.0/drivers/misc/mediatek/lens/main/common/lc898217af/LC898217AF.c): запуск и сон чипа, те же регистры 0x84 и 0x85.
 - [Лист onsemi LC898217XH](https://www.onsemi.com/download/data-sheet/pdf/lc898217xh-d.pdf): контур, 110 мА, EEPROM, 2,6-3,3 В; изделие снято с производства.
 - [Патч драйвера, v3](https://lkml.rescloud.iu.edu/2512.0/00645.html): 11 бит, 110 мА, OnePlus 6.
 - [camera-ppp, 0007 и 0024](../../patches/camera-ppp/README.md), [camera-kernel](../../patches/camera-kernel/README.md).

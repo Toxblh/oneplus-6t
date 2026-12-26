@@ -21,16 +21,28 @@
 | Защита в кармане | датчик близости | датчик включён всё время, жесты отключаются [Р] | вопрос датчику после тапа, около 50 мс, порог 128 [К, Р] | `pocketd` выключен: прежний вешал телефон [Р] |
 | Подъём телефона | `pickup` в SLPI | да | `motiond`, 33 раза за двое суток [Т] | во сне не будит [Р] |
 
+## Палец на датчике: тёмный экран и часы (разобрано 26.12.2026)
+Пальца ждёт прошивка сенсорного экрана; цепочка до сканера описана в [отпечатке](fingerprint.md). Здесь то, что касается режимов сенсора [К]:
+
+| Экран | OnePlus | У нас |
+|---|---|---|
+| Погашен или часы | сенсор в режиме жестов в обоих случаях: переход в [LP1](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/drivers/gpu/drm/msm/dsi-staging/dsi_display.c#L1011-L1017) для него [то же, что гашение](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/drivers/input/touchscreen/synaptics_driver_s3320.c#L6369-L6384). Нужен хотя бы один включённый жест, иначе сенсор [спит](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/drivers/input/touchscreen/synaptics_driver_s3320.c#L6154-L6182). Палец на зоне: код `0x0F` в [`gesture_judge`](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/drivers/input/touchscreen/synaptics_driver_s3320.c#L1462-L1490) | под часами сенсор в обычном режиме, экран для ядра включён: палец виден по координатам, особый регистр не нужен |
+| Горит | сенсор шлёт и координаты, и `0x0F`: [`fp_detect`](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/drivers/input/touchscreen/synaptics_driver_s3320.c#L1265-L1306) | по координатам |
+| Телефон спит, часы горят (`0067`) | режим жестов, `0x0F` будит | `0063`: будит только тап, код `0x0F` не разбирается |
+
+Значит, бит `0x042c` нужен ради сна, а при часах без сна всё уже есть. Работу обоих путей на телефоне не проверяли.
+
 ## Для чего пригодится
 Посмотреть время без кнопки, фонарик и музыка вслепую, показ часов одним тапом.
 
 ## Что улучшить
 1. **Проверить рукой V, <, >, две полосы.** Минуты.
 2. **`pocketd` на ядре с 0065**: новая версия не гасит экран, а забирает касания. День наблюдения; риск зависания экрана, поэтому не в поездке.
-3. **Режим жестов при любом погасшем экране**, а не только во сне. Экономия по оценке 1,5-3 % батареи в сутки [Р]. Нужна связь тачскрина с панелью (`drm_panel_follower`), неделя и новое ядро. Сначала измерить расход.
+3. **Режим жестов при любом погасшем экране**, а не только во сне. Экономия по оценке 1,5-3 % батареи в сутки [Р]. Связь тачскрина с панелью (`drm_panel_follower`) уже написана [в Wild OS для 6T](https://github.com/wildorigins/wildos-mobile/blob/53baaea94e7878c29f7b165989f9da66ba758f91/kernel/sdm845/patches/linux-7.2-sdm845/0005-Input-synaptics-rmi4-follow-the-panel-and-tap-to-wake.patch), но рисунки `dt2w` с ней пропадут, их придётся брать у сенсора. Дни и новое ядро. Сначала измерить расход.
 4. Действие для O: камера поверх замка phosh не открывается [Р]; в niti можно попробовать.
 5. M, S, W: польза мала, не советую.
 
 ## Источники
+- [Драйвер S3706 для других телефонов](https://github.com/LineageOS/android_kernel_oneplus_sm8150/blob/lineage-20/drivers/input/touchscreen/oplus_touchscreen/Synaptics/S3706/synaptics_drivers_s3706.c) и чего не хватает нашему: [сенсор касаний](touchscreen.md).
 - [Д1] [LineageOS, synaptics_driver_s3320.c](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/drivers/input/touchscreen/synaptics_driver_s3320.c): `GESTURE_*`, `DTAP_DETECT 0x03`, `SINGLE_TAP 0x10`.
 - Репозиторий: [двойной тап](../../patches/dt2w/README.md), [карман](../../patches/pocket/README.md), [подъём](../../patches/motion/README.md), [патч 0063](../../patches/kernel/0063-Input-rmi4-f12-wake-on-double-tap.patch).

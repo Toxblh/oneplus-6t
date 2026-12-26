@@ -37,10 +37,20 @@ SLPI читает настройки при запуске. Без `fix-registry
 
 ## Что улучшить
 1. **Переворот экраном вниз: тишина** через `facing` или `gravity` в `motiond`. День, риска почти нет.
-2. **Подъём и шаги во сне**: разрешить пробуждение каналу `IPCRTR` SLPI. Пока глубокий сон не работает, пользы мало; потом 1-2 дня, риск лишних пробуждений.
+2. **Подъём и шаги во сне**: разрешить пробуждение каналу `IPCRTR` SLPI. Глубокий сон уже работает, так что польза есть. 1-2 дня, риск лишних пробуждений, см. ниже.
 3. Сверить шагомер: 100 шагов, норма 90-110. Минуты.
 4. Блокировка при краже по рывку: дни, риск ложных срабатываний. Сначала записать реальные рывки.
 5. Поворот через `device_orient` вместо потока 13 Гц: дни, выигрыш в батарее не измерен. Сейчас не советую.
+
+## Чего не хватает драйверу
+| Возможность | Где готово | У нас | Труд и риск |
+|---|---|---|---|
+| Кто из датчиков вправе будить телефон | [sns_client.proto](https://github.com/qualcomm/sensinghub/blob/main/apis/proto/sns_client.proto): `delivery_type` и список `nowakeup_msg_ids` | `see.py` просит будить только для `pickup` [К]; `libssc` [всегда просит будить](https://codeberg.org/DylanVanAssche/libssc/src/branch/main/src/libssc-client.c#L183) | правка в одну строку. **Сделать до** включения пробуждения от SLPI, иначе свет и поворот будут будить телефон [П] |
+| Шаги, наклон, тряска, резкое движение в `libssc` | описания у [Qualcomm](https://github.com/qualcomm/sensinghub/tree/main/apis/proto); образец нового вида датчика: [давление](https://github.com/sophronesis/libssc/commit/73405a9937983398df699d4407daf8c0a68eef56) | берёт `see.py` напрямую | день на вид; нужно, только если появится программа |
+| Запись настроек и калибровок | [правка hexagonrpcd](https://github.com/MeowArch-open/MeowArchMobile_hexagonrpc/commit/c9dab74c3393a6089db1ecba0472a867b1dadfb6) | только чтение | см. [компас](compass.md) |
+| Датчики как устройства ядра (IIO) | [серия Sensor Manager, 2025](https://patchew.org/linux/20250710-qcom-smgr-v2-0-f6e198b7aa8e@protonmail.com) | нет | не подходит: это служба SMGR старых чипов, у SDM845 другая, SSC [П] |
+
+`pickup`, `pocket` и `device_orient` писала OnePlus, их прошивка закрыта, описаний нет.
 
 ## Источники
 - [Д1] [qualcomm/sensinghub](https://github.com/qualcomm/sensinghub): protobuf для датчиков, лицензия BSD-3.

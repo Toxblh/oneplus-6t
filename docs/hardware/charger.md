@@ -37,9 +37,27 @@
 3. Во сне `0003` не работает: спящий телефон может перешагнуть 80 %. Лечится остановкой заряда перед сном.
 4. Поднимать вход до 2,4 А (`charging/0001`) **не стоит**: выше завода, выигрыш мал.
 
+## Чего не хватает драйверу (сравнено 26.12.2026)
+Железо раскрыто не до конца, но материал есть почти на всё: код OnePlus открыт, а основное ядро за осень 2026 починило несколько ошибок.
+
+| Возможность | Где есть готовый код или описание | У нас | Труд и риск |
+|---|---|---|---|
+| Верное «здоровье» батареи | [основное ядро](https://patchwork.kernel.org/series/1144372/): проверять биты по одному | `smb2_get_prop_health` сравнивает весь регистр; стоит рядом другой бит, и перегрев виден как «Good» [К]. В `kernel-next` из этой серии взяты только сторож и напряжение [К] | минуты, низкий |
+| Сообщать, что заряд закончился или встал | [основное ядро](https://patchwork.kernel.org/series/1178954/), прерывание `chg-state-change` | нет ни в драйвере, ни в DT [К]: состояние на экране может отставать [П] | час, низкий |
+| Включать заряд после выбора программного управления | [основное ядро](https://patchwork.kernel.org/series/1178701/) | порядок старый [К]; на Moto X4 заряд не шёл после долгого fastboot до переподключения кабеля | минуты, низкий |
+| Повтор AICL после просадки | [OnePlus](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-21/drivers/power/supply/qcom/smb-lib.c#L6869); [замеры на PM660](https://github.com/sprout-mainline/linux/pull/7): без повтора 450 мА вместо 800 | нет [К] | час, низкий |
+| Ток в тёплой батарее | [разбор на OnePlus 6](https://github.com/charioxai/chariox/pull/2475): чип сам вычитает 1 А (0x1092 = 28) | в зоне 45..53 °C `0003` ставит 875 мА, минус 1 А выходит ноль [П]. Сверить на 6T: 0x1092 и 0x100a | минуты на чтение, затем одна запись; средний |
+| Защита от обратного тока в кабель | [OnePlus](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-21/drivers/power/supply/qcom/smb-lib.c#L5303) | нет [К] | день, средний |
+| Предел времени (10 ч) и «полная» по току и напряжению | [OnePlus](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-21/drivers/power/supply/qcom/smb-lib.c#L6236), [там же](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-21/drivers/power/supply/qcom/smb-lib.c#L7135) | только сам чип [К] | часы, низкий |
+| Напряжение заряда из программы | [патч, проверен на 6T](https://patchwork.kernel.org/series/1252762/), ещё не принят | меняет только `0003` по зонам [К]. Автор пишет: после снижения бит перенапряжения висит до перезагрузки | час, средний |
+| `charge_behaviour`: не заряжать, но питаться от кабеля | [sdm845-mainline, !149](https://gitlab.com/sdm845-mainline/linux/-/merge_requests/149) | то же делает предел 80 % из `0003` | не нужно |
+| Режим хранения (ship mode) | [OnePlus](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-21/drivers/power/supply/qcom/smb-lib.c#L3404) | нет | не нужен |
+
 ## Источники
 - [../../patches/charging/README.md](../../patches/charging/README.md): замеры и патчи.
 - [qcom_smbx.c, основное ядро](https://raw.githubusercontent.com/torvalds/linux/master/drivers/power/supply/qcom_smbx.c): 1 А, порогов заряда нет и там.
 - [fajita.dtsi, LineageOS](https://raw.githubusercontent.com/LineageOS/android_kernel_oneplus_sdm845/lineage-21/arch/arm64/boot/dts/qcom/fajita.dtsi): 1,8 А, 1950 мА, `disable-pd`.
 - [sysfs-class-power](https://www.kernel.org/doc/Documentation/ABI/testing/sysfs-class-power): смысл порогов заряда.
 - Таблица `v1_params`: `qpnp-smb2.c` ядра OnePlus (локальная копия).
+- [qcom_smbx.c, основное ядро с историей](https://github.com/torvalds/linux/blob/master/drivers/power/supply/qcom_smbx.c), [smb-lib.c](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-21/drivers/power/supply/qcom/smb-lib.c) и [qpnp-smb2.c](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-21/drivers/power/supply/qcom/qpnp-smb2.c) OnePlus.
+- [Замеры на OnePlus 6](https://github.com/Pinniped-OS/packages/issues/44): ядро 6.16 против 7.3, ток и предел входа.
