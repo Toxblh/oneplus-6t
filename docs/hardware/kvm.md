@@ -30,4 +30,5 @@
 ## Источники
 - [Д1] [Документация ядра, загрузка arm64](https://docs.kernel.org/arch/arm64/booting.html): EL2 рекомендован «to have access to the virtualisation extensions».
 - [Д2] [slbounce](https://github.com/TravMurav/slbounce/blob/main/README.md): переход в EL2 на Windows-ноутбуках и ограничения. SDM845 в прочитанном тексте не упомянут.
+- [qhypstub](https://github.com/msm8916-mainline/qhypstub): открытая замена `hyp`, но только для MSM8916 и MSM8939 и только при выключенной проверке подписи. Для SDM845 подобного не нашли.
 - Код: `sdm845.dtsi` (`hyp_mem`).

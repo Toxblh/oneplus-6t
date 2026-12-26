@@ -25,6 +25,19 @@
 
 Строка `psci: failed to set PC mode: -3` безвредна: сразу за ней ядро включает нужный режим OSI, и сон кластера идёт [Т]. В OXYGEN-DIFF она стоит рядом с причинами, это не причина.
 
+## Кто не даёт спать модему (26.12.2026) [Т]
+Пока модем не спит, не гаснут ни CX, ни кварц. Счётчик `/sys/kernel/debug/qcom_stats/modem`, телефон не спал, по 9-22 с на строку:
+
+| Состояние | Модем спал |
+|---|---|
+| Сотовая включена, Wi-Fi подключён, отключён или выключен; данные LTE включены или нет | 0 с, семь замеров |
+| Сотовая выключена, Wi-Fi подключён | 13,4 с из 15 |
+| Сотовая выключена, Wi-Fi включён, но не подключён (`wifi/0004` стоит) | 0,4-1,7 с из 9-15 |
+| Сотовая выключена, `wlan0` опущен | 9,1 с из 9 |
+
+Значит, держит сама сотовая связь, а не Wi-Fi и не наши службы: с замороженными `ca-watch`, `gnss-all` и `geoclue` тоже 0. Так бывает не всегда: 25.12 чип спал целиком 1108 с из 1191.
+Чем отличалась сеть, не известно; сейчас LTE B20. Включённый без сети Wi-Fi модему тоже мешает, но при сне NetworkManager опускает `wlan0`.
+
 ## Расход
 - Бодрствует, экран выключен: 203 мА, 0,78 Вт; яркость 40: 249 мА [Р], точность ±30 мА. При нынешней ёмкости это около 15 часов с погашенным экраном [П].
 - Во сне, Wi-Fi и модем на связи: 4 мА·ч за 1202 с, около 12 мА [Т]. Шаг счётчика 1 мА·ч, то есть 9-15 мА. До исправления 57 мА.
@@ -33,13 +46,40 @@
 Сутки и больше в кармане вместо одного дня. Это самое ценное улучшение в области питания.
 
 ## Что улучшить
-1. Патчи `0070-0075` в op6t1 и опыт на 2 минуты: `0075` покажет, держит ли CX и кварц сам Linux. ADSP с `0073` на op6t2 уже спал весь опыт [Р]. Порядок в [sleep](../../patches/sleep/README.md). Риск низкий.
-2. `cxsd` всё ещё 0, хотя Linux ничего не держит [Т]. Голоса загрузчика и графики убраны (`0078-0082`), не помогло. Следующее: счётчики после сна без кабеля. Подробно в [sleep](../../patches/sleep/README.md).
+1. Сделано: `0070-0082` в рабочем ядре `#8`, чип спит целиком [Р].
+2. Сон с горящими часами: `cxsd` идёт, `aosd` нет [Р]. Что проверить, в разделе «С включённой панелью» ниже.
 3. Модем: найти, что будит его с 2552-й секунды [Р]. Дни, без перезапуска модема.
 4. Мелочи без ядра: закрывать `gnome-text-editor`, `smartcard-off.sh`. Минуты.
 5. Runtime PM для USB **не делать**: выигрыша в замере не было [Р].
 
+## С включённой панелью: что держит CX и кварц (26.12.2026)
+**Телефон не спит, экран горит.** CX и кварц держит драйвер экрана, даже когда картинка стоит [К, наше 7.1; в основном ядре 7.4 так же]:
+
+| Кто держит | Где в коде | Как у Android на 6T |
+|---|---|---|
+| Питание DPU и MDSS: на простое драйвер отдаёт одну ссылку, вторую держит до выключения экрана | [`dpu_crtc_enable`, строка 1279](https://github.com/torvalds/linux/blob/v7.4/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c#L1279), отдача только в `dpu_crtc_disable` | в простое гасит всё: [`SDE_ENC_RC_EVENT_ENTER_IDLE`](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/drivers/gpu/drm/msm/sde/sde_encoder.c#L2489) |
+| Часы линии DSI и её PLL (опора: кварц), голос CX через `dsi_opp_table` | [`msm_dsi_host_power_on`, строка 2490](https://github.com/torvalds/linux/blob/v7.4/drivers/gpu/drm/msm/dsi/dsi_host.c#L2490), до `power_off` | линии в ULPS, часы и PHY выключены: [`dsi_pre_clkoff_cb`](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/drivers/gpu/drm/msm/dsi-staging/dsi_display.c#L3136); в описании панели [`qcom,ulps-enabled`](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/arch/arm64/boot/dts/qcom/dsi-panel-samsung_s6e3fc2x01.dtsi#L61) |
+
+Голос CX у этих блоков обычный, не «только пока ядра не спят», поэтому он остаётся и во сне ядер [К: `rpmhpd.c`]. ULPS в `drivers/gpu/drm/msm` нет, готовой правки у других не нашли.
+
+**Телефон спит, экран горит (`0067`).** Драйвер экрана всё отпускает: `cxsd` 23,7 с из 24, но `aosd` 0 [Р, один опыт]. По [описанию Qualcomm](https://docs.qualcomm.com/doc/80-70014-30/topic/socpowerstate.html)
+(чип QCS6490, для SDM845 то же [П]) `cxsd` значит «кварц уже выключен, CX внизу, **MX ещё нет**», `aosd`: внизу и MX. Тогда искать надо не кварц, а голос `mx.lvl` [П]:
+1. Сравнить `/sys/kernel/debug/rpmh_sleep_votes` после сна с часами и без них: строка `mx.lvl` и лишние LDO. Минуты, риска нет.
+2. Если Linux чист, это сопроцессор. Часы держат включённым датчик `facing` на SLPI, при погашенном экране он не нужен. Повторить сон без него [П].
+3. Питание панели `LDO14`: у Android начальный режим [экономичный (LPM)](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/arch/arm64/boot/dts/qcom/sdm845-regulator.dtsi#L432), у нас всегда полный (HPM) [К]. На расход влияет, на `aosd` не доказано [П].
+4. Моторы фокуса: наш `lc898217xc` держит питание, пока его узел кем-то открыт [К]. У соседей это стоило [30 мА во сне](https://github.com/mojavemesa-lgtm/oneplus6t-pmos-fixes/tree/master/26-camera-focus-motor-sleep-drain). Проверить `runtime_status`, особенно с новой службой камеры.
+
+## Чего не хватает драйверу
+| Возможность | Готовый код или описание | У нас | Труд и риск |
+|---|---|---|---|
+| Гасить DPU и DSI, пока картинка стоит | код Android выше; писать для msm заново | нет | недели, риск высокий: на 7.4 уход MDSS в сон [сбрасывал такой же 6T](https://github.com/atoll-os/linux-fajita/issues/1) |
+| Не снимать голос CX, пока часы дисплея идут | в основном ядре: [DSI](https://github.com/torvalds/linux/commit/06b7ba206561), [DPU](https://github.com/torvalds/linux/commit/811c38907eab) | нет, `dsi_host.c` 553 снимает [К] | час, риск малый |
+| Кнопка и будильник из глубокого сна | [принято в ядро](https://github.com/torvalds/linux/commit/a1a11f5f5e9b), проверено автором на OnePlus 6 | есть, `0078` | при обновлении ядра наш патч убрать |
+| Отпускать часы AHB у DSI PHY во сне | [принято в ядро](https://github.com/torvalds/linux/commit/5d803e181196) | нет, но у SDM845 эти часы в коде не связаны с кварцем [К]: `aosd` это не лечит | не нужно |
+
 ## Источники
+- [atoll-os/linux-fajita, 1](https://github.com/atoll-os/linux-fajita/issues/1): голос MM1 во сне спасал от сброса, но не давал чипу уснуть; у них сняли, помог `fw_devlink.sync_state=timeout`. [Обсуждение в рассылке](https://lists.freedesktop.org/archives/dri-devel/2026-June/577222.html): подозревают нехватку голоса CX или MX.
+- [linux-perpetua, 281](https://github.com/denialwm/linux-perpetua/pull/281): OnePlus 6, 29 мА во сне, `aosd` и `cxsd` = 0; зависания от сна кластера под нагрузкой.
 - [../../patches/sleep/README.md](../../patches/sleep/README.md): причины, патчи, опыты.
 - [../../patches/kernel-next/README.md](../../patches/kernel-next/README.md): op6t2 на телефоне.
 - [qcom-stats.yaml](https://raw.githubusercontent.com/torvalds/linux/master/Documentation/devicetree/bindings/soc/qcom/qcom-stats.yaml): что считает статистика сна.

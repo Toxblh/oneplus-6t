@@ -23,6 +23,7 @@ Secure Processing Unit в SDM845: свой процессор, память, п�
 Не делать. Вернуть 1 МБ памяти можно правкой DT, но TrustZone может считать область своей [П]: не стоит риска.
 
 ## Источники
+- [Серия Qualcomm, 2020](https://lkml.iu.edu/hypermail/linux/kernel/2003.0/07329.html): загрузчик `qcom_spss.c` для основного ядра; в master на 26.12.2026 его нет [К]. Нам не поможет: у OnePlus блок выключен
 - [Д1] [Qualcomm, 2018](https://www.qualcomm.com/news/onq/2018/03/how-can-snapdragon-845-guard-your-smartphone-data-vault): что такое SPU
 - [Д2] [spcom.c](https://raw.githubusercontent.com/LineageOS/android_kernel_oneplus_sdm845/lineage-20/drivers/soc/qcom/spcom.c): «SPSS RAM size is 256 KB»
 - [К] DT OnePlus: `fajita.dtsi`, `sdm845.dtsi` (рабочие копии, в репозиторий не положены)

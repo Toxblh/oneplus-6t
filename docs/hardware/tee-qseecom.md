@@ -34,7 +34,14 @@
 2. Не пробовать снова буфер из CMA в `qseecomtee`: телефон перезагрузился [Р].
 3. RPMB из Linux не трогать. Неверный ключ пишется один раз и навсегда [П].
 
+## Чего не хватает драйверу (сверено 26.12.2026)
+| Возможность | Где есть готовый код или описание | У нас | Труд и риск |
+|---|---|---|---|
+| Ключи диска с паролем внутри TrustZone (создать, поставить, сменить пароль, стереть) | ядро OnePlus: [структуры](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/include/uapi/linux/qseecom.h#L136-L159), [код](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/drivers/misc/qseecom.c#L6187) [К] | в `drivers/tee/qseecom` этих вызовов нет | недели, риск высокий: на 6T никто не проверял [П], ошибка стоит данных |
+| Клиент Keymaster | [nyl/linux-qseecom-mobile](https://github.com/nyl/linux-qseecom-mobile): открытый, `keymaster64` вместе с отпечатком; автор пишет про Fairphone 4 (SM7225) [Д], сами не запускали | сеанс открывается, ключами не пользуемся | дни на разбор; у 6T команды могут отличаться [П] |
+| Gatekeeper для входа и ключа `/home` | готового клиента для Linux не нашли | вызывается при записи пальца [Р] | недели |
+
 ## Источники
 - [fingerprint/README.md](../../patches/fingerprint/README.md), [kernel/README.md](../../patches/kernel/README.md), [crashlog/README.md](../../patches/crashlog/README.md)
-- [wrobelda/linux, qcom-qseecom-tee](https://github.com/wrobelda/linux/tree/qcom-qseecom-tee) (ссылка из нашего README, сам не открывал)
+- [wrobelda/linux, qcom-qseecom-tee](https://github.com/wrobelda/linux/tree/qcom-qseecom-tee): ветка, откуда наш драйвер; в master на 26.12.2026 его нет, только `qcomtee` [К]
 - [К] `qcom_scm.c` (`qcom_scm_qseecom_allowlist`), `ufshcd.c` (размер RPMB), DT OnePlus `sdm845.dtsi` (`qseecom@86d00000`)

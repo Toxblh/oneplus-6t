@@ -41,7 +41,21 @@ C-PHY для SDM845 в основное ядро ещё не вошёл: v9, и�
 4. **ISP как источник для чужих программ** (узел PipeWire): браузер и «Камера» GNOME идут через SoftISP. Начато в camera-ppp 0029, сейчас выключено.
 5. Копии DS4 и DS16: нужны полному шумодаву IPE. После пункта 3.
 
+## Чего не хватает драйверу (сверено 26.12.2026)
+
+| Возможность | Где есть готовый код или описание | У нас | Труд и риск |
+|---|---|---|---|
+| Голос шины памяти | [набор для SDM845, v2, 24.12.2026](https://patchwork.linuxtv.org/project/linux-media/cover/20261224-b4-camss-sdm845-icc-v2-0-eecdfc9d4822@enser.io/): 15 строк в `camss.c` и пути в DT. Автор проверил на 6T: с погашенным экраном без него замирали 8 съёмок из 10, с ним прошли все [Д] | нет: в `sdm845_resources` нет `icc_res`, в DT нет `interconnects` [К]; сбоя у себя не искали | малый, риск мал |
+| Точное время начала кадра | [набор v5, 15.12.2026](https://patchwork.linuxtv.org/project/linux-media/cover/20261215-camss-hw-ts-v5-0-122f2ea5108f@oss.qualcomm.com/): CSID сам запоминает время, есть и наш `csid-gen2`; для `vfe-17x` правки буферов в наборе нет [К] | время ставит обработчик прерывания [К] | малый; нужно для стабилизации по гироскопу |
+| Статистика ISP | каналы записи 11-19 в [ядре OnePlus](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/drivers/media/platform/msm/camera/cam_isp/isp_hw_mgr/isp_hw/vfe_hw/vfe_bus/cam_vfe_bus_ver2.c#L677-L757) [К]; узел статистики для V4L2 в [наборе для SM8650, октябрь 2026](https://patchwork.linuxtv.org/project/linux-media/cover/20261005-linux-mainline-7-2-sm8650-hdk-rfc-0-v1-0-ed985aefd611@kernel.org/), пока только гистограмма AEC [Д] | нет | большой; регистры VFE780 другие, взять можно устройство узлов |
+| Настройки ISP стандартным узлом | там же, узел `params` [Д] | свой ioctl `VIDIOC_CAMSS_ISP_LOAD` [Р] | средний; ждать, пока формат примут |
+| Копии DS4 и DS16 | каналы в том же `cam_vfe_bus_ver2.c` [К]; у автора набора для SM8650 работают в отдельной ветке [Д] | нет | средний |
+
+**При обновлении ядра:** тот же набор предлагает [убрать у SDM845 четвёртую линию PIX](https://patchwork.linuxtv.org/project/linux-media/patch/20261005-linux-mainline-7-2-sm8650-hdk-rfc-0-v1-12-ed985aefd611@kernel.org/) (`line_num` 4 → 3), потому что в основном ядре она пустая.
+Наш `camss-pix.patch` стоит на ней, эту правку брать нельзя. Набор вернули на доработку.
+
 ## Источники
+- [Проверки для набора IFE](https://github.com/0xB0D/ife-tests): как автор снимает NV12 и статистику.
 - [Листок Snapdragon 845](https://www.qualcomm.com/content/dam/qcomm-martech/dm-assets/documents/qcomm_4743_845productbrief_may2018.pdf): 14 бит, 16 Мп 60 к/с, 32 Мп 30 к/с, 4K 60 10 бит, MFNR, MCTF.
 - [C-PHY для SDM845, v9](https://lkml.indiana.edu/2606.2/02435.html): состояние, проверка на OnePlus 6 и 6T.
 - [sdm845-camera.dtsi OnePlus](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/arch/arm64/boot/dts/qcom/sdm845-camera.dtsi): адреса и частоты.

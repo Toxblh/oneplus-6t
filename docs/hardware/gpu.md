@@ -33,10 +33,20 @@
 
 ## Что улучшить
 1. Тяжёлые расчёты делить на куски по несколько миллисекунд и считать в fp16 [Р]. Труд малый, риска нет.
-2. Вытеснение для A630. Android его использовал, значит, железо умеет. В mainline код писали для серии 7 [Д5]; просто выставить `enable_preemption=1` на A630 никто из нас не проверял, возможны зависания экрана. Труд: недели, риск высокий. Сначала п. 1.
-3. IFPC: экономия между кадрами. Труд: недели, риск высокий, выигрыш не измерен.
+2. Вытеснение для A630. Android его использовал, значит, железо умеет. В mainline код писали для серии 7 [Д5]; `enable_preemption=1` на A630 не поможет: очередей станет четыре, но `a6xx_submit` не пишет команд переключения, они есть только в `a7xx_submit` [К]. Не включать. Труд: недели, риск высокий. Сначала п. 1.
+3. IFPC: экономия между кадрами. Труд: дни на пробу, до надёжной работы недели, риск высокий, выигрыш не измерен.
 4. Сборка 16-битных буферов ради скорости: не стоит, обходится образами и `shaderFloat16`.
 5. Прошивку GPU в initrd не класть частично: опасно [Р].
+
+## Чего не хватает драйверу
+| Возможность | Готовый код или описание | У нас | Труд и риск |
+|---|---|---|---|
+| Вытеснение заданий | для A630: [`adreno_a6xx_preempt.c`](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/drivers/gpu/msm/adreno_a6xx_preempt.c), 875 строк; в ядре есть [каркас для серии 7](https://github.com/torvalds/linux/blob/v7.4/drivers/gpu/drm/msm/adreno/a6xx_preempt.c) | нет; в 7.4 для A630 тоже нет [К] | недели, риск высокий |
+| Сон между кадрами (IFPC) | список регистров для A630: [`a6xx_ifpc_pwrup_reglist`](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/drivers/gpu/msm/adreno_a6xx.c#L319); механизм в ядре готов | нет | дни на пробу, риск высокий |
+| Голос L3 от GPU | [`qcom,l3-pwrlevels`](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/arch/arm64/boot/dts/qcom/sdm845-gpu.dtsi#L163) | нет | дни, польза не измерена |
+
+Про IFPC [автор механизма пишет](https://lkml.indiana.edu/hypermail/linux/kernel/2507.2/10428.html): большинству чипов нужен только список регистров, но старая прошивка GMU семейства a630 «might have some quirks»;
+у него такого железа нет, помочь готов. Это самый близкий к готовому пробел.
 
 ## Источники
 - [Д1] [Qualcomm, страница 845](https://www.qualcomm.com/products/mobile/snapdragon/smartphones/snapdragon-8-series-mobile-platforms/snapdragon-845-mobile-platform): OpenGL ES 3.2, OpenCL 2.0 Full, Vulkan 1.1, DirectX 12.

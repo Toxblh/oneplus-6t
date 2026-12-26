@@ -1,0 +1,26 @@
+From: Anton Palgunov <toxblh@gmail.com>
+Subject: [PATCH] rpmsg: glink: do not touch a channel's device before it has one
+
+The remote end may send data on a channel that has no rpmsg device yet. The
+wakeup accounting of the sdm845 tree (not in mainline) followed ept.rpdev
+without a look, and the phone died 7.6 s after its start:
+
+  Unable to handle kernel NULL pointer dereference at 0000000000000120
+  pc : qcom_glink_native_rx+0x6ec/0x1090
+  Kernel panic - not syncing: Oops: Fatal exception in interrupt
+---
+--- a/drivers/rpmsg/qcom_glink_native.c
++++ b/drivers/rpmsg/qcom_glink_native.c
+@@ -1006,8 +1006,10 @@
+ 
+ 		qcom_glink_rx_done(glink, channel, intent);
+ 
+-		pm_wakeup_ws_event(channel->ept.rpdev->dev.power.wakeup, 0,
+-				   true);
++		/* Data may come before the channel has its device */
++		if (channel->ept.rpdev)
++			pm_wakeup_ws_event(channel->ept.rpdev->dev.power.wakeup, 0,
++					   true);
+ 	}
+ 
+ advance_rx:

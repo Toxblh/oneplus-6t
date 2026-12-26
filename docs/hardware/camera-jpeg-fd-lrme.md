@@ -17,7 +17,7 @@
 
 ## Драйвер
 В основном ядре драйверов для SDM845 нет; в DT телефона узлов нет [Т], тактовые в `camcc-sdm845` есть [К]. Ядерная часть открыта в ядре OnePlus: `cam_jpeg`, `cam_fd`, `cam_lrme` [Д]. Настройки FD и отбор лиц закрыты: `fdconfig*.bin`, `libcamxfdengine.so`, `libcamxfdalgov7.so` [К: список файлов].
-**Для JPEG есть открытый кодер V4L2 на рассмотрении** (Atanas Filipov, 2026, v4 в июле): заявлен для SM8250, привязка v1 называла версию блока **4.2.0, ту же, что у нас** [Д, К]. SDM845 в нём не назван. Вошёл ли в ядро, не выяснил.
+**Для JPEG есть открытый кодер V4L2 на рассмотрении** (Atanas Filipov, [v8, 10.11.2026](https://patchwork.linuxtv.org/project/linux-media/cover/20261110163909.78085-1-atanas.filipov@oss.qualcomm.com/)): заявлен для SM8250 и SC7280, привязка v1 называла версию блока **4.2.0, ту же, что у нас** [Д, К]. SDM845 в нём не назван. На 26.12.2026 в ядро не вошёл [К: в linux-next каталога `jpeg` нет].
 
 ## Возможности
 
@@ -35,6 +35,16 @@ JPEG: быстрая серия, MJPEG для веб-камеры по USB. Ли
 2. **JPEG по чужому драйверу**: узел DT с адресом и тактами выше, проверить совпадение регистров. Труд средний, риск средний. Выигрыш невелик: снимок занимает 3-6 с из-за сложения кадров, а не сжатия [Р, П]. Брать, если понадобится веб-камера MJPEG.
 3. FD: **не стоит**, нужны закрытые настройки, а сеть точнее [П].
 4. LRME: **не стоит**, на этом чипе его не включал никто, кого мы нашли.
+
+## Чего не хватает драйверу (сверено 26.12.2026)
+
+| Возможность | Где есть готовый код или описание | У нас | Труд и риск |
+|---|---|---|---|
+| Аппаратный JPEG | [драйвер, 3500 строк](https://patchwork.linuxtv.org/project/linux-media/patch/20261110163909.78085-5-atanas.filipov@oss.qualcomm.com/). Семь его регистров управления (версия, сброс, пуск, прерывания, размер) стоят там же, где в [заголовке 4.2.0 OnePlus](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/drivers/media/platform/msm/camera/cam_jpeg/jpeg_hw/jpeg_enc_hw/cam_jpeg_enc_hw_info_ver_4_2_0.h) [К]; остальные сверить не с чем, в ядре OnePlus их нет | нет | средний: узел DT, такты, питание и SMMU для SDM845 |
+| Масштаб перед JPEG | отдельный блок DMA, [запуск в ядре OnePlus](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/drivers/media/platform/msm/camera/cam_jpeg/jpeg_hw/jpeg_dma_hw/jpeg_dma_core.c) [К]; открытый драйвер масштаб не умеет [Д] | нет | не нужен, это делает GPU |
+| Лица, FD | [ядерная часть](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/drivers/media/platform/msm/camera/cam_fd/fd_hw_mgr/fd_hw/cam_fd_hw_core.c) открыта [К], настройки распознавания закрыты | нет | мешают закрытые данные |
+
+Ограничения драйвера JPEG по словам автора: стороны кратны 16, без масштаба. Проверен с GStreamer `v4l2jpegenc` на RB5 и RB3 Gen2 [Д].
 
 ## Источники
 - [Привязка JPEG, v1](https://lkml.rescloud.iu.edu/hypermail/linux/kernel/2606.1/11915.html): версия 4.2.0; SM8250, QCM6490, SM8550. [Обсуждение v4](https://lkml.iu.edu/2607.1/03216.html): спор о месте узла в DT, SM8250.

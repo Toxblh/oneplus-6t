@@ -40,6 +40,15 @@
 5. Раздел `minidump` под журнал не брать: при зависшем UFS запись не пройдёт [Р].
 6. Если следов нет, есть [EUD](debug-blocks.md).
 
+## Чего не хватает драйверу (сверено 26.12.2026)
+| Возможность | Где есть готовый код или описание | У нас | Труд и риск |
+|---|---|---|---|
+| Минидамп: куда его отдать, USB или накопитель | [qcom_scm.c в 7.3](https://github.com/torvalds/linux/blob/v7.3/drivers/firmware/qcom/qcom_scm.c), параметр `minidump_dest`; [правка для SDM845 принята](https://lkml.iu.edu/2606.1/08786.html) [К] | `download_mode=mini` есть, выбора места нет [К] | день; нужен и адрес признака (`crashlog/0080`), в master его для SDM845 нет [К] |
+| Минидамп: что в нём от ядра (журнал, стеки) | OnePlus: [msm_minidump.c](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/drivers/soc/qcom/msm_minidump.c), [minidump_log.c](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/drivers/soc/qcom/minidump_log.c) [К]; для Linux [meminspect, v2](https://lkml.iu.edu/2603.1/05385.html) | нет | дни-неделя. Серию v3 в июле 2026 [просили обосновать](https://lkml.iu.edu/2607.1/00287.html), в master её нет |
+| «Укус» сторожа при панике | [qcom-wdt.c](https://github.com/torvalds/linux/blob/master/drivers/watchdog/qcom-wdt.c), `bite_on_panic`, пока только для IPQ [К] | у нас `kernel.panic = 60`, и сторож успевает первым [Р] | не нужно |
+
+Как и ramoops, минидамп живёт только при тёплом сбросе [Д], поэтому холодных сбросов он не объяснит. Примет ли его загрузчик 6T и запишет ли в раздел `minidump`, не известно [П]. Опыт может закончиться экраном CrashDump, человек должен быть рядом.
+
 ## Источники
 - [Д1] [enchilada_defconfig](https://raw.githubusercontent.com/LineageOS/android_kernel_oneplus_sdm845/lineage-20/arch/arm64/configs/enchilada_defconfig): `QCOM_WATCHDOG_V2`, `QCOM_FORCE_WDOG_BITE_ON_PANIC`, `PANIC_TIMEOUT=5`
 - [ramoops](https://docs.kernel.org/admin-guide/ramoops.html): нужна память, которая переживает перезапуск

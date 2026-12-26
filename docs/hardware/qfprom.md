@@ -14,7 +14,7 @@
 | Возможность | Предел железа или документации | Android на 6T | У нас сейчас | Что мешает |
 |---|---|---|---|---|
 | Подстройка USB | значение в `0x1eb` [К] | есть | две ячейки: `qusb2p` и `qusb2s_hstx_trim` [К] | - |
-| Сорт GPU и CPU | в других чипах Qualcomm | не проверял | в `sdm845.dtsi` ячеек `speed_bin` нет [К] | - |
+| Сорт GPU и CPU | в других чипах Qualcomm | в DT OnePlus для GPU ячейки тоже нет [К] | в `sdm845.dtsi` ячеек `speed_bin` нет [К] | добавлять нечего |
 | Признаки SPU | `0x7841c4`, биты 26 и 27 [К] | - | не читаем | не нужно |
 | Запись | однократная, навсегда | только на заводе | `qcom,qfprom` у нас описан без питания для записи [К] | и не надо |
 
@@ -25,4 +25,5 @@
 Ничего.
 
 ## Источники
+- [DT GPU OnePlus](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/arch/arm64/boot/dts/qcom/sdm845-gpu.dtsi) и [v2](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/arch/arm64/boot/dts/qcom/sdm845-v2.dtsi): сортов нет, сверено 26.12.2026
 - [К] `sdm845.dtsi`, узел `qfprom@784000`; DT OnePlus, `qcom,spss_utils`

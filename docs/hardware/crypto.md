@@ -33,6 +33,11 @@ TLS, Wi-Fi, SSH, dm-crypt: всё уже идёт через команды пр
 2. Генератор: ничего не делать, ядро собирает случайность само.
 3. Для диска вместо QCE брать [ICE](ice-encryption.md).
 
+## Что меняется в новых ядрах (сверено 26.12.2026)
+- С 7.3 `qcom-rng` стал [драйвером hwrng](https://github.com/torvalds/linux/blob/v7.3/drivers/char/hw_random/qcom-rng.c) и для `qcom,prng-ee` (наш узел) ничего не регистрирует [К]. После обновления `stdrng` даст само ядро, это нормально.
+- В Android [`msm_rng.c`](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/drivers/char/hw_random/msm_rng.c) отдавал этот же блок как hwrng [К]. Переносить незачем: `/dev/urandom` готов и так.
+- Драйвер QCE в master (7.4-rc) ещё есть [К], узел SDM845 там тоже выключен. Готового способа обойти сброс не нашли.
+
 ## Источники
 - [Д1] [enchilada_defconfig](https://raw.githubusercontent.com/LineageOS/android_kernel_oneplus_sdm845/lineage-20/arch/arm64/configs/enchilada_defconfig): `CRYPTO_DEV_QCRYPTO`, `QCEDEV`, `QCOM_ICE`
 - [Д2] [Eric Biggers, lkml](https://lkml.iu.edu/2607.2/17173.html): замеры на SM8650 и предложение удалить драйвер

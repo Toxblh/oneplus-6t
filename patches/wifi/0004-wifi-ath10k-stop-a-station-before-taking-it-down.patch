@@ -1,0 +1,49 @@
+From: Anton Palgunov <toxblh@gmail.com>
+Subject: [PATCH] wifi: ath10k: stop a station vdev before taking it down
+
+Written after "[PATCH ath-next 2/2] wifi: ath10k: stop a station vdev before
+taking it down" by Michael Auer, for a tree without the two patches before it:
+https://lists.infradead.org/pipermail/ath10k/2026-December/017651.html
+With the old order the radio of WCN3990 stays on after a disconnect, and the
+modem that runs it never sleeps: on this OnePlus 6T its sleep counter stood
+still for 35 s of system sleep with Wi-Fi off, and CX stayed on.
+---
+--- a/drivers/net/wireless/ath/ath10k/mac.c
++++ b/drivers/net/wireless/ath/ath10k/mac.c
+@@ -3203,10 +3203,15 @@
+ 	ath10k_dbg(ar, ATH10K_DBG_MAC, "mac vdev %i disassoc bssid %pM\n",
+ 		   arvif->vdev_id, arvif->bssid);
+ 
+-	ret = ath10k_wmi_vdev_down(ar, arvif->vdev_id);
+-	if (ret)
+-		ath10k_warn(ar, "failed to down vdev %i: %d\n",
+-			    arvif->vdev_id, ret);
++	/* A started vdev goes down after its stop, see
++	 * ath10k_mac_op_unassign_vif_chanctx()
++	 */
++	if (!arvif->is_started) {
++		ret = ath10k_wmi_vdev_down(ar, arvif->vdev_id);
++		if (ret)
++			ath10k_warn(ar, "failed to down vdev %i: %d\n",
++				    arvif->vdev_id, ret);
++	}
+ 
+ 	arvif->def_wep_key_idx = -1;
+ 
+@@ -9112,6 +9117,16 @@
+ 		ath10k_warn(ar, "failed to stop vdev %i: %d\n",
+ 			    arvif->vdev_id, ret);
+ 
++	/* As Qualcomm's own driver does. With a down before the stop WCN3990
++	 * keeps the radio on, and the modem that runs it never sleeps.
++	 */
++	if (arvif->vdev_type == WMI_VDEV_TYPE_STA) {
++		ret = ath10k_wmi_vdev_down(ar, arvif->vdev_id);
++		if (ret)
++			ath10k_warn(ar, "failed to down vdev %i: %d\n",
++				    arvif->vdev_id, ret);
++	}
++
+ 	arvif->is_started = false;
+ 
+ 	mutex_unlock(&ar->conf_mutex);

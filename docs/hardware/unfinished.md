@@ -23,7 +23,7 @@
 | Компас | сохранение калибровки | реестр SLPI | [compass](compass.md) |
 | Сенсорный экран | жесты при любом тёмном экране | ядро OnePlus, `synaptics_s3706` | [screen-off-gestures](screen-off-gestures.md) |
 | Системный кэш | доля для видео | ядро OnePlus, `llcc` | [memory-cache](memory-cache.md) |
-| Отладчик EUD | узел в DT | опыт на OnePlus 6 | [debug-blocks](debug-blocks.md) |
+| Отладчик EUD | путь через U-Boot, узел в DT не нужен | опыт на OnePlus 6 | [debug-blocks](debug-blocks.md) |
 
 ## Упирается в закрытое или в плату
 Свой код на CDSP (нужна подпись), поиск лиц и векторы движения (закрытые настройки), Dash (протокол и защиты), SPU (отключён OnePlus),
