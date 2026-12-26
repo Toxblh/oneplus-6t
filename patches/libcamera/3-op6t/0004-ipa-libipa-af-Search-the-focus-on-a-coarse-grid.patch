@@ -1,0 +1,539 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Thu, 24 Dec 2026 07:17:39 +0000
+Subject: [PATCH] ipa: libipa: af: Search the focus on a coarse grid
+
+The search walks from the first lens position by 30 units, and then around
+the maximum by single units, with one measurement in four frames. With a lens
+of 2048 positions and 30 frames per second this takes up to 15 seconds, and
+begins again from the first position whenever the sharpness changes by 10 %.
+
+Walk from the current position over a grid of 10 steps instead, to the sharper
+side, and interpolate the peak with a parabola. This takes about half a second.
+Measure all of the grid only if the walk has found nothing. Start a new search
+only when the sharpness has changed and is steady again.
+
+Take the usable range of the lens and the position to rest at from the tuning
+file, as only a part of the range of the V4L2 control makes sense in many
+modules. In the software ISP, normalise the sharpness by the brightness.
+
+The search of the IPU3 is not changed.
+---
+ src/ipa/libipa/af.cpp             | 236 ++++++++++++++++++++++++++++++
+ src/ipa/libipa/af.h               |  34 ++++-
+ src/ipa/softisp/algorithms/af.cpp |  37 ++++-
+ src/ipa/softisp/algorithms/af.h   |   1 +
+ test/ipa/libipa/af.cpp            |  93 ++++++++++++
+ test/ipa/libipa/meson.build       |   1 +
+ 6 files changed, 396 insertions(+), 6 deletions(-)
+ create mode 100644 test/ipa/libipa/af.cpp
+
+diff --git a/src/ipa/libipa/af.cpp b/src/ipa/libipa/af.cpp
+index 537656e3..d9461a33 100644
+--- a/src/ipa/libipa/af.cpp
++++ b/src/ipa/libipa/af.cpp
+@@ -7,7 +7,15 @@
+ 
+ #include "af.h"
+ 
++#include <algorithm>
++#include <cmath>
++#include <errno.h>
++#include <iterator>
++
+ #include <linux/v4l2-controls.h>
++
++#include <libcamera/base/log.h>
++
+ #include "control_ids.h"
+ 
+ namespace libcamera {
+@@ -601,6 +609,234 @@ double AfAlgorithmIpu3::afOutOfFocusTolerance() const
+ 	return 0.5;
+ }
+ 
++/**
++ * \class AfAlgorithm
++ * \brief Contrast autofocus with a coarse grid and interpolation
++ *
++ * The lens moves over a coarse grid of positions. From where it stands it walks
++ * towards the sharper side, until the best position has a less sharp one on
++ * both sides, and the peak is interpolated from these three. This takes about
++ * half a second when the lens starts not far from the focus.
++ *
++ * When the walk shows no clear peak, which is the case far out of focus, all of
++ * the grid is measured once. Without a peak there either, the lens goes to its
++ * default position.
++ *
++ * In focus the lens rests. A new search starts when the sharpness has changed,
++ * and the image has settled after that.
++ *
++ * The usable part of the lens travel is often much smaller than the range of
++ * the V4L2 control. It can be set in the tuning file, in units of the lens
++ * driver:
++ *
++ * \code{.unparsed}
++ * algorithms:
++ *   - Af:
++ *       focusMin: 100
++ *       focusMax: 600
++ *       focusDefault: 240
++ * \endcode
++ *
++ * \a focusDefault is where the first search starts and where the lens goes if
++ * there is nothing to focus on, preferably the hyperfocal position.
++ */
++
++/* Number of intervals the lens range is divided into. */
++static constexpr uint32_t kGridSteps = 10;
++
++/* Relative change of the sharpness that is ignored when in focus. */
++static constexpr double kSharpnessTolerance = 0.2;
++
++/* Number of successive changed measurements that start a new search. */
++static constexpr unsigned int kChangedCount = 3;
++
++/* Ratio of the largest to the smallest sharpness that makes a peak. */
++static constexpr double kMinPeakRatio = 1.2;
++
++/**
++ * \brief Read the tuning data and initialise focus controls
++ * \param[in] tuningData The tuning data
++ * \param[in] focusControls The autofocus controls
++ *
++ * \return 0 on success, a negative error code otherwise
++ */
++int AfAlgorithm::init(const ValueNode &tuningData, ControlInfoMap::Map &focusControls)
++{
++	tunedMin_ = tuningData["focusMin"].get<uint32_t>();
++	tunedMax_ = tuningData["focusMax"].get<uint32_t>();
++	tunedDefault_ = tuningData["focusDefault"].get<uint32_t>();
++
++	if (tunedMin_ && tunedMax_ && *tunedMin_ >= *tunedMax_) {
++		LOG(Af, Error) << "focusMin must be less than focusMax";
++		return -EINVAL;
++	}
++
++	return AfAlgorithmBase::init(focusControls);
++}
++
++/**
++ * \brief Configure the algorithm and \a state
++ * \param[in] state The autofocus state
++ * \param[in] focusControls The autofocus controls
++ * \param[in] lensControls The lens controls
++ */
++void AfAlgorithm::configure(af::ActiveState &state, ControlInfoMap::Map &focusControls,
++			    const ControlInfoMap &lensControls)
++{
++	AfAlgorithmBase::configure(state, focusControls, lensControls);
++
++	max_ = std::min(tunedMax_.value_or(initMaxStep_), initMaxStep_);
++	min_ = std::min(tunedMin_.value_or(0), max_);
++	default_ = std::clamp(tunedDefault_.value_or(min_ + (max_ - min_) / 4), min_, max_);
++	step_ = std::max((max_ - min_) / kGridSteps, 1U);
++
++	state.focus = default_;
++	found_ = false;
++	afReset(state, true);
++}
++
++/**
++ * \brief Start a new search from the current lens position
++ * \param[in] state The autofocus state
++ * \param[in] force Unused, there is no other condition
++ */
++void AfAlgorithm::afReset(af::ActiveState &state, [[maybe_unused]] bool force)
++{
++	state.focus = std::clamp(state.focus, min_, max_);
++	state.stable = false;
++	samples_.clear();
++	sweep_ = false;
++	changedCount_ = 0;
++}
++
++/* The next position to measure, or nullopt when the search is over. */
++std::optional<uint32_t> AfAlgorithm::nextPosition() const
++{
++	if (sweep_) {
++		const uint32_t next = samples_.empty() ? min_ : samples_.rbegin()->first + step_;
++		return next <= max_ ? std::optional(next) : std::nullopt;
++	}
++
++	const auto best = std::max_element(samples_.begin(), samples_.end(),
++					   [](const auto &a, const auto &b) {
++						   return a.second < b.second;
++					   });
++
++	if (std::next(best) == samples_.end() && best->first + step_ <= max_)
++		return best->first + step_;
++	if (best == samples_.begin() && best->first >= min_ + step_)
++		return best->first - step_;
++
++	return std::nullopt;
++}
++
++/* The top of the parabola through the best sample and its neighbours. */
++uint32_t AfAlgorithm::peakPosition() const
++{
++	const auto best = std::max_element(samples_.begin(), samples_.end(),
++					   [](const auto &a, const auto &b) {
++						   return a.second < b.second;
++					   });
++
++	if (best == samples_.begin() || std::next(best) == samples_.end())
++		return best->first;
++
++	const double before = std::prev(best)->second;
++	const double after = std::next(best)->second;
++	const double curvature = before - 2 * best->second + after;
++	if (curvature >= 0)
++		return best->first;
++
++	const double offset = 0.5 * (before - after) / curvature;
++
++	return std::lround(best->first + offset * step_);
++}
++
++double AfAlgorithm::sharpnessRatio() const
++{
++	const auto [min, max] = std::minmax_element(samples_.begin(), samples_.end(),
++						    [](const auto &a, const auto &b) {
++							    return a.second < b.second;
++						    });
++
++	return max->second / std::max(min->second, 1e-9);
++}
++
++/**
++ * \brief Move the lens according to the sharpness of the last frame
++ * \param[in] state The autofocus state
++ * \param[in] sharpness The sharpness, independent of the brightness
++ *
++ * To be called when the lens is at rest in the measured frame.
++ */
++void AfAlgorithm::process(af::ActiveState &state, double sharpness)
++{
++	if (state.mode == af::AfMode::None || state.mode == af::AfMode::Manual)
++		return;
++
++	if (state.stable) {
++		/* The first measurement in focus is the one to compare with. */
++		if (state.maxVariance <= 0)
++			state.maxVariance = sharpness;
++
++		const double change = std::abs(sharpness - state.maxVariance);
++		const double motion = std::abs(sharpness - lastSharpness_);
++		lastSharpness_ = sharpness;
++
++		if (change <= kSharpnessTolerance * state.maxVariance) {
++			state.maxVariance += 0.1 * (sharpness - state.maxVariance);
++			changedCount_ = 0;
++			return;
++		}
++
++		if (++changedCount_ < kChangedCount ||
++		    motion > kSharpnessTolerance * sharpness)
++			return;
++
++		LOG(Af, Debug) << "Sharpness changed from " << state.maxVariance
++			       << " to " << sharpness;
++		afReset(state, true);
++	}
++
++	samples_[state.focus] = sharpness;
++	LOG(Af, Debug) << "Position " << state.focus << " sharpness " << sharpness;
++
++	if (const auto next = nextPosition(); next) {
++		state.focus = *next;
++		return;
++	}
++
++	const bool peak = sharpnessRatio() >= kMinPeakRatio;
++
++	if (!peak && !sweep_) {
++		/*
++		 * The surroundings are equally sharp. This is fine if the
++		 * lens has been in focus, and a blurred image otherwise.
++		 */
++		if (!found_ || sharpness < 0.5 * state.maxVariance) {
++			samples_.clear();
++			sweep_ = true;
++			state.focus = min_;
++			return;
++		}
++	}
++
++	if (peak || !sweep_)
++		state.focus = peakPosition();
++	else
++		state.focus = default_;
++
++	found_ = peak || !sweep_;
++	state.stable = true;
++	state.maxVariance = 0;
++	changedCount_ = 0;
++	if (state.mode == af::AfMode::Once)
++		state.mode = af::AfMode::Manual;
++
++	LOG(Af, Debug) << (found_ ? "Focus found at " : "No peak, going to ")
++		       << state.focus;
++}
++
+ } /* namespace ipa */
+ 
+ } /* namespace libcamera */
+diff --git a/src/ipa/libipa/af.h b/src/ipa/libipa/af.h
+index 08a002bc..1841647b 100644
+--- a/src/ipa/libipa/af.h
++++ b/src/ipa/libipa/af.h
+@@ -12,8 +12,14 @@
+ #include <libcamera/base/log.h>
+ 
+ #include <libcamera/control_ids.h>
++#include <map>
++#include <optional>
++#include <stdint.h>
++
+ #include <libcamera/controls.h>
+ 
++#include "libcamera/internal/value_node.h"
++
+ namespace libcamera {
+ 
+ namespace ipa {
+@@ -64,7 +70,7 @@ protected:
+ 	virtual void afCoarseScan(af::ActiveState &af);
+ 	void afFineScan(af::ActiveState &af);
+ 	virtual bool afScan(af::ActiveState &af, int min_step);
+-	void afReset(af::ActiveState &af, bool force = false);
++	virtual void afReset(af::ActiveState &af, bool force = false);
+ 	bool afNeedIgnoreFrame();
+ 	void afIgnoreFrameReset();
+ 
+@@ -91,6 +97,32 @@ class AfAlgorithmIpu3 : public AfAlgorithmBase
+ 
+ class AfAlgorithm : public AfAlgorithmBase
+ {
++public:
++	int init(const ValueNode &tuningData, ControlInfoMap::Map &focusControls);
++	void configure(af::ActiveState &state, ControlInfoMap::Map &focusControls,
++		       const ControlInfoMap &lensControls);
++	void process(af::ActiveState &state, double sharpness);
++
++private:
++	void afReset(af::ActiveState &state, bool force) override;
++	std::optional<uint32_t> nextPosition() const;
++	uint32_t peakPosition() const;
++	double sharpnessRatio() const;
++
++	std::optional<uint32_t> tunedMin_;
++	std::optional<uint32_t> tunedMax_;
++	std::optional<uint32_t> tunedDefault_;
++
++	uint32_t min_ = 0;
++	uint32_t max_ = 0;
++	uint32_t default_ = 0;
++	uint32_t step_ = 1;
++
++	std::map<uint32_t, double> samples_;
++	double lastSharpness_ = 0.0;
++	unsigned int changedCount_ = 0;
++	bool sweep_ = false;
++	bool found_ = false;
+ };
+ 
+ } /* namespace ipa */
+diff --git a/src/ipa/softisp/algorithms/af.cpp b/src/ipa/softisp/algorithms/af.cpp
+index d6304156..ad4dcd42 100644
+--- a/src/ipa/softisp/algorithms/af.cpp
++++ b/src/ipa/softisp/algorithms/af.cpp
+@@ -7,6 +7,8 @@
+ 
+ #include "af.h"
+ 
++#include <cmath>
++
+ #include <libcamera/base/log.h>
+ 
+ #include <libcamera/control_ids.h>
+@@ -19,16 +21,26 @@ namespace ipa::softisp::algorithms {
+ 
+ LOG_DEFINE_CATEGORY(IPASoftIspAf)
+ 
+-int Af::init(IPAContext &context, [[maybe_unused]] const ValueNode &tuningData)
++/*
++ * Least mean of the green pixels above the black level, at 8 bits, a tenth of
++ * what the AGC aims for. The contrast is mostly noise below it.
++ */
++static constexpr double kMinMean = 4.0;
++
++/* Largest relative change of the mean between two measurements. */
++static constexpr double kMaxMeanChange = 0.2;
++
++int Af::init(IPAContext &context, const ValueNode &tuningData)
+ {
+ 	/* Informs that lens controls can get focus data */
+ 	context.afEnabled = true;
+ 
+-	return afAlgo_.init(context.ctrlMap);
++	return afAlgo_.init(tuningData, context.ctrlMap);
+ }
+ 
+ int Af::configure(IPAContext &context, const IPAConfigInfo &configInfo)
+ {
++	lastMean_ = 0.0;
+ 	afAlgo_.configure(context.activeState.af, context.ctrlMap, configInfo.lensControls);
+ 
+ 	return 0;
+@@ -51,9 +63,24 @@ void Af::process(IPAContext &context,
+ 	if (!stats->valid)
+ 		return;
+ 
+-	const double variance = stats->variance;
+-	LOG(IPASoftIspAf, Debug) << "Focus stats: " << variance;
+-	afAlgo_.process(context.activeState.af, variance);
++	if (!stats->numPixels_)
++		return;
++
++	/*
++	 * Divide the contrast by the brightness, or else every change of the
++	 * exposure would look like a change of the sharpness. A frame during
++	 * such a change is of no use, wait for the next one.
++	 */
++	const double mean = static_cast<double>(stats->sum_.g()) / stats->numPixels_ -
++			    context.activeState.blc.level;
++	const double change = std::abs(mean - lastMean_);
++	lastMean_ = mean;
++	if (mean < kMinMean || change > kMaxMeanChange * mean)
++		return;
++
++	const double sharpness = stats->variance / stats->numPixels_ / (mean * mean);
++	LOG(IPASoftIspAf, Debug) << "Sharpness: " << sharpness << " mean " << mean;
++	afAlgo_.process(context.activeState.af, sharpness);
+ }
+ 
+ REGISTER_IPA_ALGORITHM(Af, "Af")
+diff --git a/src/ipa/softisp/algorithms/af.h b/src/ipa/softisp/algorithms/af.h
+index ecf85a18..545c8244 100644
+--- a/src/ipa/softisp/algorithms/af.h
++++ b/src/ipa/softisp/algorithms/af.h
+@@ -36,6 +36,7 @@ public:
+ 
+ private:
+ 	AfAlgorithm afAlgo_;
++	double lastMean_ = 0.0;
+ };
+ 
+ } /* namespace ipa::softisp::algorithms */
+diff --git a/test/ipa/libipa/af.cpp b/test/ipa/libipa/af.cpp
+new file mode 100644
+index 00000000..b21f1923
+--- /dev/null
++++ b/test/ipa/libipa/af.cpp
+@@ -0,0 +1,93 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * Autofocus search tests
++ */
++
++#include "../src/ipa/libipa/af.h"
++
++#include <cmath>
++#include <iostream>
++
++#include <linux/v4l2-controls.h>
++
++#include "test.h"
++
++using namespace libcamera;
++using namespace ipa;
++
++class AfTest : public Test
++{
++protected:
++	/* Run the search on a simulated lens, return the number of moves. */
++	unsigned int search(double peak, double contrast)
++	{
++		unsigned int moves = 0;
++		uint32_t last = state_.focus;
++
++		for (unsigned int i = 0; i < 100; i++) {
++			const double x = (state_.focus - peak) / 80.0;
++			af_.process(state_, 0.05 * (1.0 + contrast / (1.0 + x * x)));
++			if (state_.focus != last)
++				moves++;
++			last = state_.focus;
++		}
++
++		return moves;
++	}
++
++	bool near(double position, double tolerance)
++	{
++		if (state_.stable && std::abs(state_.focus - position) <= tolerance)
++			return true;
++
++		std::cerr << "Lens at " << state_.focus << ", expected "
++			  << position << std::endl;
++		return false;
++	}
++
++	int run()
++	{
++		ValueNode tuning;
++		ControlInfoMap::Map controls;
++		const ControlInfoMap lens({ { &focus_, ControlInfo(0, 1000, 0) } },
++					  idMap_);
++
++		if (af_.init(tuning, controls))
++			return TestFail;
++		af_.configure(state_, controls, lens);
++		state_.mode = af::AfMode::Auto;
++
++		/* From the default position to a peak on either side. */
++		search(620, 3.0);
++		if (!near(620, 25))
++			return TestFail;
++
++		/* The scene changes, and then stays the same: no hunting. */
++		search(150, 3.0);
++		if (!near(150, 25))
++			return TestFail;
++		if (search(150, 3.0) != 0) {
++			std::cerr << "The lens moves in a static scene" << std::endl;
++			return TestFail;
++		}
++
++		/* Nothing to focus on: back to the default position. */
++		af_.configure(state_, controls, lens);
++		state_.mode = af::AfMode::Auto;
++		search(500, 0.0);
++		if (!near(250, 0))
++			return TestFail;
++
++		return TestPass;
++	}
++
++private:
++	const ControlId focus_{ V4L2_CID_FOCUS_ABSOLUTE, "Focus", "v4l2",
++				ControlTypeInteger32,
++				ControlId::DirectionFlags{ ControlId::Direction::In } };
++	const ControlIdMap idMap_{ { V4L2_CID_FOCUS_ABSOLUTE, &focus_ } };
++	AfAlgorithm af_;
++	af::ActiveState state_ = {};
++};
++
++TEST_REGISTER(AfTest)
+diff --git a/test/ipa/libipa/meson.build b/test/ipa/libipa/meson.build
+index c3e25587..9a4ef423 100644
+--- a/test/ipa/libipa/meson.build
++++ b/test/ipa/libipa/meson.build
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: CC0-1.0
+ 
+ libipa_test = [
++    {'name': 'af', 'sources': ['af.cpp']},
+     {'name': 'fixedpoint', 'sources': ['fixedpoint.cpp']},
+     {'name': 'histogram', 'sources': ['histogram.cpp']},
+     {'name': 'interpolator', 'sources': ['interpolator.cpp']},

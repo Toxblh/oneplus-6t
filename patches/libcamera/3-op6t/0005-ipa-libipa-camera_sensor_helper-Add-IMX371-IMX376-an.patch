@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Thu, 24 Dec 2026 07:17:39 +0000
+Subject: [PATCH] ipa: libipa: camera_sensor_helper: Add IMX371, IMX376 and
+ IMX519
+
+These are the sensors of the OnePlus 6 and 6T. The black level was measured
+on dark frames of all three. The gain model is that of the vendor drivers,
+gain = 1024 / (1024 - code) with the code up to 960. The exposure margins are
+those of the Linux drivers.
+---
+ src/ipa/libipa/camera_sensor_helper.cpp | 48 +++++++++++++++++++++++++
+ 1 file changed, 48 insertions(+)
+
+diff --git a/src/ipa/libipa/camera_sensor_helper.cpp b/src/ipa/libipa/camera_sensor_helper.cpp
+index 608937d4..79ab222b 100644
+--- a/src/ipa/libipa/camera_sensor_helper.cpp
++++ b/src/ipa/libipa/camera_sensor_helper.cpp
+@@ -665,6 +665,38 @@ public:
+ };
+ REGISTER_CAMERA_SENSOR_HELPER("imx355", CameraSensorHelperImx355)
+ 
++class CameraSensorHelperImx371 : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperImx371()
++	{
++		/*
++		 * Measured: 63.6 to 64.7 at 10 bits on dark frames. The gain model is
++		 * the one of the vendor driver.
++		 */
++		blackLevel_ = 4096;
++		gain_ = AnalogueGainLinear{ 0, 1024, -1, 1024 };
++		exposureMargin_ = 10;
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("imx371", CameraSensorHelperImx371)
++
++class CameraSensorHelperImx376 : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperImx376()
++	{
++		/*
++		 * Measured: 63.6 to 64.7 at 10 bits on dark frames. The gain model is
++		 * the one of the vendor driver.
++		 */
++		blackLevel_ = 4096;
++		gain_ = AnalogueGainLinear{ 0, 1024, -1, 1024 };
++		exposureMargin_ = 10;
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("imx376", CameraSensorHelperImx376)
++
+ class CameraSensorHelperImx415 : public CameraSensorHelper
+ {
+ public:
+@@ -706,6 +738,22 @@ public:
+ };
+ REGISTER_CAMERA_SENSOR_HELPER("imx477", CameraSensorHelperImx477)
+ 
++class CameraSensorHelperImx519 : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperImx519()
++	{
++		/*
++		 * Measured: 63.6 to 64.7 at 10 bits on dark frames. The gain model is
++		 * the one of the vendor driver.
++		 */
++		blackLevel_ = 4096;
++		gain_ = AnalogueGainLinear{ 0, 1024, -1, 1024 };
++		exposureMargin_ = 32;
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("imx519", CameraSensorHelperImx519)
++
+ class CameraSensorHelperImx662 : public CameraSensorHelper
+ {
+ public:

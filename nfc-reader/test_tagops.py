@@ -1,4 +1,6 @@
+import json
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock
 import dumps
@@ -135,3 +137,20 @@ class Tests(unittest.TestCase):
         self.assertIn("61 62 63", s.sections[0]["mono"])
         self.assertEqual([entry.args[0][1] for entry in tag.tx.call_args_list],
                          [0x5a, 0x6f, 0xf5, 0xbd, 0xf5])
+
+    def _command(self, cmd):
+        c = object.__new__(tagops.Commands)
+        c.buf = (json.dumps(cmd) + "\n").encode()
+        c.fd = 0
+        return c.receive()
+
+    def test_share_uid(self):
+        now = time.monotonic()
+        cmd = {"op": "share", "kind": "text", "text": "NFC", "time": now,
+               "nfcid1": "7337c94a"}
+        self.assertEqual(self._command(cmd)["nfcid1"], "7337c94a")
+        for bad in ("1234", "zzzzzzzz", "1234567890123456789012"):
+            cmd = {"op": "share", "kind": "text", "text": "NFC", "time": now,
+                   "nfcid1": bad}
+            with self.assertRaises(ValueError):
+                self._command(cmd)

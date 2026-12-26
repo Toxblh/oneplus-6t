@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Barnab=C3=A1s=20P=C5=91cze?=
+ <barnabas.pocze@ideasonboard.com>
+Date: Fri, 23 Oct 2026 20:49:54 +0200
+Subject: [PATCH] ipa: libipa: agc: Better respect frame duration limits
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Only frame durations that are multiples of the line duration are possible,
+and currently it is possible that a smaller frame duration is selected
+even if a frame duration satisfying the requested limits is available.
+
+This is caused by the float -> integer truncation during the calculation. For
+(an unrealistic) example, if the exposure time is 24ms, the min frame duration
+is 33ms, and the line duration is 2ms, then 32ms will be used as the frame
+duration even if e.g. 34 would be allowed by the max frame duration.
+
+So round the result to ensure that if not prevented by the max frame duration
+then a value that satisfies the limits is selected.
+
+Signed-off-by: Barnabás Pőcze <barnabas.pocze@ideasonboard.com>
+Reviewed-by: Jacopo Mondi <jacopo.mondi@ideasonboard.com>
+Reviewed-by: Stefan Klug <stefan.klug@ideasonboard.com>
+---
+ src/ipa/libipa/agc.cpp | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/src/ipa/libipa/agc.cpp b/src/ipa/libipa/agc.cpp
+index 9128aa03..a2a35f3f 100644
+--- a/src/ipa/libipa/agc.cpp
++++ b/src/ipa/libipa/agc.cpp
+@@ -851,7 +851,8 @@ void AgcAlgorithm::processFrameDuration(const agc::Session &session,
+ 	 * the minimum frame duration when we have short exposures.
+ 	 */
+ 	const auto frameLength = std::max<uint32_t>(
+-		frameContext.minFrameDuration / lineDuration,
++		std::min(std::ceil(frameContext.minFrameDuration / lineDuration),
++			 frameContext.maxFrameDuration / lineDuration),
+ 		frameContext.exposure);
+ 
+ 	frameContext.vblank = frameLength - session.sensor.outputSize.height;

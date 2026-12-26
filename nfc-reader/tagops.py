@@ -114,13 +114,20 @@ class Commands:
             cmd = json.loads(line)
             if isinstance(cmd, dict) and cmd.get("op") == "stop":
                 return cmd
-            if (isinstance(cmd, dict) and (cmd.get("op") == "share" or
-                    (cmd.get("op") == "write" and isinstance(cmd.get("uid"), str)
-                     and len(cmd["uid"]) == 14)) and
-                    isinstance(cmd.get("time"), (float, int)) and
-                    abs(time.monotonic() - cmd["time"]) < 8):
-                record(cmd.get("kind"), cmd.get("text"))
-                return cmd
+            if isinstance(cmd, dict) and isinstance(cmd.get("time"), (float, int)) \
+                    and abs(time.monotonic() - cmd["time"]) < 8:
+                if cmd.get("op") == "share":
+                    nfcid1 = cmd.get("nfcid1") or ""
+                    if (not isinstance(nfcid1, str) or
+                            (nfcid1 and (len(nfcid1) not in (8, 14, 20) or
+                                         any(c not in "0123456789abcdefABCDEF" for c in nfcid1)))):
+                        raise ValueError("Неверный UID для эмуляции")
+                    record(cmd.get("kind"), cmd.get("text"))
+                    return cmd
+                if (cmd.get("op") == "write" and isinstance(cmd.get("uid"), str)
+                        and len(cmd["uid"]) == 14):
+                    record(cmd.get("kind"), cmd.get("text"))
+                    return cmd
         except (ValueError, RecursionError, OverflowError):
             pass
         raise ValueError("Недействительный или просроченный запрос")

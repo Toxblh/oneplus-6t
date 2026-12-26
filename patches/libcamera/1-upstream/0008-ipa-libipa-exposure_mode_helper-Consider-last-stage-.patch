@@ -1,0 +1,139 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Barnab=C3=A1s=20P=C5=91cze?=
+ <barnabas.pocze@ideasonboard.com>
+Date: Fri, 16 Oct 2026 14:06:23 +0200
+Subject: [PATCH] ipa: libipa: exposure_mode_helper: Consider last stage as
+ hard-limit
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Currently `splitExposure()` will raise the exposure and analogue gain above
+what is specified in the last stage, if the desired exposure could not be
+reached. This behaviour is different from that of the raspberry pi ipa,
+and also could be surprising to the user / tuning file creator.
+
+So make sure that the exposure time and analogue gain is limited by the
+last stage, in addition to the runtime controlled upper bound.
+
+With this change, at least one stage is required, so assertions are added.
+And the general agc algorithm is adjusted to provide stages for the fallback
+mode.
+
+Note that the `stageGain` initialization has to be adjusted to retrieve the
+quantization gain, so that at the end of the loop
+
+  * stageExposureTime
+  * stageGain
+  * quantGain
+  * quantGain2
+
+are all up to date for the last stage.
+
+Closes: https://gitlab.freedesktop.org/camera/libcamera/-/work_items/362
+Signed-off-by: Barnabás Pőcze <barnabas.pocze@ideasonboard.com>
+Reviewed-by: Jacopo Mondi <jacopo.mondi@ideasonboard.com>
+Reviewed-by: Stefan Klug <stefan.klug@ideasonboard.com>
+---
+ src/ipa/libipa/agc_mean_luminance.cpp   | 11 ++++++++--
+ src/ipa/libipa/exposure_mode_helper.cpp | 27 ++++++++++++-------------
+ 2 files changed, 22 insertions(+), 16 deletions(-)
+
+diff --git a/src/ipa/libipa/agc_mean_luminance.cpp b/src/ipa/libipa/agc_mean_luminance.cpp
+index 50b30d75..0c5ad469 100644
+--- a/src/ipa/libipa/agc_mean_luminance.cpp
++++ b/src/ipa/libipa/agc_mean_luminance.cpp
+@@ -9,6 +9,7 @@
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <limits>
+ #include <optional>
+ 
+ #include <libcamera/base/log.h>
+@@ -494,8 +495,14 @@ AgcMeanLuminance::AgcMeanLuminance(Configuration &&config)
+ 	 * possible before touching gain.
+ 	 */
+ 	if (exposureModeHelpers_.empty())
+-		exposureModeHelpers_.try_emplace(controls::AeExposureModeNormal,
+-						 std::vector<ExposureModeHelper::Stage>{});
++		exposureModeHelpers_.try_emplace(
++			controls::AeExposureModeNormal,
++			std::vector<ExposureModeHelper::Stage>{
++				{
++					.exposureTime = utils::Duration::max(),
++					.gain = std::numeric_limits<double>::max(),
++				},
++			});
+ }
+ 
+ AgcMeanLuminance::~AgcMeanLuminance() = default;
+diff --git a/src/ipa/libipa/exposure_mode_helper.cpp b/src/ipa/libipa/exposure_mode_helper.cpp
+index 4ec31f54..5c424251 100644
+--- a/src/ipa/libipa/exposure_mode_helper.cpp
++++ b/src/ipa/libipa/exposure_mode_helper.cpp
+@@ -84,6 +84,7 @@ ExposureModeHelper::ExposureModeHelper(std::vector<Stage> &&stages)
+ 	: stages_(std::move(stages)), lineDuration_(1us), minExposureTime_(0us),
+ 	  maxExposureTime_(0us), minGain_(0), maxGain_(0), sensorHelper_(nullptr)
+ {
++	ASSERT(!stages_.empty());
+ }
+ 
+ /**
+@@ -203,8 +204,8 @@ double ExposureModeHelper::clampGain(double gain, double *quantizationGain) cons
+  * value.
+  *
+  * If no combination of exposure time and gain limits is found that meets the
+- * required exposure, the helper falls-back to simply maximising the exposure
+- * time first, followed by analogue gain, followed by digital gain.
++ * required exposure, then the exposure and gain of the last stage will be used,
++ * and the digital gain will be increased as necessary.
+  *
+  * During the calculations the gain missed due to quantization is recorded and
+  * returned as quantization gain. The quantization gain is not included in the
+@@ -219,6 +220,7 @@ ExposureModeHelper::splitExposure(utils::Duration exposure) const
+ {
+ 	ASSERT(maxExposureTime_);
+ 	ASSERT(maxGain_);
++	ASSERT(!stages_.empty());
+ 
+ 	utils::Duration exposureTime;
+ 	double gain;
+@@ -240,13 +242,13 @@ ExposureModeHelper::splitExposure(utils::Duration exposure) const
+ 			 exposure / (exposureTime * gain * quantGain) };
+ 	}
+ 
+-	double stageGain = clampGain(1.0);
+-	double lastStageGain = stageGain;
++	utils::Duration stageExposureTime = {};
++	double lastStageGain = clampGain(1.0);
++	double stageGain = {};
+ 
+ 	for (const auto &stage : stages_) {
+-		utils::Duration stageExposureTime = clampExposureTime(stage.exposureTime,
+-								      &quantGain);
+-		stageGain = clampGain(stage.gain);
++		stageExposureTime = clampExposureTime(stage.exposureTime, &quantGain);
++		stageGain = clampGain(stage.gain, &quantGain2);
+ 
+ 		/*
+ 		 * We perform the clamping on both exposure time and gain in
+@@ -280,14 +282,11 @@ ExposureModeHelper::splitExposure(utils::Duration exposure) const
+ 	}
+ 
+ 	/*
+-	 * From here on all we can do is max out the exposure time, followed by
+-	 * the analogue gain. If we still haven't achieved the target we send
+-	 * the rest of the exposure time to digital gain. If we were given no
+-	 * stages to use then the default stageGain of 1.0 is used so that
+-	 * exposure time is maxed before gain is touched at all.
++	 * If no stages could satisfy the desired exposure, then use the last
++	 * stage's exposure time and gain, which is the maximum allowed.
+ 	 */
+-	exposureTime = clampExposureTime(exposure / stageGain, &quantGain);
+-	gain = clampGain(exposure / exposureTime, &quantGain2);
++	exposureTime = stageExposureTime;
++	gain = stageGain;
+ 	quantGain *= quantGain2;
+ 
+ 	return { exposureTime, gain, quantGain,

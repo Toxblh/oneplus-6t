@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Thu, 24 Dec 2026 07:46:01 +0000
+Subject: [PATCH] pipeline: simple: Complete all the requests on stop
+
+Stopping a camera in the middle of the capture often fails with
+
+  FATAL default pipeline_handler.cpp:398 assertion
+  "data->queuedRequests_.empty()" failed in stop()
+
+when the software ISP IPA module runs isolated. IPAProxy::stop() then waits
+for the answer in the event loop, and a frame that arrives meanwhile is
+queued to the software ISP, whose worker thread has ended. SoftwareIsp::stop()
+returns its buffer as cancelled, but the request still waits for metadata,
+which never comes.
+
+Take no more captured frames once the stop has begun, and do not wait for the
+metadata of a frame that has not been processed. The latter also covers a
+failure of the GPU debayering.
+
+On a OnePlus 6T 42 of 50 captures interrupted by a signal ended this way
+before.
+---
+ src/libcamera/pipeline/simple/simple.cpp | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 5500ba2c..89eeb6c7 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -1027,6 +1027,14 @@ void SimpleCameraData::conversionOutputDone(FrameBuffer *buffer)
+ 
+ 	/* Complete the buffer and the request. */
+ 	Request *request = buffer->request();
++
++	/* The IPA module sees no statistics for a frame that was not processed. */
++	if (buffer->metadata().status != FrameMetadata::FrameSuccess) {
++		SimpleFrameInfo *info = frameInfo_.find(request->sequence());
++		if (info)
++			info->metadataRequired = false;
++	}
++
+ 	if (pipe->completeBuffer(request, buffer))
+ 		tryCompleteRequest(request);
+ }
+@@ -1785,6 +1793,13 @@ void SimplePipelineHandler::stopDevice(Camera *camera)
+ 	}
+ 
+ 	if (data->useConversion_) {
++		/*
++		 * Stopping the Software ISP may process events. Make sure that
++		 * no captured frame gets queued to it from there, the requests
++		 * that wait for one are cancelled below.
++		 */
++		video->bufferReady.disconnect(data, &SimpleCameraData::imageBufferReady);
++
+ 		if (data->converter_)
+ 			data->converter_->stop();
+ 		else if (data->swIsp_)

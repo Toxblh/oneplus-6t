@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Barnab=C3=A1s=20P=C5=91cze?=
+ <barnabas.pocze@ideasonboard.com>
+Date: Fri, 16 Oct 2026 13:09:18 +0200
+Subject: [PATCH] ipa: libipa: exposure_mode_helper: Remove limit getters
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+These getters have not been used since their introduction, so remove
+them for now. They can be easily restored if needed.
+
+Signed-off-by: Barnabás Pőcze <barnabas.pocze@ideasonboard.com>
+Reviewed-by: Jacopo Mondi <jacopo.mondi@ideasonboard.com>
+Reviewed-by: Kieran Bingham <kieran.bingham@ideasonboard.com>
+---
+ src/ipa/libipa/exposure_mode_helper.cpp | 25 -------------------------
+ src/ipa/libipa/exposure_mode_helper.h   |  5 -----
+ 2 files changed, 30 deletions(-)
+
+diff --git a/src/ipa/libipa/exposure_mode_helper.cpp b/src/ipa/libipa/exposure_mode_helper.cpp
+index 059792af..4ec31f54 100644
+--- a/src/ipa/libipa/exposure_mode_helper.cpp
++++ b/src/ipa/libipa/exposure_mode_helper.cpp
+@@ -294,31 +294,6 @@ ExposureModeHelper::splitExposure(utils::Duration exposure) const
+ 		 exposure / (exposureTime * gain * quantGain) };
+ }
+ 
+-/**
+- * \fn ExposureModeHelper::minExposureTime()
+- * \brief Retrieve the configured minimum exposure time limit set through
+- * setLimits()
+- * \return The minExposureTime_ value
+- */
+-
+-/**
+- * \fn ExposureModeHelper::maxExposureTime()
+- * \brief Retrieve the configured maximum exposure time set through setLimits()
+- * \return The maxExposureTime_ value
+- */
+-
+-/**
+- * \fn ExposureModeHelper::minGain()
+- * \brief Retrieve the configured minimum gain set through setLimits()
+- * \return The minGain_ value
+- */
+-
+-/**
+- * \fn ExposureModeHelper::maxGain()
+- * \brief Retrieve the configured maximum gain set through setLimits()
+- * \return The maxGain_ value
+- */
+-
+ } /* namespace ipa */
+ 
+ } /* namespace libcamera */
+diff --git a/src/ipa/libipa/exposure_mode_helper.h b/src/ipa/libipa/exposure_mode_helper.h
+index 1a77bf4d..d33a0fd8 100644
+--- a/src/ipa/libipa/exposure_mode_helper.h
++++ b/src/ipa/libipa/exposure_mode_helper.h
+@@ -40,11 +40,6 @@ public:
+ 
+ 	[[nodiscard]] Result splitExposure(utils::Duration exposure) const;
+ 
+-	utils::Duration minExposureTime() const { return minExposureTime_; }
+-	utils::Duration maxExposureTime() const { return maxExposureTime_; }
+-	double minGain() const { return minGain_; }
+-	double maxGain() const { return maxGain_; }
+-
+ private:
+ 	utils::Duration clampExposureTime(utils::Duration exposureTime,
+ 					  double *quantizationGain = nullptr) const;

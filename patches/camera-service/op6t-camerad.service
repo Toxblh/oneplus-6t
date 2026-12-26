@@ -1,0 +1,12 @@
+[Unit]
+Description=Камера+ для всех программ: узлы PipeWire на движке camera-ppp
+After=pipewire.service wireplumber.service
+BindsTo=pipewire.service
+
+[Service]
+ExecStart=%h/.local/bin/op6t-camerad
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=pipewire.service

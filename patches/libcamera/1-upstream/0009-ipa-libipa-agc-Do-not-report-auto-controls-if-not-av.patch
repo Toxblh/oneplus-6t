@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Barnab=C3=A1s=20P=C5=91cze?=
+ <barnabas.pocze@ideasonboard.com>
+Date: Thu, 22 Oct 2026 12:48:20 +0200
+Subject: [PATCH] ipa: libipa: agc: Do not report auto controls if not
+ available
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+If the auto mode is disabled for the session, do not report controls
+in metadata that are related to controlling the auto algorithm.
+
+Signed-off-by: Barnabás Pőcze <barnabas.pocze@ideasonboard.com>
+Reviewed-by: Jacopo Mondi <jacopo.mondi@ideasonboard.com>
+Reviewed-by: Kieran Bingham <kieran.bingham@ideasonboard.com>
+Reviewed-by: Stefan Klug <stefan.klug@ideasonboard.com>
+---
+ src/ipa/libipa/agc.cpp | 8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/src/ipa/libipa/agc.cpp b/src/ipa/libipa/agc.cpp
+index 0d7822ab..71721c8f 100644
+--- a/src/ipa/libipa/agc.cpp
++++ b/src/ipa/libipa/agc.cpp
+@@ -877,9 +877,11 @@ void AgcAlgorithm::fillMetadata(const agc::Session &session,
+ 						 ? controls::AnalogueGainModeAuto
+ 						 : controls::AnalogueGainModeManual);
+ 
+-	metadata.set(controls::AeExposureMode, frameContext.exposureMode);
+-	metadata.set(controls::AeConstraintMode, frameContext.constraintMode);
+-	metadata.set(controls::ExposureValue, frameContext.exposureValue);
++	if (session.autoAllowed) {
++		metadata.set(controls::AeExposureMode, frameContext.exposureMode);
++		metadata.set(controls::AeConstraintMode, frameContext.constraintMode);
++		metadata.set(controls::ExposureValue, frameContext.exposureValue);
++	}
+ }
+ 
+ } /* namespace ipa */

@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Thu, 24 Dec 2026 07:16:32 +0000
+Subject: [PATCH] pipeline: simple: Power the lens only while the camera runs
+
+Open the lens subdev when the camera starts and close it when the camera
+stops. Lens drivers power the actuator for as long as their subdev is open,
+so with a long-lived camera manager, such as the WirePlumber libcamera
+monitor, the lens would otherwise stay powered permanently.
+
+On the OnePlus 6T both LC898217XC actuators were runtime active all the time
+the session was up. With this change they are only while a camera streams.
+---
+ src/libcamera/pipeline/simple/simple.cpp | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index ceaf0a88..a724031d 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -1721,6 +1721,15 @@ int SimplePipelineHandler::start(Camera *camera, [[maybe_unused]] const ControlL
+ 
+ 	video->bufferReady.connect(data, &SimpleCameraData::imageBufferReady);
+ 
++	/* Power the lens, if any, for the duration of the capture session. */
++	if (CameraLens *lens = data->sensor_->focusLens(); lens) {
++		ret = lens->open();
++		if (ret) {
++			stop(camera);
++			return ret;
++		}
++	}
++
+ 	data->delayedCtrls_->reset();
+ 	if (frameStartEmitter) {
+ 		ret = frameStartEmitter->setFrameStartEnabled(true);
+@@ -1784,6 +1793,9 @@ void SimplePipelineHandler::stopDevice(Camera *camera)
+ 
+ 	video->bufferReady.disconnect(data, &SimpleCameraData::imageBufferReady);
+ 
++	if (CameraLens *lens = data->sensor_->focusLens(); lens)
++		lens->close();
++
+ 	data->frameInfo_.clear();
+ 	data->clearIncompleteRequests();
+ 	data->conversionBuffers_.clear();

@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kieran Bingham <kieran.bingham@ideasonboard.com>
+Date: Tue, 17 Nov 2026 14:55:23 +0000
+Subject: [PATCH] ipa: softisp: Remove unused lsc state variable
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The ActiveState lsc variable was duplicated in commit 18b1542f5540
+("ipa: simple: Add LSC algorithm").
+
+Remove it.
+
+Signed-off-by: Kieran Bingham <kieran.bingham@ideasonboard.com>
+Reviewed-by: Barnabás Pőcze <barnabas.pocze@ideasonboard.com>
+Signed-off-by: Kieran Bingham <kieran.bingham@ideasonboard.com>
+---
+ src/ipa/softisp/ipa_context.h | 1 -
+ 1 file changed, 1 deletion(-)
+
+diff --git a/src/ipa/softisp/ipa_context.h b/src/ipa/softisp/ipa_context.h
+index 1c5db17e..62d1ae84 100644
+--- a/src/ipa/softisp/ipa_context.h
++++ b/src/ipa/softisp/ipa_context.h
+@@ -91,7 +91,6 @@ struct IPAContext {
+ 	ControlInfoMap::Map ctrlMap;
+ 	bool ccmEnabled = false;
+ 	bool lscEnabled = false;
+-	ipa::lsc::ActiveState lsc;
+ };
+ 
+ } /* namespace ipa::softisp */

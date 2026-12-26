@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Barnab=C3=A1s=20P=C5=91cze?=
+ <barnabas.pocze@ideasonboard.com>
+Date: Wed, 11 Nov 2026 12:07:23 +0100
+Subject: [PATCH] ipa: libipa: agc: Calculate vblank for correct exposure time
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Adjust `processFrameDuration()` to calculate the vblank and frame duration
+based on the exposure time of the frame. This ensures that the gain, exposure
+time, and vblank in a frame context are all in sync.
+
+Note, that since `process()` runs after a frame has completed, this happens
+too late. The vblank should be finalized in `prepare()` at the latest.
+But addressing that has been postponed to a later time.
+
+Signed-off-by: Barnabás Pőcze <barnabas.pocze@ideasonboard.com>
+Reviewed-by: Stefan Klug <stefan.klug@ideasonboard.com>
+---
+ src/ipa/libipa/agc.cpp | 27 +++++++++++++--------------
+ src/ipa/libipa/agc.h   |  3 +--
+ 2 files changed, 14 insertions(+), 16 deletions(-)
+
+diff --git a/src/ipa/libipa/agc.cpp b/src/ipa/libipa/agc.cpp
+index 095d5c8c..9128aa03 100644
+--- a/src/ipa/libipa/agc.cpp
++++ b/src/ipa/libipa/agc.cpp
+@@ -725,7 +725,7 @@ void AgcAlgorithm::process(const agc::Session &session, agc::ActiveState &state,
+ 			   ControlList &metadata)
+ {
+ 	if (!params) {
+-		processFrameDuration(session, frameContext, frameContext.minFrameDuration);
++		processFrameDuration(session, frameContext);
+ 		fillMetadata(session, frameContext, metadata);
+ 		return;
+ 	}
+@@ -829,12 +829,7 @@ void AgcAlgorithm::process(const agc::Session &session, agc::ActiveState &state,
+ 		<< "quantization-gain: " << state.automatic.quantizationGain << ", "
+ 		<< "digital-gain: " << state.automatic.digitalGain;
+ 
+-	/*
+-	 * Expand the target frame duration so that we do not run faster than
+-	 * the minimum frame duration when we have short exposures.
+-	 */
+-	processFrameDuration(session, frameContext,
+-			     std::max(frameContext.minFrameDuration, newExposureTime));
++	processFrameDuration(session, frameContext);
+ 
+ 	fillMetadata(session, frameContext, metadata);
+ }
+@@ -843,22 +838,26 @@ void AgcAlgorithm::process(const agc::Session &session, agc::ActiveState &state,
+  * \brief Process frame duration and compute vblank
+  * \param[in] session The session parameters
+  * \param[in] frameContext The current frame context
+- * \param[in] frameDuration The target frame duration
+  *
+  * Compute and populate vblank from the target frame duration.
+  */
+ void AgcAlgorithm::processFrameDuration(const agc::Session &session,
+-					agc::FrameContext &frameContext,
+-					utils::Duration frameDuration)
++					agc::FrameContext &frameContext)
+ {
+ 	const utils::Duration &lineDuration = session.lineDuration;
+ 
+-	frameContext.vblank =
+-		(frameDuration / lineDuration) - session.sensor.outputSize.height;
++	/*
++	 * Expand the target frame duration so that we do not run faster than
++	 * the minimum frame duration when we have short exposures.
++	 */
++	const auto frameLength = std::max<uint32_t>(
++		frameContext.minFrameDuration / lineDuration,
++		frameContext.exposure);
++
++	frameContext.vblank = frameLength - session.sensor.outputSize.height;
+ 
+ 	/* Update frame duration accounting for line length quantization. */
+-	frameContext.frameDuration =
+-		(session.sensor.outputSize.height + frameContext.vblank) * lineDuration;
++	frameContext.frameDuration = frameLength * lineDuration;
+ }
+ 
+ void AgcAlgorithm::fillMetadata(const agc::Session &session,
+diff --git a/src/ipa/libipa/agc.h b/src/ipa/libipa/agc.h
+index a5700d26..21b10026 100644
+--- a/src/ipa/libipa/agc.h
++++ b/src/ipa/libipa/agc.h
+@@ -154,8 +154,7 @@ public:
+ 
+ private:
+ 	void processFrameDuration(const agc::Session &session,
+-				  agc::FrameContext &frameContext,
+-				  utils::Duration frameDuration);
++				  agc::FrameContext &frameContext);
+ 	void fillMetadata(const agc::Session &session,
+ 			  const agc::FrameContext &frameContext,
+ 			  ControlList &metadata);

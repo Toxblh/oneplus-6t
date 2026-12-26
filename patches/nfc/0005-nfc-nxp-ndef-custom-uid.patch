@@ -1,0 +1,109 @@
+From: OnePlus 6T bring-up <nfc@localhost>
+Subject: [PATCH] nfc: allow a custom NFCID1 for experimental listen-mode NDEF
+
+Add a write-only sysfs attribute ndef_uid on the NXP NCI device. It accepts
+4, 7 or 10 bytes as hex digits (8, 14 or 20 characters), or "-" to clear.
+When the experimental NDEF Type 4 listener starts, set LA_NFCID1 (0x33)
+before RF discovery if a UID is configured. This lets the phone present an
+ISO-DEP NFC-A tag with a chosen UID; it does not emulate MIFARE Classic.
+
+Requires the preceding TAG-CMD and NDEF listen patches and matching NCI
+modules. Tested on OnePlus 6T PN553 with 4- and 7-byte UIDs; no RF test with
+a reader yet. Rebuild NCI modules and reboot to load.
+
+diff --git a/drivers/nfc/nxp-nci/core.c b/drivers/nfc/nxp-nci/core.c
+--- a/drivers/nfc/nxp-nci/core.c
++++ b/drivers/nfc/nxp-nci/core.c
+@@ -177,6 +177,32 @@
+ }
+ static DEVICE_ATTR_WO(ndef_message);
+ 
++/* Write a hex NFCID1 (4, 7 or 10 bytes), or "-" to use controller default. */
++static ssize_t ndef_uid_store(struct device *dev,
++			      struct device_attribute *attr,
++			      const char *buf, size_t count)
++{
++	struct nci_dev *ndev = nfc_get_drvdata(to_nfc_dev(dev));
++	size_t len = count / 2;
++	int rc = 0;
++
++	mutex_lock(&ndev->ndef_lock);
++	memset(ndev->ndef_nfcid1, 0, sizeof(ndev->ndef_nfcid1));
++	ndev->ndef_nfcid1_len = 0;
++	if (count == 1 && buf[0] == '-')
++		goto out;
++	if ((len != 4 && len != 7 && len != 10) || count % 2 ||
++	    hex2bin(ndev->ndef_nfcid1, buf, len)) {
++		rc = -EINVAL;
++		goto out;
++	}
++	ndev->ndef_nfcid1_len = len;
++out:
++	mutex_unlock(&ndev->ndef_lock);
++	return rc ? rc : count;
++}
++static DEVICE_ATTR_WO(ndef_uid);
++
+ static const struct nci_ops nxp_nci_ops = {
+ 	.nxp_tag_cmd = true,
+ 	.open = nxp_nci_open,
+@@ -237,6 +263,10 @@
+ 			       &dev_attr_ndef_message))
+ 		dev_warn(pdev, "cannot expose NDEF sharing\n");
+ 
++	if (device_create_file(&info->ndev->nfc_dev->dev,
++			       &dev_attr_ndef_uid))
++		dev_warn(pdev, "cannot expose NDEF UID\n");
++
+ 	*ndev = info->ndev;
+ 	return r;
+ }
+@@ -250,6 +280,7 @@
+ 		nxp_nci_fw_work_complete(info, -ESHUTDOWN);
+ 	cancel_work_sync(&info->fw_info.work);
+ 	device_remove_file(&ndev->nfc_dev->dev, &dev_attr_ndef_message);
++	device_remove_file(&ndev->nfc_dev->dev, &dev_attr_ndef_uid);
+ 	device_remove_file(&ndev->nfc_dev->dev, &dev_attr_tag_cmd_active);
+ 
+ 	/*
+diff --git a/include/net/nfc/nci.h b/include/net/nfc/nci.h
+--- a/include/net/nfc/nci.h
++++ b/include/net/nfc/nci.h
+@@ -123,6 +123,7 @@
+ #define NCI_PN_ATR_REQ_GEN_BYTES				0x29
+ #define NCI_LN_ATR_RES_GEN_BYTES				0x61
+ #define NCI_LA_SEL_INFO						0x32
++#define NCI_LA_NFCID1						0x33
+ #define NCI_LF_PROTOCOL_TYPE					0x50
+ #define NCI_LF_CON_BITR_F					0x54
+ 
+diff --git a/include/net/nfc/nci_core.h b/include/net/nfc/nci_core.h
+--- a/include/net/nfc/nci_core.h
++++ b/include/net/nfc/nci_core.h
+@@ -245,6 +245,8 @@
+ 	u8			ndef_file[1024];
+ 	u8			ndef_selected;
+ 	bool			ndef_active;
++	u8			ndef_nfcid1[10];
++	u8			ndef_nfcid1_len;
+ 	bool			mfc_target[NCI_MAX_DISCOVERED_TARGETS];
+ 
+ 	struct nfc_target	targets[NCI_MAX_DISCOVERED_TARGETS];
+diff --git a/net/nfc/nci/core.c b/net/nfc/nci/core.c
+--- a/net/nfc/nci/core.c
++++ b/net/nfc/nci/core.c
+@@ -892,6 +892,13 @@
+ 		rc = nci_set_config(ndev, NCI_LA_SEL_INFO, 1, &sel);
+ 		if (rc)
+ 			return rc;
++		if (ndev->ndef_nfcid1_len) {
++			rc = nci_set_config(ndev, NCI_LA_NFCID1,
++					    ndev->ndef_nfcid1_len,
++					    ndev->ndef_nfcid1);
++			if (rc)
++				pr_warn("cannot set listen NFCID1: %d\n", rc);
++		}
+ 	}
+ 
+ 	param.im_protocols = im_protocols;
+

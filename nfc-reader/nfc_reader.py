@@ -42,6 +42,10 @@ class Window(Adw.ApplicationWindow):
                                       tooltip_text="Сохранить результат")
         self.save_button.connect("clicked", self.save_dump)
         self.header.pack_end(self.save_button)
+        self.emulate_button = Gtk.Button(icon_name="media-playback-start-symbolic", sensitive=False,
+                                         tooltip_text="Эмулировать NDEF")
+        self.emulate_button.connect("clicked", self.emulate)
+        self.header.pack_end(self.emulate_button)
         opener = Gtk.Button(icon_name="document-open-symbolic", tooltip_text="Открыть дамп")
         opener.connect("clicked", self.open_dump)
         self.header.pack_start(opener)
@@ -58,6 +62,7 @@ class Window(Adw.ApplicationWindow):
         self.menu.set_child(actions)
         self.header.pack_end(Gtk.MenuButton(icon_name="open-menu-symbolic", popover=self.menu))
         for label, callback in (("Библиотека", self.library), ("Экспорт .nfc", self.export),
+                                ("Эмулировать", self.emulate),
                                 ("Записать NDEF", self.write_dialog),
                                 ("Эмуляция NDEF", lambda: self.write_dialog(True))):
             button = Gtk.Button(label=label)
@@ -128,6 +133,32 @@ class Window(Adw.ApplicationWindow):
         dialog.set_child(view)
         dialog.present(self)
 
+    def ndef_for_emulation(self):
+        for sec in self.sections or []:
+            if sec["title"].startswith("NDEF") and sec.get("rows"):
+                for key, value in sec["rows"]:
+                    if key == "URI" or key.startswith("Текст"):
+                        return key, value
+        return None
+
+    def uid_for_emulation(self):
+        for sec in self.sections or []:
+            if sec["title"] == "Метка":
+                uid = dict(sec.get("rows", [])).get("UID", "").replace(" ", "").lower()
+                if (len(uid) in (8, 14, 20) and
+                        all(c in "0123456789abcdef" for c in uid)):
+                    return uid
+        return ""
+
+    def emulate(self, *_):
+        if not self.sections:
+            self.toast("Сначала прочитайте карту или откройте сохранённый дамп")
+            return
+        if not self.ndef_for_emulation() and not self.uid_for_emulation():
+            self.toast("В этом дампе нет UID или NDEF для эмуляции")
+            return
+        self.write_dialog(True)
+
     def stop_share(self, *_):
         try:
             self.conn.get_output_stream().write_all(b'{"op":"stop"}\n', None)
@@ -153,14 +184,22 @@ class Window(Adw.ApplicationWindow):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         kind = Gtk.DropDown.new_from_strings(["Текст", "Ссылка HTTP/HTTPS"])
         entry = Gtk.Entry(placeholder_text="Новое содержимое")
+        has_ndef = False
         for sec in self.sections or []:
             if sec["title"].startswith("NDEF") and sec.get("rows"):
                 key, value = sec["rows"][0]
                 if key == "URI" or key.startswith("Текст"):
                     kind.set_selected(int(key == "URI"))
                     entry.set_text(value)
+                    has_ndef = True
         box.append(kind)
         box.append(entry)
+        uid_entry = None
+        if share:
+            uid_entry = Gtk.Entry(placeholder_text="UID для эмуляции: 8, 14 или 20 hex-цифр (пусто — UID контроллера)",
+                                  max_length=20)
+            uid_entry.set_text(self.uid_for_emulation())
+            box.append(uid_entry)
 
         def send():
             import tagops
@@ -170,8 +209,17 @@ class Window(Adw.ApplicationWindow):
                     raise ValueError("Нет связи с NFC")
                 if not share and (not self.latest or self.latest["uid"] != uid):
                     raise ValueError("Верните исходную метку")
-                tagops.record(name, entry.get_text())
-                msg = dict(op="share" if share else "write", uid=uid, kind=name, text=entry.get_text(), time=time.monotonic())
+                text = entry.get_text()
+                if share and not text.strip():
+                    text = "NFC"
+                nfcid1 = uid_entry.get_text().strip().lower() if uid_entry else ""
+                if nfcid1 and (len(nfcid1) not in (8, 14, 20) or
+                               any(c not in "0123456789abcdef" for c in nfcid1)):
+                    raise ValueError("UID: нужно 8, 14 или 20 hex-цифр")
+                tagops.record(name, text)
+                msg = dict(op="share" if share else "write", uid=uid, kind=name, text=text, time=time.monotonic())
+                if share:
+                    msg["nfcid1"] = nfcid1
                 self.conn.get_output_stream().write_all((json.dumps(msg, ensure_ascii=False) + "\n").encode(), None)
                 self.busy = True
                 self.toast("Запуск эмуляции…" if share else "Идёт запись, удерживайте метку")
@@ -179,8 +227,13 @@ class Window(Adw.ApplicationWindow):
                 self.toast(str(e))
 
         if share:
-            self.prompt("Эмуляция NDEF", "Любой считыватель рядом сможет прочитать это сообщение "
-                        "в течение минуты. UID карты не передаётся.", box, "Начать", send)
+            body = ("Эмуляция NDEF Type 4 (ISO-DEP) на 60 секунд. "
+                    "UID можно задать как NFCID1; это не MIFARE Classic.")
+            if not has_ndef:
+                body = ("Эмуляция UID через NDEF Type 4 (ISO-DEP) на 60 секунд. "
+                        "Сработает, только если считыватель смотрит лишь UID; "
+                        "MIFARE Classic/Troika не эмулируется.")
+            self.prompt("Эмуляция UID / NDEF", body, box, "Начать", send)
             return
         self.prompt("Заменить содержимое?", f"{model} · {uid.upper()}\nВсе записи NDEF будут заменены. "
                     "Удерживайте метку до подтверждения.", box, "Перезаписать", send, True)
@@ -258,6 +311,7 @@ class Window(Adw.ApplicationWindow):
         if self.offline:
             return
         self.save_button.set_sensitive(False)
+        self.emulate_button.set_sensitive(False)
         self.status.set_icon_name(icon)
         self.status.set_title(title)
         self.status.set_description(desc)
@@ -296,6 +350,7 @@ class Window(Adw.ApplicationWindow):
     def show_tag(self, sections):
         self.sections = sections
         self.save_button.set_sensitive(True)
+        self.emulate_button.set_sensitive(True)
         while (c := self.box.get_first_child()):
             self.box.remove(c)
         for sec in sections:

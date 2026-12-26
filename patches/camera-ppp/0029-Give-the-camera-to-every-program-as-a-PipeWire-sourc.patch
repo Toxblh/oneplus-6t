@@ -1,0 +1,296 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Thu, 24 Dec 2026 08:00:00 +0000
+Subject: [PATCH] Give the camera to every program as a PipeWire source
+
+op6t-camerad, a program without a window, puts three cameras next to those
+of libcamera. A camera is on only while somebody reads it. A busy one shows
+a notice instead of the picture and is asked again every second.
+
+The engine locks the media device, so that two programs refuse each other
+at once, and gives the links of the media graph back as it found them:
+libcamera remembers them and took the first camera for busy otherwise.
+---
+ meson.build          |   5 ++
+ src/camera-private.h |   4 +-
+ src/camera.c         |  29 +++++++++-
+ src/service.c        | 156 +++++++++++++++++++++++++++++++++++++++++++++++++++
+ src/video.c          |   4 +-
+ 5 files changed, 191 insertions(+), 7 deletions(-)
+
+diff --git a/meson.build b/meson.build
+index ac0ccc3..7482312 100644
+--- a/meson.build
++++ b/meson.build
+@@ -15,6 +15,11 @@ executable('camera-ppp', 'src/main.vala', 'src/window.vala', 'src/viewfinder.val
+   dependencies: [declare_dependency(link_with: engine),
+     dependency('gtk4', version: '>= 4.12'), dependency('libadwaita-1', version: '>= 1.4'), dependency('gdk-pixbuf-2.0'),
+     cc.find_library('m')], install: true)
++# the same cameras for every other program, where there is PipeWire (OnePlus 6T)
++pipewire = dependency('libpipewire-0.3', required: false)
++if pipewire.found()
++  executable('op6t-camerad', 'src/service.c', c_args: fast, dependencies: [pipewire, dependency('gio-unix-2.0'), dependency('epoxy'), dependency('cairo'), cc.find_library('m')], link_with: engine, install: true)
++endif
+ configure_file(input: 'data/ru.toxblh.CameraPPP.desktop', output: 'ru.toxblh.CameraPPP.desktop', configuration: {'bindir': get_option('prefix') / get_option('bindir')},
+   install: true, install_dir: get_option('datadir') / 'applications')
+ install_data('data/ru.toxblh.CameraPPP.svg', install_dir: get_option('datadir') / 'icons/hicolor/scalable/apps')
+diff --git a/src/camera-private.h b/src/camera-private.h
+index 0bb7a31..d7ff644 100644
+--- a/src/camera-private.h
++++ b/src/camera-private.h
+@@ -66,7 +66,7 @@ struct _PppCamera {
+ 	Ipe *ipe; int from; /* films: the picture is this one of the IPE's, 0: the ISP's own; see ipe.c */
+ 	guint16 *quarter; /* films: sums of four greens, a quarter of the picture, made while unpacking */
+ 	const Film *film; gboolean native; int turn; /* EXIF turn put into the picture itself, native only */  /* CAMSS: the RAW pipeline showing and filming 16:9; the picture as the sensor lies, for the encoder */
+-	const Model *m; int w, h; gboolean video, plain; /* the sensor's pixel filter is off */ Video *v; int pfd;
++	int claim; GArray *links; /* CAMSS: the media device, locked against other programs while the camera is on, and its links as they were */ const Model *m; int w, h; gboolean video, plain; /* the sensor's pixel filter is off */ Video *v; int pfd;
+ 	int vfd, sfd, lfd, stride; double line_us;
+ 	int rw, rh, rstride, bin, bx, by, amax, dig0; /* CAMSS: sensor mode, packed stride, 2x2 binning in software and the crop after it, analogue gain limit, digital gain found */ Buf b[NBUF]; int nb;
+ 	GThread *thread; GMutex lock; gint quit;
+@@ -97,7 +97,7 @@ float ppp_slide(const guint16 *a, const guint16 *b, int n, int range, int *sure)
+ void ppp_lens(PppCamera *c, int pos);
+ guint ppp_program_gl(const char *vs, const char *fs, GError **error);
+ extern const char *PPP_VS;
+-extern const char *PPP_CELLS, *PPP_DEVELOP;
++extern const char *PPP_CELLS, *PPP_DEVELOP, *PPP_TO_YUV;
+ extern const char *PPP_RAW;   /* GLSL: P(x,y), a sample of the driver's packed buffer */
+ void ppp_film_new(PppCamera *c); void ppp_film_push(PppCamera *c, int id, gint64 t, float mean, gboolean between); void ppp_film_path(PppCamera *c); gboolean ppp_film_step(const PppCamera *c, float d[2]); void ppp_film_view(PppCamera *c, View *w); void ppp_film_crop(PppCamera *c);
+ gboolean ppp_import(PppCamera *c, int i, GError **error); void ppp_look(PppCamera *c, const float m[9]); char *ppp_raw_defines(const PppCamera *c); void ppp_lens_texture(PppCamera *c); void ppp_mapping(const PppCamera *c, float z, float ox, float oy, float m[6]);
+diff --git a/src/camera.c b/src/camera.c
+index 1213835..433d444 100644
+--- a/src/camera.c
++++ b/src/camera.c
+@@ -952,15 +952,38 @@ char *ppp_camera_describe(PppCamera *c)
+ {
+ 	if (!c->said || g_mutex_trylock(&c->lock)) { gboolean first = !c->said; g_free(c->said); if (first) g_mutex_lock(&c->lock); c->said = g_strdup_printf("%.0f к/с  1/%.0f  ISO %.0f  фокус %d  рука %.1f", c->fps, 1e6 / MAX(c->us, 1), c->gain * 100, c->fpos, c->speed * 10); g_mutex_unlock(&c->lock); } return g_strdup(c->said);
+ }
++/* the links of the media device that can be switched */
++static GArray *links_now(int m)
++{
++	GArray *a = g_array_new(FALSE, FALSE, sizeof(struct media_link_desc)); struct media_entity_desc e[128]; const int n = enumerate(m, e, 128);
++	for (int i = 0; i < n; i++) { g_autofree struct media_pad_desc *p = g_new0(struct media_pad_desc, e[i].pads + 1); g_autofree struct media_link_desc *l = g_new0(struct media_link_desc, e[i].links + 1); struct media_links_enum q = { .entity = e[i].id, .pads = p, .links = l }; if (!ioctl(m, MEDIA_IOC_ENUM_LINKS, &q)) for (int k = 0; k < e[i].links; k++) if (!(l[k].flags & MEDIA_LNK_FL_IMMUTABLE)) g_array_append_val(a, l[k]); }
++	return a;
++}
++/* libcamera lives on in the session manager and remembers the links as it left them: found otherwise, its next camera is refused as busy */
++static void links_back(int m, GArray *was)
++{
++	GArray *now = links_now(m); for (int on = 0; on < 2; on++) for (guint i = 0; i < MIN(now->len, was->len); i++) { struct media_link_desc *l = &g_array_index(was, struct media_link_desc, i); if (((l->flags ^ g_array_index(now, struct media_link_desc, i).flags) & MEDIA_LNK_FL_ENABLED) && !(l->flags & MEDIA_LNK_FL_ENABLED) == !on) ioctl(m, MEDIA_IOC_SETUP_LINK, l); } g_array_unref(now);
++}
++/* Setting the pipeline up under a running one spoils its exposure and formats before the driver says EBUSY, so ask first: whoever streams
++ * holds buffers of a video node, and libcamera takes a lock on the media device while a camera is its own. This one takes the same. */
++static gboolean claim(PppCamera *c, GError **error)
++{
++	for (int i = 0; i < 16 && c->claim < 0; i++) { g_autofree char *p = g_strdup_printf("/dev/media%d", i); const int m = open(p, O_RDWR | O_CLOEXEC); struct media_device_info d = { 0 }; if (m < 0) continue; if (!ioctl(m, MEDIA_IOC_DEVICE_INFO, &d) && !strcmp(d.driver, "qcom-camss")) c->claim = m; else close(m); }
++	struct flock l = { .l_type = F_WRLCK, .l_whence = SEEK_SET }; if (c->claim >= 0 && fcntl(c->claim, F_OFD_SETLK, &l) && (errno == EAGAIN || errno == EACCES)) { errno = EBUSY; FAIL("Камера занята другим приложением"); }
++	for (int i = 0; i < 40; i++) {
++		g_autofree char *n = g_strdup_printf("/sys/class/video4linux/video%d/name", i), *p = g_strdup_printf("/dev/video%d", i), *name = NULL; if (!g_file_get_contents(n, &name, NULL, NULL) || !g_str_has_prefix(name, "msm_vfe")) continue;
++		const int v = open(p, O_RDWR | O_CLOEXEC | O_NONBLOCK); struct v4l2_format f = { .type = CAPTURE }; const gboolean busy = v >= 0 && !ioctl(v, VIDIOC_G_FMT, &f) && ioctl(v, VIDIOC_S_FMT, &f) && errno == EBUSY; if (v >= 0) close(v); if (busy) { errno = EBUSY; FAIL("Камера занята другим приложением"); } }
++	if (c->claim >= 0) c->links = links_now(c->claim); return TRUE;
++}
+ static int last_focus = 240;
+ PppCamera *ppp_camera_new(int which, gboolean video, GError **error)
+ {
+ 	const gboolean film = is_op6t() && video; if (film) video = FALSE; /* no ISP there: films are made from RAW on the GPU */
+ 	PppCamera *c = g_new0(PppCamera, 1); if (film) { static Film f; f = FILMS[which ? 0 : film_kind]; if (which) f.m = OP6T[CLAMP(which, 0, 2)]; c->film = &f; } c->m = film ? &c->film->m : is_op6t() ? &OP6T[CLAMP(which, 0, 2)] : &MODELS[which ? 1 : 0]; c->video = video;
+ 	if (video && g_getenv("PPP_ISP_FULL")) { static Model full; full = *c->m; full.vw = full.w; full.vh = full.h; full.sw = full.w & ~63; full.sh = full.h; c->m = &full; } /* experiment */
+-	 if (!film || which) defects_load(c->m); c->steadiness = 1; c->vfd = c->sfd = c->lfd = c->pfd = c->ifd = c->phfd = -1; for (int i = 0; i < NBUF; i++) c->b[i].fd = -1;
++	 if (!film || which) defects_load(c->m); c->steadiness = 1; c->vfd = c->sfd = c->lfd = c->pfd = c->ifd = c->phfd = c->claim = -1; for (int i = 0; i < NBUF; i++) c->b[i].fd = -1;
+ 	g_mutex_init(&c->lock); g_mutex_init(&c->vlock); c->progress = -1; c->rg = .78f; c->bg = .4f; c->white = .5f; c->roix = c->roiy = .5f; c->rot = 1; c->zoom = 1;
+-	if (!ppp_setup(c, error)) { ppp_camera_free(c); return NULL; }
++	if ((c->m->camss && !claim(c, error)) || !ppp_setup(c, error)) { ppp_camera_free(c); return NULL; }
+ 	struct v4l2_ext_control x = { .id = V4L2_CID_PIXEL_RATE }; struct v4l2_ext_controls xs = { .which = V4L2_CTRL_WHICH_CUR_VAL, .count = 1, .controls = &x };
+ 	c->line_us = !ioctl(c->sfd, VIDIOC_G_EXT_CTRLS, &xs) && x.value64 ? (c->rw + ppp_get_ctrl(c->sfd, V4L2_CID_HBLANK)) * 1e6 / x.value64 : 10.519;
+ 	/* The front sensor smears lone pixels together, at high gain nearly all. Photos do better without; video keeps it, the ISP has nothing as good. */
+@@ -981,5 +1004,5 @@ void ppp_camera_free(PppCamera *c)
+ 	if (c->plain) ppp_set_ctrl(c->sfd, PPP_PIXEL_FILTER, 1);
+ 	if (c->sfd >= 0) ppp_set_ctrl(c->sfd, V4L2_CID_DIGITAL_GAIN, c->m->camss ? c->dig0 : PPP_DIGITAL(c)); /* what other programs expect */
+ 	if (c->vfd >= 0) close(c->vfd); if (c->sfd >= 0) close(c->sfd); if (c->lfd >= 0) close(c->lfd); if (c->pfd >= 0) close(c->pfd);
+-	g_free(c->quarter); g_free(c->failure); g_mutex_clear(&c->lock); g_mutex_clear(&c->vlock); g_free(c->said); g_free(c);
++	if (c->links) { links_back(c->claim, c->links); g_array_unref(c->links); } if (c->claim >= 0) close(c->claim); g_free(c->quarter); g_free(c->failure); g_mutex_clear(&c->lock); g_mutex_clear(&c->vlock); g_free(c->said); g_free(c);
+ }
+diff --git a/src/service.c b/src/service.c
+new file mode 100644
+index 0000000..6e77eac
+--- /dev/null
++++ b/src/service.c
+@@ -0,0 +1,156 @@
++/* op6t-camerad: the cameras of this program for every other one, as nodes of PipeWire. Nothing runs until somebody watches: then the
++ * engine makes the pictures of a film (ISP, IPE, focus, light), the GPU puts them straight into memory shared with the reader. That
++ * memory is a memfd and a DMA-BUF at once (udmabuf), so readers of either kind get it without a copy. The picture lies as the sensor
++ * does, the way it is to be turned goes with it, as with the nodes of libcamera. */
++#include "camera-private.h"
++#include <cairo.h>
++#include <glib-unix.h>
++#include <linux/dma-buf.h>
++#include <linux/udmabuf.h>
++#include <malloc.h>
++#include <pipewire/pipewire.h>
++#include <spa/param/buffers.h>
++#include <spa/param/video/format-utils.h>
++#define PERIOD 33333
++typedef struct { struct spa_data *d; int w, h, dma; guint tex[2], fb[2]; EGLImage img[2]; gboolean gone; } Pic;
++/* which: as ppp_camera_new has it. The order of a list by priority: front of libcamera 800, this one, the rear ones of libcamera 750, the rest */
++typedef struct { int which; const char *name, *title, *place, *priority; struct pw_stream *st; struct spa_hook hook; GThread *thread; gint quit; int w, h; guint seq; GPtrArray *pics; GMutex lock; } Node;
++static Node nodes[] = {
++	{ 0, "op6t-camera", "Камера+ (основная)", "back", "775" },
++	{ 2, "op6t-camera-second", "Камера+ (вторая)", "back", "740" },
++	{ 1, "op6t-camera-front", "Камера+ (фронтальная)", "front", "730" },
++};
++static GMainLoop *loop; static GDBusProxy *shell; static int udma = -1; static gint quarter = 1; static int users; static gboolean lost;
++static GMutex engine; /* one camera at a time; ppp_camera_new is not made for more */
++
++/* ---- which way up ---- quarter turns, as the shell has turned the screen: 1 upright, 0 and 2 on its sides. Not from the sensor: a locked
++ * screen stays, and iio-sensor-proxy with the sensors of this phone does not survive being claimed and released quickly */
++static void turned(GObject *o, GAsyncResult *r, gpointer p)
++{
++	g_autoptr(GVariant) v = g_dbus_proxy_call_finish(shell, r, NULL); if (!v || !g_variant_is_of_type(v, G_VARIANT_TYPE("(ua((ssss)a(siiddada{sv})a{sv})a(iiduba(ssss)a{sv})a{sv})"))) return;
++	g_autoptr(GVariant) all = g_variant_get_child_value(v, 2); for (gsize i = 0; i < g_variant_n_children(all); i++) { guint32 t; const char *name; g_autoptr(GVariant) m = g_variant_get_child_value(all, i), l = g_variant_get_child_value(m, 5); g_variant_get_child(m, 3, "u", &t); if (!g_variant_n_children(l)) continue; g_autoptr(GVariant) c = g_variant_get_child_value(l, 0); g_variant_get_child(c, 0, "&s", &name); if (g_str_has_prefix(name, "DSI")) g_atomic_int_set(&quarter, (t + 1) % 4); }
++}
++static void ask(void) { if (shell) g_dbus_proxy_call(shell, "GetCurrentState", NULL, G_DBUS_CALL_FLAGS_NO_AUTO_START, 2000, NULL, turned, NULL); }
++
++/* ---- memory ---- */
++static void sync_(int fd, guint64 how) { struct dma_buf_sync s = { how | DMA_BUF_SYNC_RW }; if (fd >= 0) ioctl(fd, DMA_BUF_IOCTL_SYNC, &s); }
++static void add_buffer(void *p, struct pw_buffer *b)
++{
++	Node *n = p; struct spa_data *d = b->buffer->datas; const guint kinds = d->type; const size_t len = ((size_t) n->w * n->h * 3 / 2 + 4095) & ~4095ul; Pic *q = g_new0(Pic, 1); *q = (Pic) { .d = d, .w = n->w, .h = n->h, .dma = -1 }; b->user_data = q; g_ptr_array_add(n->pics, q);
++	const int fd = memfd_create("op6t-camera", MFD_CLOEXEC | MFD_ALLOW_SEALING); d->type = SPA_ID_INVALID; d->fd = -1; if (fd < 0 || ftruncate(fd, len) || fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK)) { g_warning("memory: %s", g_strerror(errno)); if (fd >= 0) close(fd); return; }
++	if (udma < 0) udma = open("/dev/udmabuf", O_RDWR | O_CLOEXEC); struct udmabuf_create u = { .memfd = fd, .flags = UDMABUF_FLAGS_CLOEXEC, .size = len }; q->dma = ioctl(udma, UDMABUF_CREATE, &u); if (q->dma < 0) g_warning("udmabuf: %s", g_strerror(errno)); sync_(q->dma, DMA_BUF_SYNC_START); /* maps it, so that the zeros leave the cache */
++	d->data = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0); d->maxsize = len; d->mapoffset = 0; d->flags = SPA_DATA_FLAG_READWRITE | SPA_DATA_FLAG_MAPPABLE; if (d->data == MAP_FAILED) { d->data = NULL; close(fd); return; }
++	if (kinds & 1 << SPA_DATA_DmaBuf && q->dma >= 0) { d->type = SPA_DATA_DmaBuf; d->fd = fcntl(q->dma, F_DUPFD_CLOEXEC, 0); close(fd); } else { d->type = SPA_DATA_MemFd; d->fd = fd; }
++}
++/* the thread may be drawing into it: what belongs to GL goes when that thread finds the time */
++static void remove_buffer(void *p, struct pw_buffer *b)
++{
++	Node *n = p; Pic *q = b->user_data; if (!q) return; g_mutex_lock(&n->lock); if (q->d->data) munmap(q->d->data, q->d->maxsize); if (q->d->fd >= 0) close(q->d->fd); q->d = NULL; q->gone = TRUE; b->user_data = NULL; g_mutex_unlock(&n->lock);
++}
++static void sweep(Node *n, EGLDisplay d, gboolean all)
++{
++	for (guint i = 0; i < n->pics->len; i++) { Pic *q = n->pics->pdata[i]; if (!all && !q->gone) continue; for (int k = 0; k < 2; k++) if (q->tex[k]) { glDeleteFramebuffers(1, &q->fb[k]); glDeleteTextures(1, &q->tex[k]); eglDestroyImageKHR(d, q->img[k]); q->tex[k] = 0; } if (q->gone) { if (q->dma >= 0) close(q->dma); g_free(q); g_ptr_array_remove_index_fast(n->pics, i--); } }
++}
++static gboolean target(Pic *q, EGLDisplay d)
++{
++	if (q->tex[1]) return TRUE; if (q->dma < 0) return FALSE;
++	for (int k = 0; k < 2; k++) { if (!ppp_plane(d, q->dma, k ? 0x38385247 : 0x20203852, q->w >> k, q->h >> k, q->w, k ? q->w * q->h : 0, &q->tex[k], &q->img[k])) return FALSE; glGenFramebuffers(1, &q->fb[k]); glBindFramebuffer(GL_FRAMEBUFFER, q->fb[k]); glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, q->tex[k], 0); if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) return FALSE; }
++	return TRUE;
++}
++
++/* ---- pictures ---- */
++/* EXIF turn of what the sensor sees, by the way the screen lies: 0 none, 1 a quarter clockwise ... the same numbers as SPA_META_TRANSFORMATION */
++static guint transform(const Node *n) { const int q = g_atomic_int_get(&quarter); return n->which == 1 ? (int[]) { 0, 3, 2, 1 }[q] : (int[]) { 0, 1, 2, 3 }[q]; }
++static void send(Node *n, struct pw_buffer *b, gint64 ts)
++{
++	struct spa_buffer *s = b->buffer; struct spa_chunk *c = s->datas[0].chunk; c->offset = 0; c->stride = n->w; c->size = n->w * n->h * 3 / 2; c->flags = 0;
++	struct spa_meta_header *h = spa_buffer_find_meta_data(s, SPA_META_Header, sizeof *h); if (h) *h = (struct spa_meta_header) { .pts = ts * 1000, .seq = n->seq }; n->seq++;
++	struct spa_meta_videotransform *t = spa_buffer_find_meta_data(s, SPA_META_VideoTransform, sizeof *t); if (t) t->transform = transform(n);
++	pw_stream_queue_buffer(n->st, b); pw_stream_trigger_process(n->st);
++}
++/* A refusal that every program shows: grey, with the reason, the right way up */
++static void card(Node *n, const char *text)
++{
++	g_mutex_lock(&n->lock); struct pw_buffer *b = pw_stream_dequeue_buffer(n->st); Pic *q = b ? b->user_data : NULL; if (!q || !q->d || !q->d->data) { if (b) pw_stream_return_buffer(n->st, b); g_mutex_unlock(&n->lock); return; }
++	const int w = q->w, h = q->h; guint8 *o = q->d->data; cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_A8, w, h); cairo_t *c = cairo_create(s); const guint t = transform(n);
++	cairo_translate(c, w / 2., h / 2.); cairo_rotate(c, -M_PI_2 * t); const double room = .9 * (t & 1 ? h : w); cairo_text_extents_t e; cairo_set_font_size(c, h / 18.); cairo_text_extents(c, text, &e); if (e.width > room) { cairo_set_font_size(c, h / 18. * room / e.width); cairo_text_extents(c, text, &e); } cairo_move_to(c, -e.width / 2 - e.x_bearing, 0); cairo_show_text(c, text); cairo_destroy(c); cairo_surface_flush(s);
++	const guint8 *a = cairo_image_surface_get_data(s); const int st = cairo_image_surface_get_stride(s); sync_(q->dma, DMA_BUF_SYNC_START); for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) o[y * w + x] = 40 + a[y * st + x] * 180 / 255; memset(o + w * h, 128, w * h / 2); sync_(q->dma, DMA_BUF_SYNC_END); cairo_surface_destroy(s);
++	send(n, b, g_get_monotonic_time()); g_mutex_unlock(&n->lock);
++}
++typedef struct { EGLDisplay d; guint yuv, vao, pic, pfb; int w, h; } Draw;
++/* the picture that v speaks of into q; from: what the IPE made of it */
++static gboolean draw(PppCamera *g, Draw *r, const View *v, Pic *q)
++{
++	GError *e = NULL; if (!target(q, r->d)) return FALSE; gboolean done = g->isp && (g->from || v->gain < 1.5f);
++	for (int k = 0; k < 2 && done; k++) { glBindFramebuffer(GL_FRAMEBUFFER, q->fb[k]); done = ppp_isp_draw(g, v, g->zoom, g->ev, q->w >> k, q->h >> k, k); }
++	if (!done) { /* as films go without the IPE: developed and cleaned the way the viewfinder is, then to NV12 */
++		if (!r->yuv && !(r->yuv = ppp_program_gl("#version 310 es\nvoid main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.-1.,0,1);}", PPP_TO_YUV, &e))) { g_warning("%s", e->message); g_clear_error(&e); return FALSE; }
++		if (r->w != q->w || r->h != q->h) { if (r->pic) { glDeleteFramebuffers(1, &r->pfb); glDeleteTextures(1, &r->pic); } else glGenVertexArrays(1, &r->vao); r->w = q->w; r->h = q->h; glGenTextures(1, &r->pic); glBindTexture(GL_TEXTURE_2D, r->pic); glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, r->w, r->h); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE); glGenFramebuffers(1, &r->pfb); glBindFramebuffer(GL_FRAMEBUFFER, r->pfb); glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, r->pic, 0); }
++		g->view = *v; glBindFramebuffer(GL_FRAMEBUFFER, r->pfb); if (!ppp_camera_render(g, r->w, r->h, &e)) { g_warning("%s", e->message); g_clear_error(&e); return FALSE; }
++		glBindVertexArray(r->vao); glDisable(GL_SCISSOR_TEST); glUseProgram(r->yuv); glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, r->pic); glUniform1i(glGetUniformLocation(r->yuv, "pic"), 0);
++		for (int k = 0; k < 2; k++) { glBindFramebuffer(GL_FRAMEBUFFER, q->fb[k]); glViewport(0, 0, q->w >> k, q->h >> k); glUniform1i(glGetUniformLocation(r->yuv, "chroma"), k); glUniform2f(glGetUniformLocation(r->yuv, "full"), q->w >> k, q->h >> k); glDrawArrays(GL_TRIANGLES, 0, 3); } }
++	glFinish(); return TRUE;
++}
++/* one camera from the first picture to the last; the reason when it cannot go on */
++static char *show(Node *n, EGLDisplay d)
++{
++	GError *e = NULL; ppp_film_choose(0); PppCamera *c = ppp_camera_new(n->which, TRUE, &e); if (!c) { char *s = g_strdup(e->message); g_error_free(e); return s; }
++	/* a second camera with only what the drawing needs, as in film_raw() */
++	PppCamera *g = g_new0(PppCamera, 1); g->m = c->m; g->w = c->w; g->h = c->h; g->rw = c->rw; g->rh = c->rh; g->stride = c->stride; g->rstride = c->rstride; g->bin = c->bin; g->bx = c->bx; g->by = c->by; g->film = c->film; g->native = TRUE; g->turn = 1; g->crop = c->crop; g->zoom = c->zoom; g->ev = c->ev; g->isp = c->isp; for (int i = 0; i < NBUF; i++) g->b[i].fd = c->b[i].fd;
++	Ipe *ipe = c->isp ? ppp_ipe_new(g, c->film->w, c->film->h) : NULL; g->ipe = ipe; Draw r = { .d = d }; char *why = NULL; int seen = 0, sent = 0, late = 0; const gint64 t0 = g_get_monotonic_time(); double busy = 0, age = 0;
++	while (!g_atomic_int_get(&n->quit)) {
++		const int now = g_atomic_int_get(&c->shown); if (now == seen) { if ((why = ppp_camera_get_failure(c))) break; g_mutex_lock(&c->vlock); const gint64 next = c->view.ts + PERIOD; g_mutex_unlock(&c->vlock); g_usleep(CLAMP(next - g_get_monotonic_time(), 2000, 25000)); continue; }
++		if (seen && now > seen + 1) late += now - seen - 1; seen = now; g_mutex_lock(&c->vlock); const View v = c->view; g_mutex_unlock(&c->vlock);
++		if (sent == 30) { g_mutex_lock(&c->lock); c->rolling = TRUE; g_mutex_unlock(&c->lock); } /* the light has settled: from here on it changes without a jump */
++		const gint64 t1 = g_get_monotonic_time(); int fd; float bright; for (int k = 0; c->isp && k < 8 && ppp_isp_buffer(c, v.ts, &fd, &bright) < 0; k++) g_usleep(1000); /* RAW may be a little ahead */
++		g->from = ipe ? ppp_ipe_frame(ipe, &v, g->zoom) : 0; if (g->from < 0) { g->from = 0; ipe = NULL; }
++		g_mutex_lock(&n->lock); sweep(n, d, FALSE); struct pw_buffer *b = pw_stream_dequeue_buffer(n->st); Pic *q = b ? b->user_data : NULL;
++		if (q && q->d && q->d->data) { sync_(q->dma, DMA_BUF_SYNC_END); const gboolean ok = draw(g, &r, &v, q); sync_(q->dma, DMA_BUF_SYNC_START); if (ok) { send(n, b, v.ts); const gint64 t2 = g_get_monotonic_time(); busy += t2 - t1; age += t2 - v.ts; sent++; } else { pw_stream_return_buffer(n->st, b); why = g_strdup("Видеоядро не приняло буфер"); } } else if (b) pw_stream_return_buffer(n->st, b); else late++;
++		g_mutex_unlock(&n->lock); if (g->from) ppp_ipe_done(g->ipe, g->from); if (why) break;
++	}
++	g_message("%s: %d pictures in %.1f s, %d missed, %u buffers, %.1f ms of work and %.0f ms old each", n->name, sent, (g_get_monotonic_time() - t0) / 1e6, late, n->pics->len, busy / 1e3 / MAX(sent, 1), age / 1e3 / MAX(sent, 1));
++	ppp_ipe_free(g->ipe); if (r.pic) { glDeleteFramebuffers(1, &r.pfb); glDeleteTextures(1, &r.pic); glDeleteVertexArrays(1, &r.vao); } if (r.yuv) glDeleteProgram(r.yuv); ppp_camera_release_gl(g); g_free(g); ppp_camera_free(c); return why;
++}
++static gpointer work(gpointer p)
++{
++	Node *n = p; EGLDisplay d = eglGetPlatformDisplayEXT(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL); eglInitialize(d, NULL, NULL); eglBindAPI(EGL_OPENGL_ES_API); EGLContext cx = eglCreateContext(d, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, (EGLint[]) { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE }); eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, cx);
++	g_autofree char *said = NULL; while (!g_atomic_int_get(&n->quit)) {
++		char *why = NULL; if (g_mutex_trylock(&engine)) { why = show(n, d); g_mutex_unlock(&engine); } else why = g_strdup("Камера занята другим приложением");
++		if (!why) continue; if (g_strcmp0(said, why)) g_message("%s: %s", n->name, why); g_free(said); said = why; for (int i = 0; i < 10 && !g_atomic_int_get(&n->quit); i++) { if (!(i % 5)) card(n, why); g_usleep(100000); } /* asked again every second */
++	}
++	g_mutex_lock(&n->lock); sweep(n, d, TRUE); g_mutex_unlock(&n->lock); eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT); eglDestroyContext(d, cx); eglReleaseThread(); return NULL;
++}
++static void stop(Node *n)
++{
++	if (!n->thread) return; g_atomic_int_set(&n->quit, 1); g_thread_join(n->thread); n->thread = NULL; g_atomic_int_set(&n->quit, 0); if (!--users) { eglTerminate(eglGetPlatformDisplayEXT(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL)); malloc_trim(0); }
++}
++
++/* ---- PipeWire ---- */
++static void state(void *p, enum pw_stream_state was, enum pw_stream_state now, const char *error)
++{
++	Node *n = p; if (now == PW_STREAM_STATE_STREAMING) { if (!n->thread) { users++; ask(); n->thread = g_thread_new("pictures", work, n); } return; }
++	stop(n); if (now == PW_STREAM_STATE_ERROR || (now == PW_STREAM_STATE_UNCONNECTED && was != now)) { g_message("PipeWire: %s", error ? error : "disconnected"); lost = TRUE; g_main_loop_quit(loop); }
++}
++static void param(void *p, guint32 id, const struct spa_pod *f)
++{
++	Node *n = p; struct spa_video_info_raw i = { 0 }; if (!f || id != SPA_PARAM_Format || spa_format_video_raw_parse(f, &i) < 0) return; g_mutex_lock(&n->lock); n->w = i.size.width; n->h = i.size.height; g_mutex_unlock(&n->lock);
++	guint8 m[1024]; struct spa_pod_builder b = SPA_POD_BUILDER_INIT(m, sizeof m); const struct spa_pod *a[] = {
++		spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers, SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(12, 4, 16), SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(1), SPA_PARAM_BUFFERS_size, SPA_POD_Int(n->w * n->h * 3 / 2), SPA_PARAM_BUFFERS_stride, SPA_POD_Int(n->w), SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int(1 << SPA_DATA_DmaBuf | 1 << SPA_DATA_MemFd)),
++		spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta, SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Header), SPA_PARAM_META_size, SPA_POD_Int(sizeof(struct spa_meta_header))),
++		spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta, SPA_PARAM_META_type, SPA_POD_Id(SPA_META_VideoTransform), SPA_PARAM_META_size, SPA_POD_Int(sizeof(struct spa_meta_videotransform))) };
++	pw_stream_update_params(n->st, a, G_N_ELEMENTS(a));
++}
++static const struct pw_stream_events EVENTS = { PW_VERSION_STREAM_EVENTS, .state_changed = state, .param_changed = param, .add_buffer = add_buffer, .remove_buffer = remove_buffer };
++static gboolean turn(gint fd, GIOCondition c, gpointer l) { pw_loop_iterate(l, 0); return TRUE; }
++static gboolean leave(gpointer p) { g_main_loop_quit(loop); return TRUE; }
++int main(void)
++{
++	pw_init(NULL, NULL); loop = g_main_loop_new(NULL, FALSE); struct pw_loop *l = pw_loop_new(NULL); struct pw_context *x = pw_context_new(l, NULL, 0); struct pw_core *core = pw_context_connect(x, NULL, 0); if (!core) { g_message("PipeWire: %s", g_strerror(errno)); return 1; }
++	pw_loop_enter(l); g_unix_fd_add(pw_loop_get_fd(l), G_IO_IN, turn, l); g_unix_signal_add(SIGTERM, leave, NULL); g_unix_signal_add(SIGINT, leave, NULL);
++	shell = g_dbus_proxy_new_for_bus_sync(G_BUS_TYPE_SESSION, G_DBUS_PROXY_FLAGS_DO_NOT_AUTO_START | G_DBUS_PROXY_FLAGS_DO_NOT_LOAD_PROPERTIES, NULL, "org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig", "org.gnome.Mutter.DisplayConfig", NULL, NULL); if (shell) g_signal_connect(shell, "g-signal::MonitorsChanged", G_CALLBACK(ask), NULL);
++	for (guint i = 0; i < G_N_ELEMENTS(nodes); i++) {
++		Node *n = nodes + i; g_mutex_init(&n->lock); n->pics = g_ptr_array_new(); n->st = pw_stream_new(core, n->name, pw_properties_new(PW_KEY_MEDIA_TYPE, "Video", PW_KEY_MEDIA_CATEGORY, "Capture", PW_KEY_MEDIA_ROLE, "Camera", PW_KEY_MEDIA_CLASS, "Video/Source", PW_KEY_NODE_NAME, n->name, PW_KEY_NODE_DESCRIPTION, n->title, PW_KEY_NODE_NICK, n->title, PW_KEY_PRIORITY_SESSION, n->priority, "api.libcamera.location", n->place, NULL)); pw_stream_add_listener(n->st, &n->hook, &EVENTS, n);
++		guint8 m[1024]; struct spa_pod_builder b = SPA_POD_BUILDER_INIT(m, sizeof m); const struct spa_pod *f[2]; for (int k = 0; k < 2; k++) { struct spa_video_info_raw v = { .format = SPA_VIDEO_FORMAT_NV12, .size = k ? SPA_RECTANGLE(1280, 720) : SPA_RECTANGLE(1920, 1080), .framerate = SPA_FRACTION(30, 1), .color_range = SPA_VIDEO_COLOR_RANGE_16_235, .color_matrix = SPA_VIDEO_COLOR_MATRIX_BT709, .color_primaries = SPA_VIDEO_COLOR_PRIMARIES_BT709, .transfer_function = SPA_VIDEO_TRANSFER_BT709 }; f[k] = spa_format_video_raw_build(&b, SPA_PARAM_EnumFormat, &v); }
++		if (pw_stream_connect(n->st, PW_DIRECTION_OUTPUT, PW_ID_ANY, PW_STREAM_FLAG_DRIVER | PW_STREAM_FLAG_ALLOC_BUFFERS, f, 2) < 0) return 1; }
++	g_main_loop_run(loop); for (guint i = 0; i < G_N_ELEMENTS(nodes); i++) { stop(nodes + i); spa_hook_remove(&nodes[i].hook); pw_stream_destroy(nodes[i].st); } pw_core_disconnect(core); pw_context_destroy(x); return lost;
++}
+diff --git a/src/video.c b/src/video.c
+index cabb571..b02410b 100644
+--- a/src/video.c
++++ b/src/video.c
+@@ -320,7 +320,7 @@ const char *PPP_DEVELOP = "precision highp float;out vec4 o;uniform vec2 noise;u
+ 	"\n#ifdef SCREEN\nfloat sg=max(g0*239.,1.),dy=dot(c,vec3(.299,.587,.114))*sqrt(noise.x*sg+noise.y)/sg*.6;o=vec4(c,clamp(dy*4.,0.,1.));return;\n#endif\n"
+ 	"o=chroma?vec4((128.+224.*(c.b-y)/1.8556)/255.,(128.+224.*(c.r-y)/1.5748)/255.,0.,1.):vec4((16.+219.*y)/255.,0.,0.,1.);}";
+ /* the finished picture as the encoder takes it; GL draws from the bottom up */
+-static const char *TO_YUV = "#version 310 es\nprecision highp float;out vec4 o;uniform sampler2D pic;uniform vec2 full;uniform bool chroma;"
++const char *PPP_TO_YUV = "#version 310 es\nprecision highp float;out vec4 o;uniform sampler2D pic;uniform vec2 full;uniform bool chroma;"
+ 	"void main(){vec3 c=texture(pic,vec2(gl_FragCoord.x,full.y-gl_FragCoord.y)/full).rgb;float y=dot(c,vec3(.2126,.7152,.0722));"
+ 	"o=chroma?vec4((128.+224.*(c.b-y)/1.8556)/255.,(128.+224.*(c.r-y)/1.5748)/255.,0.,1.):vec4((16.+219.*y)/255.,0.,0.,1.);}";
+ /* Films from RAW are steadied by the picture itself, so what the lens has already taken back is not taken back twice.
+@@ -389,7 +389,7 @@ static gpointer film_raw(gpointer p)
+ 		glGenFramebuffers(1, &fb[i][k]); glBindFramebuffer(GL_FRAMEBUFFER, fb[i][k]); glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tg[i][k], 0); ready = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE; }
+ 	if (!ready) g_warning("film: the GPU cannot draw into encoder memory");
+ 	/* up to 30 pictures a second in Full HD there is time to clean them the way the viewfinder is cleaned */
+-	guint py = 0, pic = 0, pfb = 0; if (ready && f->fps <= 60 && f->h <= 1080 && (py = ppp_program_gl(vs, TO_YUV, &e))) {
++	guint py = 0, pic = 0, pfb = 0; if (ready && f->fps <= 60 && f->h <= 1080 && (py = ppp_program_gl(vs, PPP_TO_YUV, &e))) {
+ 		glGenTextures(1, &pic); glBindTexture(GL_TEXTURE_2D, pic); glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, w, h); for (int i = 0; i < 4; i++) glTexParameteri(GL_TEXTURE_2D, (GLenum[]) { GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER, GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T }[i], i < 2 ? GL_LINEAR : GL_CLAMP_TO_EDGE);
+ 		glGenFramebuffers(1, &pfb); glBindFramebuffer(GL_FRAMEBUFFER, pfb); glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, pic, 0); }
+ #define UC(n) glGetUniformLocation(pc, n)
+-- 
+2.53.0

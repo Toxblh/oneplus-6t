@@ -1,0 +1,154 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Thu, 24 Dec 2026 07:17:19 +0000
+Subject: [PATCH] libcamera: software_isp: Implement autofocus stats
+
+Sum up the squared differences between neighbouring blocks of green samples
+of a line, over the middle half of the statistics window in both directions,
+where the subject usually is. A block is 4 samples, 16 pixels: differences of
+single samples are mostly noise in dim light.
+
+Only the current line is needed, so the statistics work the same with the CPU
+and the GPU debayering, and with several threads. All of it is a sum and a
+comparison per sample and one multiplication per block.
+---
+ .../internal/software_isp/swstats_cpu.h       |  5 +-
+ src/libcamera/software_isp/swstats_cpu.cpp    | 55 +++++++++++++++++--
+ 2 files changed, 55 insertions(+), 5 deletions(-)
+
+diff --git a/include/libcamera/internal/software_isp/swstats_cpu.h b/include/libcamera/internal/software_isp/swstats_cpu.h
+index 61504908..192eecd4 100644
+--- a/include/libcamera/internal/software_isp/swstats_cpu.h
++++ b/include/libcamera/internal/software_isp/swstats_cpu.h
+@@ -60,7 +60,7 @@ public:
+ 		    y >= (window_.y + window_.height))
+ 			return;
+ 
+-		(this->*stats0_)(src, stats_[statsBufferIndex]);
++		processStats0(y - window_.y, src, stats_[statsBufferIndex]);
+ 	}
+ 
+ 	void processLine2(uint32_t frame, unsigned int y, const uint8_t *src[], unsigned int statsBufferIndex = 0)
+@@ -89,6 +89,7 @@ private:
+ 	 */
+ 	static constexpr uint32_t kStatPerNumFrames = 4;
+ 
++	void processStats0(unsigned int y, const uint8_t *src[], SwIspStats &stats);
+ 	int setupStandardBayerOrder(BayerFormat::Order order);
+ 	/* Bayer 8 bpp unpacked */
+ 	void statsBGGR8Line0(const uint8_t *src[], SwIspStats &stats);
+@@ -121,6 +122,8 @@ private:
+ 	unsigned int xShift_;
+ 	unsigned int stride_;
+ 	unsigned int sumShift_;
++	unsigned int afStart_;
++	unsigned int afEnd_;
+ 
+ 	std::vector<SwIspStats> stats_;
+ 	SharedMemObject<SwIspStats> sharedStats_;
+diff --git a/src/libcamera/software_isp/swstats_cpu.cpp b/src/libcamera/software_isp/swstats_cpu.cpp
+index ed1aa83e..023a1a45 100644
+--- a/src/libcamera/software_isp/swstats_cpu.cpp
++++ b/src/libcamera/software_isp/swstats_cpu.cpp
+@@ -11,6 +11,8 @@
+ 
+ #include "libcamera/internal/software_isp/swstats_cpu.h"
+ 
++#include <algorithm>
++
+ #include <libcamera/base/log.h>
+ 
+ #include <libcamera/stream.h>
+@@ -179,6 +181,12 @@ static constexpr unsigned int kRedYMul = 77; /* 0.299 * 256 */
+ static constexpr unsigned int kGreenYMul = 150; /* 0.587 * 256 */
+ static constexpr unsigned int kBlueYMul = 29; /* 0.114 * 256 */
+ 
++/*
++ * Number of successive samples of a line that are summed up for the autofocus
++ * statistics. Differences of single samples are mostly noise in dim light.
++ */
++static constexpr unsigned int kAfBlockSize = 4;
++
+ #define SWSTATS_START_LINE_STATS(pixel_t) \
+ 	pixel_t r, g, g2, b;              \
+ 	uint64_t yVal;                    \
+@@ -186,7 +194,12 @@ static constexpr unsigned int kBlueYMul = 29; /* 0.114 * 256 */
+ 	uint64_t sumR = 0;                \
+ 	uint64_t sumG = 0;                \
+ 	uint64_t sumB = 0;                \
+-	uint64_t nSamples = 0;
++	uint64_t nSamples = 0;            \
++                                          \
++	unsigned int afX = 0;             \
++	int64_t afSum = 0;                \
++	int64_t afPrev = 0;               \
++	uint64_t afVariance = 0;
+ 
+ #define SWSTATS_ACCUMULATE_LINE_STATS(div)      \
+ 	if (r < kSaturationThreshold * (div) && \
+@@ -201,13 +214,24 @@ static constexpr unsigned int kBlueYMul = 29; /* 0.114 * 256 */
+ 	yVal = r * kRedYMul;                    \
+ 	yVal += g * kGreenYMul;                 \
+ 	yVal += b * kBlueYMul;                  \
+-	stats.yHistogram[yVal * SwIspStats::kYHistogramSize / (256 * 256 * (div))]++;
++	stats.yHistogram[yVal * SwIspStats::kYHistogramSize / (256 * 256 * (div))]++; \
++                                                \
++	afSum += g;                             \
++	if (++afX % kAfBlockSize == 0) {        \
++		if (afX > afStart_ && afX <= afEnd_) { \
++			int64_t d = (afSum - afPrev) / (div); \
++			afVariance += d * d;    \
++		}                               \
++		afPrev = afSum;                 \
++		afSum = 0;                      \
++	}
+ 
+ #define SWSTATS_FINISH_LINE_STATS() \
+ 	stats.sum_.r() += sumR;     \
+ 	stats.sum_.g() += sumG;     \
+ 	stats.sum_.b() += sumB;     \
+-	stats.numPixels_ += nSamples;
++	stats.numPixels_ += nSamples; \
++	stats.variance += afVariance;
+ 
+ void SwStatsCpu::statsBGGR8Line0(const uint8_t *src[], SwIspStats &stats)
+ {
+@@ -591,6 +615,29 @@ void SwStatsCpu::setWindow(const Rectangle &window)
+ 	window_.width = (window_.width > xShift_ ? window_.width - xShift_ : 0);
+ 	window_.width &= ~(patternSize_.width - 1);
+ 	window_.height &= ~(patternSize_.height - 1);
++
++	/*
++	 * Autofocus looks at the middle half of the lines, all statistics
++	 * functions take one sample per 4 pixels. The first block of a line has
++	 * nothing to be compared with.
++	 */
++	const unsigned int afWidth = window_.width / 4;
++	afStart_ = std::max(afWidth / 4, kAfBlockSize);
++	afEnd_ = afWidth * 3 / 4;
++}
++
++/*
++ * Gather the statistics of a line. The autofocus part only counts in the middle
++ * half of the window height.
++ */
++void SwStatsCpu::processStats0(unsigned int y, const uint8_t *src[], SwIspStats &stats)
++{
++	const double variance = stats.variance;
++
++	(this->*stats0_)(src, stats);
++
++	if (y < window_.height / 4 || y >= window_.height * 3 / 4)
++		stats.variance = variance;
+ }
+ 
+ void SwStatsCpu::processBayerFrame2(MappedFrameBuffer &in)
+@@ -610,7 +657,7 @@ void SwStatsCpu::processBayerFrame2(MappedFrameBuffer &in)
+ 		/* linePointers[0] is not used by any stats0_ functions */
+ 		linePointers[1] = src;
+ 		linePointers[2] = src + stride_;
+-		(this->*stats0_)(linePointers, stats_[0]);
++		processStats0(y, linePointers, stats_[0]);
+ 		src += stride_ * 2;
+ 	}
+ }

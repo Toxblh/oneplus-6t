@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Thu, 24 Dec 2026 07:46:01 +0000
+Subject: [PATCH] pipeline: simple: Do not trust the cached state of the links
+
+MediaLink keeps the flags that were read when the media device was
+enumerated. A long-lived camera manager, such as the one of WirePlumber, does
+not see the changes other applications make to the links later. If they leave
+a link enabled to an entity that the pipeline needs, the pipeline handler does
+not disable it, and enabling its own link fails with EBUSY until the camera
+manager is restarted.
+
+Set the state of all the links of the pipeline explicitly. The kernel ignores
+the requests that do not change a link, even while it is streaming.
+---
+ src/libcamera/pipeline/simple/simple.cpp | 10 +++++++---
+ 1 file changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 89eeb6c7..8ef2259a 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -777,6 +777,11 @@ int SimpleCameraData::setupLinks()
+ 	 * need to process the link in the context of the sink entity, so
+ 	 * record the source link of the current entity as the sink link of the
+ 	 * next entity, and skip the first entity in the loop.
++	 *
++	 * Set the state of all the links, even if they seem to have it already.
++	 * The flags have been read when the media device was enumerated, and
++	 * other applications may have changed the links since then. The kernel
++	 * ignores requests that change nothing.
+ 	 */
+ 	MediaLink *sinkLink = nullptr;
+ 
+@@ -800,8 +805,7 @@ int SimpleCameraData::setupLinks()
+ 				if (link == sinkLink)
+ 					continue;
+ 
+-				if ((link->flags() & MEDIA_LNK_FL_ENABLED) &&
+-				    !(link->flags() & MEDIA_LNK_FL_IMMUTABLE)) {
++				if (!(link->flags() & MEDIA_LNK_FL_IMMUTABLE)) {
+ 					ret = link->setEnabled(false);
+ 					if (ret < 0)
+ 						return ret;
+@@ -809,7 +813,7 @@ int SimpleCameraData::setupLinks()
+ 			}
+ 		}
+ 
+-		if (!(sinkLink->flags() & MEDIA_LNK_FL_ENABLED)) {
++		if (!(sinkLink->flags() & MEDIA_LNK_FL_IMMUTABLE)) {
+ 			ret = sinkLink->setEnabled(true);
+ 			if (ret < 0)
+ 				return ret;

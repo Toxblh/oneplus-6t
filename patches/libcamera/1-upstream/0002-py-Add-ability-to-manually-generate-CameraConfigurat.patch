@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alen Karnil <alen.karnil@ideasonboard.com>
+Date: Tue, 13 Oct 2026 16:33:44 +0100
+Subject: [PATCH] py: Add ability to manually generate CameraConfiguration
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Add bindings to instantiate StreamConfiguration objects
+and add them CameraConfiguration by exposing addConfiguration()
+
+Signed-off-by: Alen Karnil <alen.karnil@ideasonboard.com>
+Acked-by: Barnabás Pőcze <barnabas.pocze@ideasonboard.com>
+Reviewed-by: Tomi Valkeinen <tomi.valkeinen@ideasonboard.com>
+Signed-off-by: Kieran Bingham <kieran.bingham@ideasonboard.com>
+---
+ src/py/libcamera/py_main.cpp | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/src/py/libcamera/py_main.cpp b/src/py/libcamera/py_main.cpp
+index 1815f592..a2e34734 100644
+--- a/src/py/libcamera/py_main.cpp
++++ b/src/py/libcamera/py_main.cpp
+@@ -324,6 +324,7 @@ PYBIND11_MODULE(_libcamera, m)
+ 			return self.size();
+ 		})
+ 		.def("validate", &CameraConfiguration::validate)
++		.def("add_configuration", &CameraConfiguration::addConfiguration)
+ 		.def("at", py::overload_cast<unsigned int>(&CameraConfiguration::at),
+ 		     py::return_value_policy::reference_internal)
+ 		.def_property_readonly("size", &CameraConfiguration::size)
+@@ -337,6 +338,7 @@ PYBIND11_MODULE(_libcamera, m)
+ 		.value("Invalid", CameraConfiguration::Invalid);
+ 
+ 	pyStreamConfiguration
++		.def(py::init<>())
+ 		.def("__str__", &StreamConfiguration::toString)
+ 		.def_property_readonly("stream", &StreamConfiguration::stream,
+ 				       py::return_value_policy::reference_internal)

@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Barnab=C3=A1s=20P=C5=91cze?=
+ <barnabas.pocze@ideasonboard.com>
+Date: Fri, 9 Oct 2026 16:36:03 +0200
+Subject: [PATCH] ipa: libipa: exposure_mode_helper: Remove defaulted
+ destructor
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+It does not have any effect, the destructor will be defaulted
+implicitly, so remove it.
+
+Signed-off-by: Barnabás Pőcze <barnabas.pocze@ideasonboard.com>
+Reviewed-by: Jacopo Mondi <jacopo.mondi@ideasonboard.com>
+Reviewed-by: Kieran Bingham <kieran.bingham@ideasonboard.com>
+---
+ src/ipa/libipa/exposure_mode_helper.h | 1 -
+ 1 file changed, 1 deletion(-)
+
+diff --git a/src/ipa/libipa/exposure_mode_helper.h b/src/ipa/libipa/exposure_mode_helper.h
+index a56e1906..d0d468a6 100644
+--- a/src/ipa/libipa/exposure_mode_helper.h
++++ b/src/ipa/libipa/exposure_mode_helper.h
+@@ -23,7 +23,6 @@ class ExposureModeHelper
+ {
+ public:
+ 	ExposureModeHelper(std::span<std::pair<utils::Duration, double>> stages);
+-	~ExposureModeHelper() = default;
+ 
+ 	void configure(utils::Duration lineLength, const CameraSensorHelper *sensorHelper);
+ 	void setLimits(utils::Duration minExposureTime, utils::Duration maxExposureTime,

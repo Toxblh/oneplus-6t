@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Thu, 24 Dec 2026 07:46:01 +0000
+Subject: [PATCH] ipa: softisp: Pass the sensor information on configure
+
+The IPA module gets the sensor information only once, in init(), when no
+sensor mode is configured. The AGC algorithm takes the line length, the
+pixel rate and the frame size from it in configure(), and with them computes
+the vertical blanking. The result depended on the mode that the previous user
+of the sensor had left: on the OnePlus 6T the IMX519 ran at 57 instead of
+30 frames per second after some other modes had been in use.
+
+Pass the information of the configured mode to configure(), as other pipeline
+handlers do.
+---
+ include/libcamera/ipa/softisp.mojom      | 1 +
+ src/ipa/softisp/softisp.cpp              | 1 +
+ src/libcamera/pipeline/simple/simple.cpp | 3 +++
+ 3 files changed, 5 insertions(+)
+
+diff --git a/include/libcamera/ipa/softisp.mojom b/include/libcamera/ipa/softisp.mojom
+index 833f4440..ee03e809 100644
+--- a/include/libcamera/ipa/softisp.mojom
++++ b/include/libcamera/ipa/softisp.mojom
+@@ -9,6 +9,7 @@ module ipa.softisp;
+ import "include/libcamera/ipa/core.mojom";
+ 
+ struct IPAConfigInfo {
++	libcamera.IPACameraSensorInfo sensorInfo;
+ 	libcamera.ControlInfoMap sensorControls;
+ 	libcamera.ControlInfoMap lensControls;
+ };
+diff --git a/src/ipa/softisp/softisp.cpp b/src/ipa/softisp/softisp.cpp
+index ad875b5f..f13e94e0 100644
+--- a/src/ipa/softisp/softisp.cpp
++++ b/src/ipa/softisp/softisp.cpp
+@@ -192,6 +192,7 @@ int IPASoftIsp::init(const IPASettings &settings,
+ 
+ int IPASoftIsp::configure(const IPAConfigInfo &configInfo, ControlInfoMap *ipaControls)
+ {
++	context_.sensorInfo = configInfo.sensorInfo;
+ 	context_.sensorControls = configInfo.sensorControls;
+ 	context_.lensControls = configInfo.lensControls;
+ 
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index a724031d..5500ba2c 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -1659,6 +1659,9 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
+ 		return data->converter_->configure(inputCfg, outputCfgs);
+ 	} else {
+ 		ipa::softisp::IPAConfigInfo configInfo;
++		ret = data->sensor_->sensorInfo(&configInfo.sensorInfo);
++		if (ret)
++			return ret;
+ 		configInfo.sensorControls = data->sensor_->controls();
+ 		if (data->sensor_->focusLens())
+ 			configInfo.lensControls = data->sensor_->focusLens()->controls();

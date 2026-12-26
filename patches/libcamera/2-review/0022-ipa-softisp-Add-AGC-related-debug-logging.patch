@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hans de Goede <johannes.goede@oss.qualcomm.com>
+Date: Thu, 17 Dec 2026 13:11:37 +0100
+Subject: [PATCH] ipa: softisp: Add AGC related debug logging
+
+Add debug logging of actual frame gain/exposure as reported by delayed
+controls when processing stats, as well as new gain, exposure and vblank
+controls for the next frame when computing params.
+
+This is helpful when trying to debug AGC problems like AGC oscilation.
+
+Signed-off-by: Hans de Goede <johannes.goede@oss.qualcomm.com>
+---
+ src/ipa/softisp/softisp.cpp | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/src/ipa/softisp/softisp.cpp b/src/ipa/softisp/softisp.cpp
+index 9ca9be13..ad875b5f 100644
+--- a/src/ipa/softisp/softisp.cpp
++++ b/src/ipa/softisp/softisp.cpp
+@@ -240,6 +240,13 @@ void IPASoftIsp::computeParams(const uint32_t frame)
+ 
+ 	paramsComputed.emit(frame);
+ 
++	LOG(IPASoftIsp, Debug) << "computed params for frame " << frame
++			       << " next frame exposure "
++			       << utils::Duration(frameContext.agc.exposure *
++						  context_.configuration.agc.lineDuration)
++			       << " analogue-gain " << frameContext.agc.gain
++			       << " vblank " << frameContext.agc.vblank;
++
+ 	ControlList ctrls(context_.sensorControls);
+ 	agc::prepareControls(ctrls, context_.camHelper.get(), frameContext.agc);
+ 	ControlList lensCtrls(context_.lensControls);
+@@ -257,6 +264,12 @@ void IPASoftIsp::processStats(const uint32_t frame,
+ 	std::tie(frameContext.sensor.exposure, frameContext.sensor.gain) =
+ 		agc::extractControls(sensorControls, context_.camHelper.get());
+ 
++	LOG(IPASoftIsp, Debug) << "processing stats for frame " << frame
++			       << " with exposure "
++			       << utils::Duration(frameContext.sensor.exposure *
++						  context_.configuration.agc.lineDuration)
++			       << " gain " << frameContext.sensor.gain;
++
+ 	ControlList metadata(controls::controls);
+ 	for (const auto &algo : algorithms())
+ 		algo->process(context_, frame, frameContext, stats_, metadata);

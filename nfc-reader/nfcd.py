@@ -777,15 +777,26 @@ class Reader:
     def share(self, commands, cmd):
         from pathlib import Path
         node = Path(f"/sys/class/nfc/nfc{self.dev}/ndef_message")
+        uid_node = Path(f"/sys/class/nfc/nfc{self.dev}/ndef_uid")
         if not node.exists():
             emit(event="share", active=False, message="Нужен модуль NCI с поддержкой NDEF · перезагрузите телефон")
             return
         data = tagops.record(cmd["kind"], cmd["text"])
+        nfcid1 = (cmd.get("nfcid1") or "").lower()
+        if nfcid1 and not uid_node.exists():
+            emit(event="share", active=False,
+                 message="Нужен модуль NCI с поддержкой UID · перезагрузите телефон")
+            return
         self.stop()
         try:
+            if uid_node.exists():
+                uid_node.write_text(nfcid1 if nfcid1 else "-", encoding="ascii")
             node.write_text(data.hex(), encoding="ascii")
             self.nl.nfc(CMD_START_POLL, [(A_DEV_INDEX, self.dev), (A_TM_PROTOCOLS, 1 << P_ISO14443)])
-            emit(event="share", active=True, message="Эмуляция NDEF · до 60 секунд")
+            text = "Эмуляция NDEF"
+            if nfcid1:
+                text += " · UID " + nfcid1.upper()
+            emit(event="share", active=True, message=text + " · до 60 секунд")
             end = time.monotonic() + 60
             while time.monotonic() < end:
                 if commands.receive():
@@ -794,6 +805,8 @@ class Reader:
         finally:
             self.stop()
             node.write_text("-", encoding="ascii")
+            if uid_node.exists():
+                uid_node.write_text("-", encoding="ascii")
         emit(event="share", active=False, message="Эмуляция завершена")
 
     def run(self):

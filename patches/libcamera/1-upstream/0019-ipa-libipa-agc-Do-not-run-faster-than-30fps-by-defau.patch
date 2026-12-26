@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Barnab=C3=A1s=20P=C5=91cze?=
+ <barnabas.pocze@ideasonboard.com>
+Date: Thu, 22 Oct 2026 14:19:10 +0200
+Subject: [PATCH] ipa: libipa: agc: Do not run faster than 30fps by default
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+In auto mode, by default the camera should not run faster than 30fps
+unless the user explicitly adjusts `FrameDurationLimits`. This matches
+the behaviour of the raspberry pi agc algorithm.
+
+Signed-off-by: Barnabás Pőcze <barnabas.pocze@ideasonboard.com>
+Reviewed-by: Jacopo Mondi <jacopo.mondi@ideasonboard.com>
+Reviewed-by: Stefan Klug <stefan.klug@ideasonboard.com>
+---
+ src/ipa/libipa/agc.cpp | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/src/ipa/libipa/agc.cpp b/src/ipa/libipa/agc.cpp
+index 1c76af7f..dc52a98f 100644
+--- a/src/ipa/libipa/agc.cpp
++++ b/src/ipa/libipa/agc.cpp
+@@ -475,6 +475,13 @@ int AgcAlgorithm::configure(agc::Session &session, agc::ActiveState &state,
+ 		},
+ 	}, impl_);
+ 
++	if (session.autoAllowed) {
++		/* By default do not run faster than 30fps. */
++		state.minFrameDuration = std::clamp(
++			utils::Duration(1.0s / 30),
++			session.minFrameDuration, session.maxFrameDuration);
++	}
++
+ 	/* \todo Move this to the `Camera` class. */
+ 	config.ctrlMap[&controls::AeEnable] = ControlInfo{
+ 		false, session.autoAllowed, session.autoAllowed

@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Thu, 24 Dec 2026 07:45:47 +0000
+Subject: [PATCH] libcamera: sensor: Fix the vblank delay of the IMX519
+
+The vertical blanking takes effect two frames after it is written, like the
+exposure time, not three. Measured on a OnePlus 6T, by changing the control
+while streaming and looking at the time between the frames.
+---
+ src/libcamera/sensor/camera_sensor_properties.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/libcamera/sensor/camera_sensor_properties.cpp b/src/libcamera/sensor/camera_sensor_properties.cpp
+index 3d6de123..c2331eb8 100644
+--- a/src/libcamera/sensor/camera_sensor_properties.cpp
++++ b/src/libcamera/sensor/camera_sensor_properties.cpp
+@@ -368,7 +368,7 @@ const CameraSensorProperties *CameraSensorProperties::get(const std::string &sen
+ 			.sensorDelays = {
+ 				.exposureDelay = 2,
+ 				.gainDelay = 2,
+-				.vblankDelay = 3,
++				.vblankDelay = 2,
+ 				.hblankDelay = 3
+ 			},
+ 		} },

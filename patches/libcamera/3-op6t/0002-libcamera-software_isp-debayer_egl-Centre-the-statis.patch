@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Thu, 24 Dec 2026 07:16:32 +0000
+Subject: [PATCH] libcamera: software_isp: debayer_egl: Centre the statistics
+ window
+
+DebayerCpu passes lines of its output window to SwStatsCpu, so the statistics
+window is relative to it and starts at (0, 0). DebayerEGL passes the whole
+input frame, but sets the same window. With an output smaller than the input
+the statistics come from the top left part of the frame, up to a quarter of
+the picture that is seen.
+
+Pass the window with its offset.
+---
+ src/libcamera/software_isp/debayer_egl.cpp | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+index af5eaab9..31f4c314 100644
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -339,10 +339,10 @@ int DebayerEGL::configure(const StreamConfiguration &inputCfg,
+ 	window_.height = outputCfg.size.height;
+ 
+ 	/*
+-	 * Don't pass x,y from window_ since process() already adjusts for it.
+-	 * But crop the window to 2/3 of its width and height for speedup.
++	 * The statistics are computed from the whole input frame, not from the
++	 * output window as in DebayerCpu, so the offset must be passed.
+ 	 */
+-	stats_->setWindow(Rectangle(window_.size()));
++	stats_->setWindow(window_);
+ 
+ 	inputBufferCount_ = inputCfg.bufferCount;
+ 	outputBufferCount_ = outputCfg.bufferCount;

@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Barnab=C3=A1s=20P=C5=91cze?=
+ <barnabas.pocze@ideasonboard.com>
+Date: Thu, 22 Oct 2026 14:22:16 +0200
+Subject: [PATCH] ipa: libipa: agc: Do not run slower than 15fps by default
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+If the tuning file defines no exposure modes, then the "Maximize" mode will
+be implicitly instantiated and used. But in this case, do not let the camera
+run slower than 15fps, by default, unless the user explicitly requests it
+using `FrameDurationLimits`.
+
+Signed-off-by: Barnabás Pőcze <barnabas.pocze@ideasonboard.com>
+Reviewed-by: Jacopo Mondi <jacopo.mondi@ideasonboard.com>
+Reviewed-by: Stefan Klug <stefan.klug@ideasonboard.com>
+---
+ src/ipa/libipa/agc.cpp | 11 +++++++++++
+ src/ipa/libipa/agc.h   |  4 ++++
+ 2 files changed, 15 insertions(+)
+
+diff --git a/src/ipa/libipa/agc.cpp b/src/ipa/libipa/agc.cpp
+index dc52a98f..f4f4e147 100644
+--- a/src/ipa/libipa/agc.cpp
++++ b/src/ipa/libipa/agc.cpp
+@@ -313,6 +313,7 @@ int AgcAlgorithm::init(const ValueNode &tuningData, CameraSensorHelper *sensor,
+ 		if (!agcConfig)
+ 			return -EINVAL;
+ 
++		tuning_.hasExposureModes = !agcConfig->exposureModeHelpers.empty();
+ 		impl_.emplace<AgcMeanLuminance>(std::move(*agcConfig));
+ 	} else {
+ 		impl_.emplace<AgcMSV>();
+@@ -480,6 +481,16 @@ int AgcAlgorithm::configure(agc::Session &session, agc::ActiveState &state,
+ 		state.minFrameDuration = std::clamp(
+ 			utils::Duration(1.0s / 30),
+ 			session.minFrameDuration, session.maxFrameDuration);
++
++		if (!tuning_.hasExposureModes) {
++			/*
++			 * By default do not run slower than 15fps
++			 * if no exposure modes are defined.
++			 */
++			state.maxFrameDuration = std::clamp(
++				utils::Duration(1.0s / 15),
++				state.minFrameDuration, session.maxFrameDuration);
++		}
+ 	}
+ 
+ 	/* \todo Move this to the `Camera` class. */
+diff --git a/src/ipa/libipa/agc.h b/src/ipa/libipa/agc.h
+index 58be445d..6284d5f8 100644
+--- a/src/ipa/libipa/agc.h
++++ b/src/ipa/libipa/agc.h
+@@ -162,6 +162,10 @@ private:
+ 
+ 	std::variant<AgcMSV, AgcMeanLuminance> impl_;
+ 	CameraSensorHelper *sensor_ = nullptr;
++
++	struct {
++		bool hasExposureModes = false;
++	} tuning_;
+ };
+ 
+ } /* namespace ipa */

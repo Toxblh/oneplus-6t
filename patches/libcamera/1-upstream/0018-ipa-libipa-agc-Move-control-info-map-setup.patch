@@ -1,0 +1,119 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Barnab=C3=A1s=20P=C5=91cze?=
+ <barnabas.pocze@ideasonboard.com>
+Date: Fri, 16 Oct 2026 16:38:49 +0200
+Subject: [PATCH] ipa: libipa: agc: Move control info map setup
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Move the setup of common controls to the end of `configure()`, so
+that it happens after everything has been configured and calculated.
+
+Signed-off-by: Barnabás Pőcze <barnabas.pocze@ideasonboard.com>
+Reviewed-by: Kieran Bingham <kieran.bingham@ideasonboard.com>
+Reviewed-by: Jacopo Mondi <jacopo.mondi@ideasonboard.com>
+---
+ src/ipa/libipa/agc.cpp | 82 +++++++++++++++++++++---------------------
+ 1 file changed, 41 insertions(+), 41 deletions(-)
+
+diff --git a/src/ipa/libipa/agc.cpp b/src/ipa/libipa/agc.cpp
+index 2d6227ec..1c76af7f 100644
+--- a/src/ipa/libipa/agc.cpp
++++ b/src/ipa/libipa/agc.cpp
+@@ -429,47 +429,6 @@ int AgcAlgorithm::configure(agc::Session &session, agc::ActiveState &state,
+ 	config.ctrlMap.erase(&controls::AeConstraintMode);
+ 	config.ctrlMap.erase(&controls::AeExposureMode);
+ 
+-	/* \todo Move this to the `Camera` class. */
+-	config.ctrlMap[&controls::AeEnable] = ControlInfo{
+-		false, session.autoAllowed, session.autoAllowed
+-	};
+-	config.ctrlMap[&controls::AnalogueGain] = ControlInfo{
+-		minGain, maxGain, defGain
+-	};
+-	config.ctrlMap[&controls::ExposureTime] = ControlInfo{
+-		static_cast<int32_t>(minExposure * lineDurationUs),
+-		static_cast<int32_t>(maxExposure * lineDurationUs),
+-		static_cast<int32_t>(defExposure * lineDurationUs),
+-	};
+-	config.ctrlMap[&controls::FrameDurationLimits] = ControlInfo{
+-		static_cast<int64_t>(session.minFrameDuration.get<std::micro>()),
+-		static_cast<int64_t>(session.maxFrameDuration.get<std::micro>()),
+-		std::span<const int64_t, 2>{ {
+-			static_cast<int64_t>(state.minFrameDuration.get<std::micro>()),
+-			static_cast<int64_t>(state.maxFrameDuration.get<std::micro>()),
+-		} },
+-	};
+-
+-	const auto add = [&](const ControlId &cid, const auto &automatic, const auto &manual) {
+-		std::array<ControlValue, 2> values;
+-		size_t count = 0;
+-
+-		if (session.autoAllowed)
+-			values[count++] = ControlValue(automatic);
+-
+-		values[count++] = ControlValue(manual);
+-
+-		config.ctrlMap[&cid] = ControlInfo{
+-			{ values.data(), count },
+-			ControlValue(session.autoAllowed ? automatic : manual),
+-		};
+-	};
+-
+-	add(controls::ExposureTimeMode,
+-	    controls::ExposureTimeModeAuto, controls::ExposureTimeModeManual);
+-	add(controls::AnalogueGainMode,
+-	    controls::AnalogueGainModeAuto, controls::AnalogueGainModeManual);
+-
+ 	std::visit(utils::overloaded{
+ 		[&](AgcMSV &) {
+ 			/* No constraint/exposure mode support. */
+@@ -516,6 +475,47 @@ int AgcAlgorithm::configure(agc::Session &session, agc::ActiveState &state,
+ 		},
+ 	}, impl_);
+ 
++	/* \todo Move this to the `Camera` class. */
++	config.ctrlMap[&controls::AeEnable] = ControlInfo{
++		false, session.autoAllowed, session.autoAllowed
++	};
++	config.ctrlMap[&controls::AnalogueGain] = ControlInfo{
++		minGain, maxGain, defGain
++	};
++	config.ctrlMap[&controls::ExposureTime] = ControlInfo{
++		static_cast<int32_t>(minExposure * lineDurationUs),
++		static_cast<int32_t>(maxExposure * lineDurationUs),
++		static_cast<int32_t>(defExposure * lineDurationUs),
++	};
++	config.ctrlMap[&controls::FrameDurationLimits] = ControlInfo{
++		static_cast<int64_t>(session.minFrameDuration.get<std::micro>()),
++		static_cast<int64_t>(session.maxFrameDuration.get<std::micro>()),
++		std::span<const int64_t, 2>{ {
++			static_cast<int64_t>(state.minFrameDuration.get<std::micro>()),
++			static_cast<int64_t>(state.maxFrameDuration.get<std::micro>()),
++		} },
++	};
++
++	const auto add = [&](const ControlId &cid, const auto &automatic, const auto &manual) {
++		std::array<ControlValue, 2> values;
++		size_t count = 0;
++
++		if (session.autoAllowed)
++			values[count++] = ControlValue(automatic);
++
++		values[count++] = ControlValue(manual);
++
++		config.ctrlMap[&cid] = ControlInfo{
++			{ values.data(), count },
++			ControlValue(session.autoAllowed ? automatic : manual),
++		};
++	};
++
++	add(controls::ExposureTimeMode,
++	    controls::ExposureTimeModeAuto, controls::ExposureTimeModeManual);
++	add(controls::AnalogueGainMode,
++	    controls::AnalogueGainModeAuto, controls::AnalogueGainModeManual);
++
+ 	return 0;
+ }
+ 

@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hans de Goede <johannes.goede@oss.qualcomm.com>
+Date: Thu, 17 Dec 2026 13:11:36 +0100
+Subject: [PATCH] ipa: softisp: Emit setSensorControls from computeParams()
+
+The agc::prepareControls() call to prepare the controls to pass to
+the setSensorControls signal takes exposure, gain and vblank from
+the frameContext.agc.[exposure|gain|vblank] values.
+
+These are updated by the prepare() call of the agc algorithm. Doing
+the agc::prepareControls() call + setSensorControls.emit() in
+processStats() leads to stale values being used.
+
+Move these calls to computeParams() after the prepare() calls. This also
+nicely groups the agc::prepareControls() call together with the other
+prepare() calls.
+
+Signed-off-by: Hans de Goede <johannes.goede@oss.qualcomm.com>
+---
+ src/ipa/softisp/softisp.cpp | 14 +++++++-------
+ 1 file changed, 7 insertions(+), 7 deletions(-)
+
+diff --git a/src/ipa/softisp/softisp.cpp b/src/ipa/softisp/softisp.cpp
+index 4abd0e43..9ca9be13 100644
+--- a/src/ipa/softisp/softisp.cpp
++++ b/src/ipa/softisp/softisp.cpp
+@@ -239,6 +239,13 @@ void IPASoftIsp::computeParams(const uint32_t frame)
+ 	params_->combinedMatrix = context_.activeState.combinedMatrix;
+ 
+ 	paramsComputed.emit(frame);
++
++	ControlList ctrls(context_.sensorControls);
++	agc::prepareControls(ctrls, context_.camHelper.get(), frameContext.agc);
++	ControlList lensCtrls(context_.lensControls);
++	if (context_.afEnabled && context_.activeState.af.mode != af::AfMode::None)
++		af::prepareControls(lensCtrls, context_.activeState.af.focus);
++	setSensorControls.emit(ctrls, lensCtrls);
+ }
+ 
+ void IPASoftIsp::processStats(const uint32_t frame,
+@@ -254,13 +261,6 @@ void IPASoftIsp::processStats(const uint32_t frame,
+ 	for (const auto &algo : algorithms())
+ 		algo->process(context_, frame, frameContext, stats_, metadata);
+ 	metadataReady.emit(frame, metadata);
+-
+-	ControlList ctrls(context_.sensorControls);
+-	agc::prepareControls(ctrls, context_.camHelper.get(), frameContext.agc);
+-	ControlList lensCtrls(context_.lensControls);
+-	if (context_.afEnabled && context_.activeState.af.mode != af::AfMode::None)
+-		af::prepareControls(lensCtrls, context_.activeState.af.focus);
+-	setSensorControls.emit(ctrls, lensCtrls);
+ }
+ 
+ std::string IPASoftIsp::logPrefix() const

@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hans de Goede <johannes.goede@oss.qualcomm.com>
+Date: Thu, 17 Dec 2026 13:11:33 +0100
+Subject: [PATCH] ipa: libipa: agc: Add getFrameLength() helper
+
+Factor out the frame-length calculation from processFrameDuration()
+into a helper.
+
+This is a preparation patch for moving the final vblank value calculation
+to prepare().
+
+Signed-off-by: Hans de Goede <johannes.goede@oss.qualcomm.com>
+---
+ src/ipa/libipa/agc.cpp | 29 ++++++++++++++++++++---------
+ src/ipa/libipa/agc.h   |  2 ++
+ 2 files changed, 22 insertions(+), 9 deletions(-)
+
+diff --git a/src/ipa/libipa/agc.cpp b/src/ipa/libipa/agc.cpp
+index 4b2e65f3..0ac9dc60 100644
+--- a/src/ipa/libipa/agc.cpp
++++ b/src/ipa/libipa/agc.cpp
+@@ -879,25 +879,36 @@ void AgcAlgorithm::process(const agc::Session &session, agc::ActiveState &state,
+ }
+ 
+ /**
+- * \brief Process frame duration and compute vblank
++ * \brief get frame-length in lines for the current exposure
+  * \param[in] session The session parameters
+  * \param[in] frameContext The current frame context
+  *
+- * Compute and populate vblank from the target frame duration.
++ * Expand the target frame duration so that we do not run faster than
++ * the minimum frame duration when we have short exposures.
+  */
+-void AgcAlgorithm::processFrameDuration(const agc::Session &session,
+-					agc::FrameContext &frameContext)
++uint32_t AgcAlgorithm::getFrameLength(const agc::Session &session,
++				      const agc::FrameContext &frameContext)
+ {
+ 	const utils::Duration &lineDuration = session.lineDuration;
+ 
+-	/*
+-	 * Expand the target frame duration so that we do not run faster than
+-	 * the minimum frame duration when we have short exposures.
+-	 */
+-	const auto frameLength = std::max<uint32_t>(
++	return std::max<uint32_t>(
+ 		std::min(std::ceil(frameContext.minFrameDuration / lineDuration),
+ 			 frameContext.maxFrameDuration / lineDuration),
+ 		frameContext.exposure + session.sensor.exposureMargin);
++}
++
++/**
++ * \brief Process frame duration and compute vblank
++ * \param[in] session The session parameters
++ * \param[in] frameContext The current frame context
++ *
++ * Compute and populate vblank from the target frame duration.
++ */
++void AgcAlgorithm::processFrameDuration(const agc::Session &session,
++					agc::FrameContext &frameContext)
++{
++	const utils::Duration &lineDuration = session.lineDuration;
++	const uint32_t frameLength = getFrameLength(session, frameContext);
+ 
+ 	frameContext.vblank = frameLength - session.sensor.outputSize.height;
+ 
+diff --git a/src/ipa/libipa/agc.h b/src/ipa/libipa/agc.h
+index bcd42f62..c704afe6 100644
+--- a/src/ipa/libipa/agc.h
++++ b/src/ipa/libipa/agc.h
+@@ -155,6 +155,8 @@ public:
+ 		     ControlList &metadata);
+ 
+ private:
++	uint32_t getFrameLength(const agc::Session &session,
++				const agc::FrameContext &frameContext);
+ 	void processFrameDuration(const agc::Session &session,
+ 				  agc::FrameContext &frameContext);
+ 	void fillMetadata(const agc::Session &session,
