@@ -1,0 +1,201 @@
+From: Anton Palgunov <toxblh@gmail.com>
+Subject: [PATCH] drm/panel: s6e3fc2x01: stay lit through system sleep when asked to
+
+This command mode panel refreshes itself from its own memory, so an always-on
+clock needs neither the DSI link nor the display controller. "hold" = 1 keeps
+the panel powered when msm turns the display off for system sleep, 2 does so
+for any display off, to test. The next prepare() asks the panel (DCS 0x0A)
+and starts it anew unless it is still lit.
+
+Tested on a OnePlus 6T: 12 s2idle cycles in 7 minutes under a clock, the panel
+was lit after each of them.
+
+After an idea by the relumia-950xl project (its patch 0046).
+---
+--- a/drivers/gpu/drm/panel/panel-samsung-s6e3fc2x01.c
++++ b/drivers/gpu/drm/panel/panel-samsung-s6e3fc2x01.c
+@@ -11,6 +11,7 @@
+ #include <linux/of.h>
+ #include <linux/of_device.h>
+ #include <linux/regulator/consumer.h>
++#include <linux/suspend.h>
+ #include <linux/swab.h>
+ #include <linux/sysfs.h>
+ #include <linux/workqueue.h>
+@@ -41,7 +42,11 @@
+ 	bool hbm;
+ 	unsigned int aod;		/* nits of the always-on mode, 0 = normal */
+ 	unsigned int color_mode;
++	unsigned int hold;		/* 1: stay lit in system sleep, 2: in any display off */
++	bool suspending;		/* from PM_SUSPEND_PREPARE to PM_POST_SUSPEND */
++	bool held;			/* left lit with the DSI link off */
+ 	struct delayed_work hbm_off;
++	struct notifier_block pm_nb;
+ };
+ 
+ /*
+@@ -245,9 +250,20 @@
+ {
+ 	struct samsung_s6e3fc2x01 *ctx = to_samsung_s6e3fc2x01(panel);
+ 
+-	/* The panel forgets both special modes with its power */
+ 	mutex_lock(&ctx->lock);
+ 	ctx->enabled = false;
++	/*
++	 * An always-on clock: the panel refreshes itself from its own memory, so it
++	 * can stay lit while the DSI link and the whole SoC sleep. Never in HBM,
++	 * which wears it, and never on the way to a shutdown.
++	 */
++	ctx->held = !ctx->hbm && system_state == SYSTEM_RUNNING &&
++		    (ctx->hold == 2 || (ctx->hold && ctx->suspending));
++	if (ctx->held) {
++		mutex_unlock(&ctx->lock);
++		return 0;
++	}
++	/* The panel forgets both special modes with its power */
+ 	ctx->hbm = false;
+ 	ctx->aod = 0;
+ 	cancel_delayed_work(&ctx->hbm_off);
+@@ -258,11 +274,42 @@
+ 	return 0;
+ }
+ 
++static void s6e3fc2x01_power_off(struct samsung_s6e3fc2x01 *ctx)
++{
++	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
++	regulator_bulk_disable(ARRAY_SIZE(s6e3fc2x01_supplies), ctx->supplies);
++}
++
++/* Out of sleep with the display on, as it was left? */
++static bool s6e3fc2x01_still_lit(struct samsung_s6e3fc2x01 *ctx)
++{
++	const u8 lit = MIPI_DSI_DCS_POWER_MODE_DISPLAY | MIPI_DSI_DCS_POWER_MODE_SLEEP;
++	u8 mode = 0;
++	int ret;
++
++	ret = mipi_dsi_dcs_get_power_mode(ctx->dsi, &mode);
++	if (!ret && (mode & lit) == lit)
++		return true;
++
++	dev_warn(&ctx->dsi->dev, "did not stay lit (%d, %02x), starting again\n", ret, mode);
++	return false;
++}
++
+ static int s6e3fc2x01_prepare(struct drm_panel *panel)
+ {
+ 	struct samsung_s6e3fc2x01 *ctx = to_samsung_s6e3fc2x01(panel);
+ 	int ret;
+ 
++	scoped_guard(mutex, &ctx->lock) {
++		if (ctx->held) {
++			ctx->held = false;
++			if (s6e3fc2x01_still_lit(ctx))
++				return 0;
++			ctx->aod = 0;
++			s6e3fc2x01_power_off(ctx);
++		}
++	}
++
+ 	ret = regulator_bulk_enable(ARRAY_SIZE(s6e3fc2x01_supplies), ctx->supplies);
+ 	if (ret < 0)
+ 		return ret;
+@@ -271,8 +318,7 @@
+ 
+ 	ret = s6e3fc2x01_on(ctx);
+ 	if (ret < 0) {
+-		gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+-		regulator_bulk_disable(ARRAY_SIZE(s6e3fc2x01_supplies), ctx->supplies);
++		s6e3fc2x01_power_off(ctx);
+ 		return ret;
+ 	}
+ 
+@@ -283,8 +329,9 @@
+ {
+ 	struct samsung_s6e3fc2x01 *ctx = to_samsung_s6e3fc2x01(panel);
+ 
+-	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+-	regulator_bulk_disable(ARRAY_SIZE(s6e3fc2x01_supplies), ctx->supplies);
++	guard(mutex)(&ctx->lock);
++	if (!ctx->held)
++		s6e3fc2x01_power_off(ctx);
+ 
+ 	return 0;
+ }
+@@ -538,10 +585,59 @@
+ }
+ static DEVICE_ATTR_RW(color_mode);
+ 
++static ssize_t hold_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct samsung_s6e3fc2x01 *ctx = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%u\n", READ_ONCE(ctx->hold));
++}
++
++/* 1: the picture stays on through system sleep; 2: through any display off, to test */
++static ssize_t hold_store(struct device *dev, struct device_attribute *attr,
++			  const char *buf, size_t count)
++{
++	struct samsung_s6e3fc2x01 *ctx = dev_get_drvdata(dev);
++	unsigned int hold;
++	int ret;
++
++	ret = kstrtouint(buf, 0, &hold);
++	if (ret)
++		return ret;
++	if (hold > 2)
++		return -EINVAL;
++
++	guard(mutex)(&ctx->lock);
++	ctx->hold = hold;
++
++	return count;
++}
++static DEVICE_ATTR_RW(hold);
++
++static int s6e3fc2x01_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
++{
++	struct samsung_s6e3fc2x01 *ctx = container_of(nb, struct samsung_s6e3fc2x01, pm_nb);
++
++	guard(mutex)(&ctx->lock);
++	if (action == PM_SUSPEND_PREPARE) {
++		ctx->suspending = true;
++	} else if (action == PM_POST_SUSPEND) {
++		ctx->suspending = false;
++		/* Turned off by somebody just before the sleep: nobody has taken it back */
++		if (ctx->held && ctx->hold != 2) {
++			ctx->held = false;
++			ctx->aod = 0;
++			s6e3fc2x01_power_off(ctx);
++		}
++	}
++
++	return NOTIFY_DONE;
++}
++
+ static struct attribute *s6e3fc2x01_attrs[] = {
+ 	&dev_attr_hbm.attr,
+ 	&dev_attr_aod.attr,
+ 	&dev_attr_color_mode.attr,
++	&dev_attr_hold.attr,
+ 	NULL
+ };
+ ATTRIBUTE_GROUPS(s6e3fc2x01);
+@@ -612,6 +708,9 @@
+ 		return ret;
+ 	}
+ 
++	ctx->pm_nb.notifier_call = s6e3fc2x01_pm_notify;
++	register_pm_notifier(&ctx->pm_nb);
++
+ 	return 0;
+ }
+ 
+@@ -620,6 +719,7 @@
+ 	struct samsung_s6e3fc2x01 *ctx = mipi_dsi_get_drvdata(dsi);
+ 	int ret;
+ 
++	unregister_pm_notifier(&ctx->pm_nb);
+ 	ret = mipi_dsi_detach(dsi);
+ 	if (ret < 0)
+ 		dev_err(&dsi->dev, "Failed to detach from DSI host: %d\n", ret);

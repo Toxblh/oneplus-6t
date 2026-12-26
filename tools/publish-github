@@ -1,0 +1,16 @@
+#!/bin/sh
+# Copy of master for GitHub, with private words taken out of every commit. The same input gives the same
+# commits, so a later run only adds new ones. Needs git-filter-repo (GFR=path to it).
+# Photos made by the phone's cameras stay out as well.
+# Private words: ~/.config/op6t-publish.txt, "word==>replacement" a line; the file stays out of the repository.
+set -eu
+W=${W:-$HOME/.config/op6t-publish.txt}; URL=${URL:-https://github.com/Toxblh/oneplus-6t.git}
+[ -s "$W" ] || { echo "нет $W" >&2; exit 1; }
+R=$(git -C "$(dirname "$0")" rev-parse --show-toplevel); T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+git clone -q --bare --single-branch --branch master "file://$R" "$T/r"; cd "$T/r"
+python3 "${GFR:-$(command -v git-filter-repo)}" --force --quiet --replace-text "$W" --replace-message "$W" --invert-paths --path camera-ppp-samples
+sed 's/==>.*//' "$W" | while read -r x; do
+	[ -z "$(git log --oneline -S"$x")" ] && ! git log --format=%B | grep -qF -- "$x" || { echo "осталось приватное слово, не публикую" >&2; exit 1; }
+done
+git rev-parse --short master; git rev-list --count master
+[ "${1:-}" = --dry-run ] || git push "$URL" master:master

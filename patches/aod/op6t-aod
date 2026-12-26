@@ -5,7 +5,8 @@
 When phosh turns the locked screen off, puts a black overlay with a clock on it and turns the
 screen back on. Any reason to use the phone (power key, double tap, finger on the sensor, call,
 notification) removes the overlay; pocket, lying face down, AOD_OFF and suspend turn the screen off as usual.
-While the clock shows, the phone does not go to sleep by itself: in sleep the panel is off.
+On battery the phone sleeps under the clock: the panel shows it from its own memory (../display/kernel/0067), and
+op6t-sleep wakes the phone for every new minute. On a charger, or without that patch, it stays awake instead.
 
 Proximity is not watched all the time: one reading before the clock shows, one a minute, and one
 for a finger or a double tap, as pocketd does. Pocketd leaves the screen alone while NAME is owned.
@@ -15,7 +16,7 @@ Raw Wayland client on the connection class of fp-spot, proximity from pocketd. K
   AOD_OFF=23:00-07:00    hours without it, empty = never off
   AOD_WARM=20:00-23:00   hours of a warm white, as a night light
   AOD_RED=23:00-07:00    hours of red, which spares eyes used to the dark
-  AOD_SLEEP_BELOW=20     % of battery without a charger from which the phone may sleep under the clock
+  AOD_SLEEP_BELOW=20     % of battery without a charger from which sleep turns the clock off
   AOD_PANEL_LP=0         10 or 50 = use the panel's low power mode of so many nits (../display/kernel/0066)
 Usage: op6t-aod | op6t-aod --selftest | op6t-aod --png FILE
 """
@@ -54,6 +55,7 @@ FINGER = 0.6                            # pixel value of the mark against the cl
 TW, TH = 760, 100                       # how the charging goes, two lines under the sensor
 BACKLIGHT = "/sys/class/backlight/ae94000.dsi.0/"
 LP_ATTR = BACKLIGHT + "device/aod"      # ../display/kernel/0066
+HOLD_ATTR = BACKLIGHT + "device/hold"   # ../display/kernel/0067
 NAME = "ru.op6t.Aod"                    # on the session bus while shown: phosh hides its top bar
 TAP, GAP, NEAR = 0.25, 0.3, 120         # double tap as in dt2w: s, s, panel pixels
 SLEEP_BELOW = int(os.environ.get("AOD_SLEEP_BELOW", "20"))
@@ -300,6 +302,7 @@ class Aod:
         self.take_inhibitor()
         self.on_power(not self.saver.call_sync("GetActive", None, 0, 5000, None).unpack()[0])
         GLib.io_add_watch(wl.sock.fileno(), GLib.PRIORITY_DEFAULT, GLib.IO_IN | GLib.IO_HUP, self.on_wl)
+        GLib.io_add_watch(self.minute, GLib.PRIORITY_DEFAULT, GLib.IO_IN, self.on_tick)
 
     def init_state(self):
         self.on = None                  # the output, as last reported
@@ -312,10 +315,13 @@ class Aod:
         self.scale = 1
         self.key_at = self.touch_at = -10
         self.taps, self.down = None, None
-        self.icons, self.owner, self.tick, self.key_timer = [], 0, 0, 0
+        self.icons, self.owner, self.key_timer = [], 0, 0
         self.inhibit = None
         self.face_down = False
         self.awake = None               # cookie of the session manager: no sleep by itself
+        self.holding = None             # the panel stays lit in sleep; None = not said yet
+        # the wall clock: unlike the timers of GLib it counts the time asleep
+        self.minute = os.timerfd_create(time.CLOCK_REALTIME, flags=os.TFD_NONBLOCK | os.TFD_CLOEXEC)
 
     # Wayland
 
@@ -472,23 +478,40 @@ class Aod:
         if self.owner and not show:
             Gio.bus_unown_name(self.owner)
             self.owner = 0
-        self.keep_awake(show and stay_awake(plugged(), battery()))
+        worth = bool(show and self.ready and stay_awake(plugged(), battery()))
+        self.hold(worth)
+        self.keep_awake(worth and (plugged() or not self.holding))
         # the clock, and the end of the night
-        if self.tick:
-            GLib.source_remove(self.tick)
-            self.tick = 0
-        if self.wanted and self.locked and not self.sleeping:
-            self.tick = GLib.timeout_add(int((60.05 - time.time() % 60) * 1000), self.on_minute)
+        ticking = self.wanted and self.locked and not self.sleeping
+        os.timerfd_settime(self.minute, flags=os.TFD_TIMER_ABSTIME,
+                           initial=time.time() // 60 * 60 + 60.02 if ticking else 0)
+
+    def hold(self, on):
+        """Whether the clock outlives sleep. op6t-sleep reads it too: a held screen is no reason to stay up."""
+        if on == self.holding:
+            return
+        try:
+            with open(HOLD_ATTR, "w") as f:
+                f.write(str(int(on)))
+            self.holding = on
+        except OSError:                                   # a kernel without it
+            self.holding = False
+
+    def on_tick(self, *_):
+        try:
+            os.read(self.minute, 8)
+        except BlockingIOError:                           # set anew since
+            return True
+        self.on_minute()
+        return True
 
     def on_minute(self):
-        self.tick = 0
         if self.on:
             self.draw()
         if self.near is None:
             self.update()
         else:
             self.check()
-        return False
 
     def keep_awake(self, on):
         if on == (self.awake is not None):
@@ -697,6 +720,7 @@ class Aod:
 
     def quit(self):
         """Leave the screen as phosh did: off."""
+        self.hold(False)
         if self.wanted:
             self.panel_lp(False)
             self.blank_now()
@@ -704,11 +728,12 @@ class Aod:
 
     def on_sleep(self, start):
         if start:
-            self.sleeping = True
-            if self.wanted and self.on:
-                self.panel_lp(False)
-                self.blank_now()
-            self.update()
+            if not (self.holding and self.on):
+                self.sleeping = True
+                if self.wanted and self.on:
+                    self.panel_lp(False)
+                    self.blank_now()
+                self.update()
             if self.inhibit is not None:
                 os.close(self.inhibit)
                 self.inhibit = None
@@ -779,6 +804,8 @@ def selftest():
     assert not double_tap(a, (0.3, 0.4, 500, 900, 90)), "swipe"
 
     class Fake(Aod):
+        can_hold = False
+
         def __init__(self, near=False):
             self.init_state()
             self.kept = []
@@ -792,6 +819,7 @@ def selftest():
         def unmap(self): self.surf = self.ready = None
         def draw(self): pass
         def keep_awake(self, on): self.kept = on
+        def hold(self, on): self.holding = on and self.can_hold
         def ask(self, fn): fn(self.covered)
 
         def set_power(self, on):
@@ -813,11 +841,15 @@ def selftest():
         a.on_power(False); assert a.on and a.surf, "blanked again"
         a.key_at = time.monotonic(); a.on_power(False); assert a.on and not a.surf, "power key"
         a.on_power(False); a.on_power(False)
-        assert a.kept, "awake under the clock"
+        assert a.kept and not a.holding, "awake under the clock"
         a.face_down = True; a.update(); assert not a.on and not a.surf and not a.kept, "on its face"
         a.face_down = False; a.update(); assert a.on and a.surf and a.kept, "turned back"
         a.sleeping = True; a.update(); assert not a.on and not a.surf and not a.owner, "suspend"
         a.on_power(True); assert not a.wanted, "lit by phosh"
+        a = Fake(); a.can_hold = True; a.on_power(False); a.update()
+        assert a.holding and a.kept == plugged(), "the panel holds the clock"
+        a.inhibit = None; a.on_sleep(True); assert a.on and a.surf and not a.sleeping, "sleep under the clock"
+        a.on_power(True); a.wake("key"); assert not a.holding and not a.surf, "woken from it"
         a = Fake(); a.locked = False; a.on_power(False); assert a.out == [], "not locked: stays off"
         a.on_session({"LockedHint": True}); assert a.on and a.surf, "locked later"
         a = Fake(near=True); a.on_power(False); assert a.out == [] and not a.owner, "turned off in a pocket"
