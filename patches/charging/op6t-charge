@@ -20,26 +20,31 @@ def num(path, default=0):
 def chosen(s):
     return s[s.find("[") + 1:s.find("]")] if "[" in s else ""
 
-def describe(cur_ua, volt_uv, now_uah, full_uah, port, charger, limit=100):
-    """Текст для человека или None, если батарея не заряжается."""
+def facts(cur_ua, volt_uv, now_uah, full_uah, port, charger, limit=100):
+    """(откуда, "7,2 Вт", предел в %, "45 мин" или "") или None, если батарея не заряжается."""
     if cur_ua <= 0:
         return None
     if port.startswith("PD"):
         kind = "USB PD"
     else:
         kind = {"DCP": "сетевая зарядка", "CDP": "порт компьютера", "SDP": "порт компьютера, медленно"}.get(charger, "USB")
-    text = f"{kind}: {cur_ua * volt_uv / 1e12:.1f} Вт в батарею".replace(".", ",")
+    left_text = ""
     left = full_uah * limit / 100 - now_uah
     if left > 0:
         # ponytail: по текущему току; последние 15 % идут медленнее, время занижено
         m = round(left / cur_ua * 60)
-        text += f", до {limit} % " + (f"{m // 60} ч {m % 60} мин" if m >= 60 else f"{m} мин")
-    return text
+        left_text = f"{m // 60} ч {m % 60} мин" if m >= 60 else f"{m} мин"
+    return kind, f"{cur_ua * volt_uv / 1e12:.1f} Вт".replace(".", ","), limit, left_text
 
-def current():
+def describe(*args):
+    """Текст для человека или None, если батарея не заряжается."""
+    f = facts(*args)
+    return f and f"{f[0]}: {f[1]} в батарею" + (f", до {f[2]} % {f[3]}" if f[3] else "")
+
+def current(what=describe):
     b, c = PS + "bq27411-0/", PS + "pmi8998-charger/"
     port = next((p for p in glob.glob(PS + "tcpm-source-psy-*") if read(p + "/online") not in ("", "0")), "")
-    return describe(num(b + "current_now"), num(b + "voltage_now"), num(b + "charge_now"), num(b + "charge_full"),
+    return what(num(b + "current_now"), num(b + "voltage_now"), num(b + "charge_now"), num(b + "charge_full"),
                     chosen(read(port + "/usb_type")) if port else "", chosen(read(c + "usb_type")),
                     num(b + "charge_control_end_threshold", 100))
 
@@ -66,7 +71,9 @@ def watch():
                             "/org/freedesktop/UPower/devices/line_power_pmi8998_charger", None, 0, changed)
     GLib.MainLoop().run()
 
-if sys.argv[1:] == ["--selftest"]:
+if __name__ != "__main__":
+    pass                                               # op6t-aod берёт отсюда facts()
+elif sys.argv[1:] == ["--selftest"]:
     assert describe(-200000, 3900000, 1, 2, "C", "SDP") is None
     assert describe(1800000, 4000000, 1200000, 3000000, "PD", "SDP") == "USB PD: 7,2 Вт в батарею, до 100 % 1 ч 0 мин"
     assert describe(500000, 4000000, 2300000, 3000000, "C", "SDP", 80) == "порт компьютера, медленно: 2,0 Вт в батарею, до 80 % 12 мин"

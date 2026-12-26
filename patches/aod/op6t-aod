@@ -10,8 +10,10 @@ Proximity is not watched all the time: one reading before the clock shows, one a
 for a finger or a double tap, as pocketd does. Pocketd leaves the screen alone while NAME is owned.
 
 Raw Wayland client on the connection class of fp-spot, proximity from pocketd. Knobs (environment of the unit):
-  AOD_NITS=5             brightness of the clock; 2..50, OnePlus uses 10 and 50
+  AOD_NITS=2             brightness of the clock in the dark, 1..50; five times that in the sun
   AOD_OFF=23:00-07:00    hours without it, empty = never off
+  AOD_WARM=20:00-23:00   hours of a warm white, as a night light
+  AOD_RED=23:00-07:00    hours of red, which spares eyes used to the dark
   AOD_PANEL_LP=0         10 or 50 = use the panel's low power mode of so many nits (../display/kernel/0066)
 Usage: op6t-aod | op6t-aod --selftest | op6t-aod --png FILE
 """
@@ -37,15 +39,17 @@ gi.require_version("GioUnix", "2.0")
 gi.require_version("GLibUnix", "2.0")
 from gi.repository import GdkPixbuf, Gio, GioUnix, GLib, GLibUnix, Pango, PangoCairo
 
-NITS = min(50, max(2, float(os.environ.get("AOD_NITS", "5"))))
+NITS = min(50, max(1, float(os.environ.get("AOD_NITS", "2"))))
 OFF = os.environ.get("AOD_OFF", "23:00-07:00")
+WARM, RED = os.environ.get("AOD_WARM", "20:00-23:00"), os.environ.get("AOD_RED", "23:00-07:00")
 PANEL_LP = int(os.environ.get("AOD_PANEL_LP", "0"))
 FULL_NITS, GAMMA = 430, 2.2             # the panel at full backlight, and its gamma
 W, H = 1080, 2340                       # panel, physical pixels
 CW, CH = 760, 420                       # the clock's picture
 FX, FY = map(int, os.environ.get("FP_SPOT", "531 2053 100").split()[:2])  # the sensor, as in fp-spot
 FS, FMOVE = 84, 28                      # its mark, and how far that wanders: stays within the sensor's 200 x 200
-FINGER = 0.45                           # pixel value of the mark against the clock: about 1/6 of the light
+FINGER = 0.6                            # pixel value of the mark against the clock: about 1/3 of the light
+TW, TH = 760, 100                       # how the charging goes, two lines under the sensor
 BACKLIGHT = "/sys/class/backlight/ae94000.dsi.0/"
 LP_ATTR = BACKLIGHT + "device/aod"      # ../display/kernel/0066
 NAME = "ru.op6t.Aod"                    # on the session bus while shown: phosh hides its top bar
@@ -69,6 +73,19 @@ def night(spec, now):
 def grey(nits, level, lp=0):
     """Pixel value 0..1 that gives nits at this backlight level, or in the panel's low power mode."""
     return min(1, (nits / (lp or FULL_NITS * max(level, 1) / 1023)) ** (1 / GAMMA))
+
+
+def glow(level):
+    """Pixel value of the clock: the lighter the room, and so the backlight, the more nits."""
+    return grey(NITS * (1 + 4 * level / 1023), level, PANEL_LP)
+
+
+def ink(v, now=None):
+    """Colour of everything shown at this time of day, for pixel value v."""
+    now = now or datetime.datetime.now().time()
+    if night(RED, now):
+        return min(1, v * 1.25), 0, 0                      # red looks darker than white
+    return (v, v * 0.78, v * 0.5) if night(WARM, now) else (v, v, v)
 
 
 def double_tap(prev, cur):
@@ -130,8 +147,7 @@ def picture(level, icons, now):
         x += 72
     # black shapes so far: paint them in the grey that gives the wanted brightness
     cr.set_operator(cairo.OPERATOR_IN)
-    v = grey(NITS, level, PANEL_LP)
-    cr.set_source_rgb(v, v, v)
+    cr.set_source_rgb(*ink(glow(level)))
     cr.paint()
     img.flush()
     return img
@@ -142,23 +158,51 @@ def finger_picture(level):
     img = cairo.ImageSurface(cairo.FORMAT_ARGB32, FS, FS)
     cr = cairo.Context(img)
     cr.translate(FS / 2, FS / 2)
-    v = grey(NITS, level, PANEL_LP) * FINGER
-    cr.set_source_rgb(v, v, v)
-    cr.scale(2, 2)
-    cr.set_line_width(1.2)
+    cr.set_source_rgb(*ink(glow(level) * FINGER))
+    cr.scale(2.25, 2.4)
+    cr.translate(0, 2.8)
+    cr.set_line_width(1)
     cr.set_line_cap(cairo.LINE_CAP_ROUND)
-    cr.set_dash([2.2, 2.9])                                # the round ends add 1.2 to each dash
-    # a start, then curves of three points: two ridges on top, the whorl, the ridge below
-    for (x, y), *curves in (((-10, -15.5), (-3.5, -18.7, 3.5, -18.7, 10, -15.5)),
-                            ((-13, -5), (-7, -13.4, 7, -13.4, 13, -5)),
-                            ((-10.6, 9.8), (-14, -1, -7.5, -5, 0, -5), (7, -5, 11.4, 0, 11.4, 5.4),
-                             (11.4, 11.2, 5.4, 11.4, 3.8, 7.4), (2.5, 4.2, 2.2, 1.6, -1, 1.6),
-                             (-3.5, 1.6, -5, 3.5, -5, 5.6), (-5, 9, -3.2, 11.4, -.8, 13)),
-                            ((-8.2, 14.8), (-3.4, 19, 3.4, 19, 8.2, 14.8))):
+    cr.set_dash([2.6, 2.1])                                # the round ends add 1 to each dash
+    # a start, then curves of three points: a ridge on top as on a Pixel, a whorl as on a Galaxy
+    for (x, y), *curves in (((-9, -15.6), (-3.4, -18.4, 3.4, -18.4, 9, -15.6)),
+                            ((-10.6, 9.3), (-12.2, 6, -12.8, 3, -12.8, 0), (-12.8, -7.2, -7, -12.8, 0, -12.8),
+                             (7, -12.8, 12.7, -7.2, 12.7, -.2), (12.7, 4, 9.5, 6.6, 6.4, 6.6), (2.6, 6.6, 0, 3.5, 0, 0)),
+                            ((-7.6, -3.4), (-6.2, -6.5, -3.2, -8.4, 0, -8.4), (4.8, -8.4, 8.5, -4.8, 8.5, -.8),
+                             (8.5, 2.9, 4.6, 2.9, 4.4, -.6), (4.2, -2.6, 2.4, -4.3, 0, -4.3),
+                             (-2.4, -4.3, -4.2, -2.4, -4.2, 0), (-4.2, 5.5, -1, 9.2, 4.5, 10.6)),
+                            ((-8.5, .7), (-8.2, 5.5, -6, 9.6, -1.9, 12.7))):
         cr.move_to(x, y)
         for c in curves:
             cr.curve_to(*c)
         cr.stroke()
+    img.flush()
+    return img
+
+
+def charge_lines(facts, plugged, percent):
+    """What to say of the charger, a line each; facts are those of op6t-charge."""
+    if facts:
+        kind, watts, limit, left = facts
+        goal = "полной зарядки" if limit >= 100 else f"{limit} %"
+        return [f"{left} до {goal}" if left else "Идёт зарядка", f"{kind} • {watts}"]
+    return [f"Заряжено: {percent}"] if plugged else []
+
+
+def text_picture(level, lines):
+    """The lines, centred in TW x TH, a bit darker than the clock."""
+    img = cairo.ImageSurface(cairo.FORMAT_ARGB32, TW, TH)
+    cr = cairo.Context(img)
+    cr.set_source_rgb(*ink(glow(level) * 0.8))
+    y = 0
+    for text in lines:
+        layout = PangoCairo.create_layout(cr)
+        layout.set_font_description(Pango.FontDescription("Adwaita Sans 34px"))
+        layout.set_text(text, -1)
+        w, h = layout.get_pixel_size()
+        cr.move_to((TW - w) / 2, y)
+        PangoCairo.show_layout(cr, layout)
+        y += h + 4
     img.flush()
     return img
 
@@ -203,6 +247,10 @@ class Aod:
             self.pocket = load("pocketd")
         except (OSError, ImportError) as e:
             log("no proximity:", e)
+        try:
+            self.charge = load("op6t-charge")
+        except (OSError, ImportError) as e:
+            log("no charging:", e)
 
         self.sys = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
         self.ses = Gio.bus_get_sync(Gio.BusType.SESSION, None)
@@ -224,6 +272,9 @@ class Aod:
                                   lambda *a: self.on_sleep(a[5].unpack()[0]))
         self.sys.signal_subscribe("net.reactivated.Fprint", props, "PropertiesChanged", None, None,
                                   sub, lambda *a: self.on_finger(a[5].unpack()[1]))
+        self.sys.signal_subscribe("org.freedesktop.UPower", props, "PropertiesChanged",
+                                  "/org/freedesktop/UPower/devices/line_power_pmi8998_charger", None,
+                                  sub, lambda *a: self.on_plug(a[5].unpack()[1]))
         # the output's power, which phosh alone controls: "active" is a blanked screen
         self.saver = Gio.DBusProxy.new_sync(self.ses, 0, None, "org.gnome.ScreenSaver", "/org/gnome/ScreenSaver",
                                             "org.gnome.ScreenSaver", None)
@@ -240,7 +291,7 @@ class Aod:
         self.surf = None
         self.ready = self.sleeping = self.locked = False
         self.near = None                # covered, None = not asked yet
-        self.asking, self.pocket = [], None
+        self.asking, self.pocket, self.charge = [], None, None
         self.scale = 1
         self.key_at = self.touch_at = -10
         self.taps, self.down = None, None
@@ -287,8 +338,8 @@ class Aod:
         self.surf, self.view = wl.new_id(), wl.new_id()
         wl.send(self.comp, 0, struct.pack("<I", self.surf))
         wl.send(self.viewporter, 1, struct.pack("<II", self.view, self.surf))
-        self.parts = []                                   # the clock, the mark of the sensor
-        for size in ((CW, CH), (FS, FS)):
+        self.parts = []                                   # the clock, the mark of the sensor, the charging
+        for size in ((CW, CH), (FS, FS), (TW, TH)):
             surf, sub, view = wl.new_id(), wl.new_id(), wl.new_id()
             wl.send(self.comp, 0, struct.pack("<I", surf))
             wl.send(self.subcomp, 1, struct.pack("<III", sub, surf, self.surf))
@@ -337,7 +388,9 @@ class Aod:
         look = ((picture(level, self.icons, datetime.datetime.now()),
                  random.randint(0, W - CW), random.randint(300, 1300)),
                 (finger_picture(level), FX - FS // 2 + random.randint(-FMOVE, FMOVE),
-                 FY - FS // 2 + random.randint(-FMOVE, FMOVE)))
+                 FY - FS // 2 + random.randint(-FMOVE, FMOVE)),
+                (text_picture(level, self.charging()), (W - TW) // 2 + random.randint(-60, 60),
+                 random.randint(2150, 2215)))
         old, self.bufs = getattr(self, "bufs", []), []
         for (surf, sub, _, size), (img, x, y) in zip(self.parts, look):
             self.wl.send(sub, 1, struct.pack("<ii", round(x / self.scale), round(y / self.scale)))
@@ -349,6 +402,19 @@ class Aod:
         self.wl.send(self.surf, 6)
         for buf in old:
             self.wl.send(buf, 0)
+
+    def charging(self):
+        try:
+            with open("/sys/class/power_supply/pmi8998-charger/online") as f:
+                plugged = f.read().strip() == "1"
+            return charge_lines(self.charge.current(self.charge.facts), plugged, battery())
+        except (OSError, AttributeError) as e:            # no op6t-charge
+            log("charging:", e)
+            return []
+
+    def on_plug(self, changed):
+        if "Online" in changed and self.on:
+            GLib.timeout_add_seconds(4, lambda: self.on and self.draw() and False)  # the current settles
 
     def unmap(self):
         if not self.surf:
@@ -626,6 +692,10 @@ def selftest():
     assert night("01:00-02:00", t(1, 30)) and not night("01:00-02:00", t(3)) and not night("", t(3))
     assert grey(10, 1) == 1 and 0 < grey(5, 1023) < grey(5, 300) < grey(50, 300) < 1
     assert grey(10, 1023, 10) == 1 and grey(5, 1023, 10) == grey(5, 5, 10) < 1
+    assert grey(2, 10) < glow(1023) * 9 and glow(10) < 1, "dimmer than full in the dark"
+    assert ink(.5, t(12)) == (.5, .5, .5) and ink(.5, t(3))[1:] == (0, 0) and ink(.5, t(21))[0] > ink(.5, t(21))[2] > 0
+    assert charge_lines(("USB PD", "6,7 Вт", 80, "45 мин"), True, "35 %") == ["45 мин до 80 %", "USB PD • 6,7 Вт"]
+    assert charge_lines(None, True, "80 %") == ["Заряжено: 80 %"] and charge_lines(None, False, "80 %") == []
     a = (0, 0.1, 500, 900, 3)
     assert double_tap(a, (0.3, 0.4, 520, 910, 0)) and not double_tap(None, a)
     assert not double_tap(a, (0.6, 0.7, 500, 900, 0)), "too slow"
@@ -686,6 +756,7 @@ if __name__ == "__main__":
                       datetime.datetime.now())
         img.write_to_png(sys.argv[-1])
         finger_picture(1023).write_to_png(sys.argv[-1] + ".finger.png")
+        text_picture(1023, charge_lines(("USB PD", "6,7 Вт", 80, "45 мин"), True, "")).write_to_png(sys.argv[-1] + ".text.png")
     else:
         aod, loop = Aod(), GLib.MainLoop()
         GLibUnix.signal_add(GLib.PRIORITY_HIGH, signal.SIGTERM, loop.quit)
