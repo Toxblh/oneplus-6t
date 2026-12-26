@@ -43,6 +43,8 @@ PANEL_LP = int(os.environ.get("AOD_PANEL_LP", "0"))
 FULL_NITS, GAMMA = 430, 2.2             # the panel at full backlight, and its gamma
 W, H = 1080, 2340                       # panel, physical pixels
 CW, CH = 760, 420                       # the clock's picture
+FX, FY = map(int, os.environ.get("FP_SPOT", "531 2053 100").split()[:2])  # the sensor, as in fp-spot
+FS, FMOVE = 132, 28                     # its mark, and how far that wanders: stays within the sensor's 200 x 200
 BACKLIGHT = "/sys/class/backlight/ae94000.dsi.0/"
 LP_ATTR = BACKLIGHT + "device/aod"      # ../display/kernel/0066
 NAME = "ru.op6t.Aod"                    # on the session bus while shown: phosh hides its top bar
@@ -130,6 +132,28 @@ def picture(level, icons, now):
     v = grey(NITS, level, PANEL_LP)
     cr.set_source_rgb(v, v, v)
     cr.paint()
+    img.flush()
+    return img
+
+
+def finger_picture(level):
+    """A fingerprint in thin grey lines, FS x FS, half as bright as the clock."""
+    img = cairo.ImageSurface(cairo.FORMAT_ARGB32, FS, FS)
+    cr = cairo.Context(img)
+    cr.translate(FS / 2, FS / 2 + 16)                    # the ridges reach further up than down
+    v = grey(NITS / 2, level, PANEL_LP)
+    cr.set_source_rgb(v, v, v)
+    cr.set_line_width(2.5)
+    cr.set_line_cap(cairo.LINE_CAP_ROUND)
+    # ridges: radius, then from and to in degrees, 270 is up
+    for r, *arcs in ((7, (150, 395)), (17, (130, 300), (325, 420)), (27, (115, 215), (235, 410)),
+                     (37, (140, 330), (350, 400)), (47, (160, 250), (268, 385)), (56, (205, 335))):
+        for a, b in arcs:
+            cr.save()
+            cr.scale(0.86, 1.08)
+            cr.arc(0, 0, r, math.radians(a), math.radians(b))
+            cr.restore()
+            cr.stroke()
     img.flush()
     return img
 
@@ -258,10 +282,13 @@ class Aod:
         self.surf, self.view = wl.new_id(), wl.new_id()
         wl.send(self.comp, 0, struct.pack("<I", self.surf))
         wl.send(self.viewporter, 1, struct.pack("<II", self.view, self.surf))
-        self.csurf, self.sub, self.cview = wl.new_id(), wl.new_id(), wl.new_id()
-        wl.send(self.comp, 0, struct.pack("<I", self.csurf))
-        wl.send(self.subcomp, 1, struct.pack("<III", self.sub, self.csurf, self.surf))
-        wl.send(self.viewporter, 1, struct.pack("<II", self.cview, self.csurf))
+        self.parts = []                                   # the clock, the mark of the sensor
+        for size in ((CW, CH), (FS, FS)):
+            surf, sub, view = wl.new_id(), wl.new_id(), wl.new_id()
+            wl.send(self.comp, 0, struct.pack("<I", surf))
+            wl.send(self.subcomp, 1, struct.pack("<III", sub, surf, self.surf))
+            wl.send(self.viewporter, 1, struct.pack("<II", view, surf))
+            self.parts.append((surf, sub, view, size))
         self.lsurf = wl.new_id()
         wl.send(self.layer_shell, 0, struct.pack("<III", self.lsurf, self.surf, 0)
                 + struct.pack("<I", 3) + self.fp.wl_str("op6t-aod"))
@@ -281,12 +308,13 @@ class Aod:
         self.wl.send(self.view, 2, struct.pack("<ii", w, h))
         self.wl.send(self.surf, 1, struct.pack("<Iii", self.buffer(b"\0\0\0\xff", 1, 1), 0, 0))
         self.wl.send(self.surf, 9, struct.pack("<iiii", 0, 0, 1, 1))
-        # touches on the clock belong to the black surface as well
+        # touches on the clock and the mark belong to the black surface as well
         none = self.wl.new_id()
         self.wl.send(self.comp, 1, struct.pack("<I", none))
-        self.wl.send(self.csurf, 5, struct.pack("<I", none))
+        for surf, _, view, size in self.parts:
+            self.wl.send(surf, 5, struct.pack("<I", none))
+            self.wl.send(view, 2, struct.pack("<ii", *(round(v / self.scale) for v in size)))
         self.wl.send(none, 0)
-        self.wl.send(self.cview, 2, struct.pack("<ii", round(CW / self.scale), round(CH / self.scale)))
         first, self.ready = not self.ready, True
         self.draw()
         if first:
@@ -300,23 +328,28 @@ class Aod:
                 level = int(f.read())
         except OSError:
             level = 1023
-        img = picture(level, self.icons, datetime.datetime.now())
         # somewhere else every minute, so that nothing burns in
-        x, y = random.randint(0, W - CW), random.randint(300, 1300)
-        self.wl.send(self.sub, 1, struct.pack("<ii", round(x / self.scale), round(y / self.scale)))
-        old, self.cbuf = getattr(self, "cbuf", None), self.buffer(bytes(img.get_data()), CW, CH)
-        self.wl.send(self.csurf, 1, struct.pack("<Iii", self.cbuf, 0, 0))
-        self.wl.send(self.csurf, 9, struct.pack("<iiii", 0, 0, CW, CH))
-        self.wl.send(self.csurf, 6)
+        look = ((picture(level, self.icons, datetime.datetime.now()),
+                 random.randint(0, W - CW), random.randint(300, 1300)),
+                (finger_picture(level), FX - FS // 2 + random.randint(-FMOVE, FMOVE),
+                 FY - FS // 2 + random.randint(-FMOVE, FMOVE)))
+        old, self.bufs = getattr(self, "bufs", []), []
+        for (surf, sub, _, size), (img, x, y) in zip(self.parts, look):
+            self.wl.send(sub, 1, struct.pack("<ii", round(x / self.scale), round(y / self.scale)))
+            buf = self.buffer(bytes(img.get_data()), *size)
+            self.wl.send(surf, 1, struct.pack("<Iii", buf, 0, 0))
+            self.wl.send(surf, 9, struct.pack("<iiii", 0, 0, *size))
+            self.wl.send(surf, 6)
+            self.bufs.append(buf)
         self.wl.send(self.surf, 6)
-        if old:
-            self.wl.send(old, 0)
+        for buf in old:
+            self.wl.send(buf, 0)
 
     def unmap(self):
         if not self.surf:
             return
-        for obj, op in ((self.cview, 0), (self.sub, 0), (self.csurf, 0), (self.lsurf, 7),
-                        (self.view, 0), (self.surf, 0)):
+        for obj, op in (*((o, 0) for surf, sub, view, _ in self.parts for o in (view, sub, surf)),
+                        (self.lsurf, 7), (self.view, 0), (self.surf, 0)):
             self.wl.send(obj, op)
         self.surf, self.ready = None, False
 
@@ -647,6 +680,7 @@ if __name__ == "__main__":
         img = picture(1023, [i for i in map(app_icon, (["sm.puri.Chatty"], ["org.gnome.Calls"])) if i],
                       datetime.datetime.now())
         img.write_to_png(sys.argv[-1])
+        finger_picture(1023).write_to_png(sys.argv[-1] + ".finger.png")
     else:
         aod, loop = Aod(), GLib.MainLoop()
         GLibUnix.signal_add(GLib.PRIORITY_HIGH, signal.SIGTERM, loop.quit)

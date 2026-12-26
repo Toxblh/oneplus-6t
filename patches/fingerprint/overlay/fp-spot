@@ -153,15 +153,16 @@ class Spot:
         # One pool: the spot waiting and lit, then 256 black pixels of every
         # opacity. A pixel stretched over the screen dims it, the spot lies on top.
         self.D = 2 * R + 1
-        pixels = b"".join(draw_marks()) + b"".join(bytes((0, 0, 0, a)) for a in range(256))
+        # Third look: nothing, while op6t-aod shows its own thin mark
+        pixels = b"".join(draw_marks()) + bytes(self.D * self.D * 4) + b"".join(bytes((0, 0, 0, a)) for a in range(256))
         fd = os.memfd_create("fp-spot")
         os.write(fd, pixels)
         self.pool = wl.new_id()
         wl.send(shm, 0, struct.pack("<Ii", self.pool, len(pixels)), fds=[fd])
         os.close(fd)
-        self.marks = [self.shm_buffer(i * self.D * self.D * 4, self.D) for i in range(2)]
+        self.marks = [self.shm_buffer(i * self.D * self.D * 4, self.D) for i in range(3)]
         self.shades = {}
-        self.surf, self.ready, self.alpha, self.lit = None, False, 0, False
+        self.surf, self.ready, self.alpha, self.lit, self.aod = None, False, 0, False, False
         self.frame, self.then, self.then_at = None, None, None
 
     def shm_buffer(self, offset, side):
@@ -187,9 +188,9 @@ class Spot:
             self.flush()
             return
         if alpha not in self.shades:
-            self.shades[alpha] = self.shm_buffer((2 * self.D * self.D + alpha) * 4, 1)
+            self.shades[alpha] = self.shm_buffer((3 * self.D * self.D + alpha) * 4, 1)
         # The child's commit takes effect with the parent's: both change in one frame
-        self.wl.send(self.dsurf, 1, struct.pack("<Iii", self.marks[lit], 0, 0))
+        self.wl.send(self.dsurf, 1, struct.pack("<Iii", self.marks[1 if lit else 2 * self.aod], 0, 0))
         self.wl.send(self.dsurf, 9, struct.pack("<iiii", 0, 0, self.D, self.D))
         self.wl.send(self.dsurf, 6)
         self.wl.send(self.surf, 1, struct.pack("<Iii", self.shades[alpha], 0, 0))
@@ -378,11 +379,22 @@ def main():
     needed_re = re.compile(r"'finger-needed': <(true|false)>")
     present_re = re.compile(r"'finger-present': <(true|false)>")
     mon, hide_at = None, None
+    aod = subprocess.Popen(["gdbus", "monitor", "--session", "--dest", "ru.op6t.Aod"],
+                           stdout=subprocess.PIPE, text=True, bufsize=1)
     while True:
         if mon is None or mon.poll() is not None:
             mon = subprocess.Popen(["gdbus", "monitor", "--system", "--dest", "net.reactivated.Fprint"],
                                    stdout=subprocess.PIPE, text=True, bufsize=1)
-        if mon.stdout in wait(spot, hide_at, mon.stdout):
+        ready = wait(spot, hide_at, mon.stdout, aod.stdout)
+        if aod.stdout in ready:
+            line = aod.stdout.readline()
+            if not line:
+                raise SystemExit("session bus gone")
+            if " owned by " in line or "does not have an owner" in line:
+                spot.aod = " owned by " in line
+                if spot.then is None:                     # else the fade's next frame shows it
+                    spot.light(spot.lit, spot.alpha)
+        if mon.stdout in ready:
             line = mon.stdout.readline()
             if not line:
                 mon.wait()
