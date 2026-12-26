@@ -1,0 +1,134 @@
+From 8a8aa975bc752463fdd4d87d967f85fee6642c02 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 20:52:22 +0000
+Subject: [PATCH] Photos: the picture where the tapped thing is sharpest leads
+
+A sharp wall behind a blurred face has more texture, and used to be taken for the reference. The newest pictures are left
+out when the lens or the exposure was still on the move. PPP_PLAN=frames,long tries other bursts.
+---
+ src/camera-private.h |  2 +-
+ src/camera.c         | 21 ++++++++++++---------
+ src/process.c        | 13 +++++++++----
+ src/process.h        |  1 +
+ 4 files changed, 23 insertions(+), 14 deletions(-)
+
+diff --git a/src/camera-private.h b/src/camera-private.h
+index 7e6f367..ba9df2f 100644
+--- a/src/camera-private.h
++++ b/src/camera-private.h
+@@ -55,7 +55,7 @@ typedef struct { guint8 *map; size_t len; int fd; guint8 *raw; /* CAMSS: the dri
+ #define PPP_PIXEL_FILTER (V4L2_CID_USER_BASE + 0x1f00)   /* front, only with the driver from driver/ */
+ #define NBLACK 6            /* frames without light that a long shot takes along */
+ #define PATCHES (32 * 24)
+-typedef struct Shot { guint8 *f[32]; int n, target; int nlong; float ratio; gint parts; /* the last nlong frames have ratio times the light; parts: threads still filling f[] */ gboolean dark, plain; gboolean fixed; /* exposure chosen for this burst */ float us, gain; double rg, bg, ev, zoom; char *path; int orient; gboolean raw; PppDone done; gpointer data; gint64 t0; char *error; int used; double secs; int flash, calm; float dark_ev; gint64 fired; /* see flash_step */ float ease; /* gain the engine's noise is told for, of the real one */ const Model *m; int mb; float (*seen)[32 * 24][4]; /* patches of every frame, against the table's black level */ float bk[32 * 24][4]; int nbk; float over[4]; /* the same of frames without light, see black_frame; astro: what they said */ struct Shot *next; struct Astro *astro; GAsyncQueue *q; gint64 limit; PppQuick quick; gpointer quick_data; } Shot;
++typedef struct Shot { guint8 *f[32]; int n, target; int nlong; float ratio; gint parts; /* the last nlong frames have ratio times the light; parts: threads still filling f[] */ gboolean dark, plain; gboolean fixed; /* exposure chosen for this burst */ float us, gain; double rg, bg, ev, zoom; char *path; int orient; gboolean raw; PppDone done; gpointer data; gint64 t0; char *error; int used; double secs; int flash, calm; float dark_ev; gint64 fired; /* see flash_step */ float ease; /* gain the engine's noise is told for, of the real one */ const Model *m; int mb; float spot[2]; /* the tapped place, 0: none */ float (*seen)[32 * 24][4]; /* patches of every frame, against the table's black level */ float bk[32 * 24][4]; int nbk; float over[4]; /* the same of frames without light, see black_frame; astro: what they said */ struct Shot *next; struct Astro *astro; GAsyncQueue *q; gint64 limit; PppQuick quick; gpointer quick_data; } Shot;
+ 
+ /* what the viewfinder needs of the newest frame, under a lock of its own */
+ enum { TILES = 16 * 12 };
+diff --git a/src/camera.c b/src/camera.c
+index ca41737..8c3c4a8 100644
+--- a/src/camera.c
++++ b/src/camera.c
+@@ -646,16 +646,16 @@ static void calibrate(Shot *s)
+ }
+ static void work(gpointer p, gpointer data)
+ {
+-	(void) data; Shot *s = p; if (s->dark) { calibrate(s); for (int i = 0; i < s->n; i++) g_free(s->f[i]); g_idle_add(finished, s); return; } const PppEngine *e = s->m->eng; guint8 *rgb = g_try_malloc((size_t) e->out_w * e->out_h * 3); PppShot in = { s->gain * s->ease, s->rg, s->bg, s->ev, s->zoom >= 1.95 ? 2 : 0, 10, s->plain, s->nlong, s->ratio, s->gain * s->ease }; PppReport r = { 0 };
++	(void) data; Shot *s = p; if (s->dark) { calibrate(s); for (int i = 0; i < s->n; i++) g_free(s->f[i]); g_idle_add(finished, s); return; } const PppEngine *e = s->m->eng; guint8 *rgb = g_try_malloc((size_t) e->out_w * e->out_h * 3); PppShot in = { s->gain * s->ease, s->rg, s->bg, s->ev, s->zoom >= 1.95 ? 2 : 0, 10, s->plain, s->nlong, s->ratio, s->gain * s->ease }; if (s->spot[0] > 0) { const float a = .08f, b = a * e->w / e->h; memcpy(in.spot, (float[4]) { MAX(s->spot[0] - a, 0), MAX(s->spot[1] - b, 0), MIN(s->spot[0] + a, 1), MIN(s->spot[1] + b, 1) }, sizeof in.spot); } PppReport r = { 0 };
+ 	black_fix(s); g_free(s->seen); s->seen = NULL;
+ 	if (s->raw) { /* the burst itself, for tools/develop and the lab scripts */
+-		g_autofree char *dir = g_strconcat(s->path, ".raw", NULL); g_mkdir_with_parents(dir, 0755); g_autofree char *m = g_strdup_printf("%s/00.txt", dir), *t = g_strdup_printf("focus 0\nexposure_us %.1f\ngain %.4f\ncount %d\nbits 10\nlong %d %.3f\n", s->us, s->gain, s->n, s->nlong, s->ratio); g_file_set_contents(m, t, -1, NULL);
++		g_autofree char *dir = g_strconcat(s->path, ".raw", NULL); g_mkdir_with_parents(dir, 0755); g_autofree char *m = g_strdup_printf("%s/00.txt", dir), *t = g_strdup_printf("focus 0\nspot %.3f %.3f\nexposure_us %.1f\ngain %.4f\ncount %d\nbits 10\nlong %d %.3f\n", s->spot[0], s->spot[1], s->us, s->gain, s->n, s->nlong, s->ratio); g_file_set_contents(m, t, -1, NULL);
+ 		for (int i = 0; i < s->n; i++) { g_autofree char *q = g_strdup_printf("%s/00-%02d.raw", dir, i); FILE *f = fopen(q, "wb"); if (f) { fwrite(s->f[i], e->w * 2, e->h, f); fclose(f); } }
+ 	}
+ 	if (!rgb || e->develop(s->f, s->n, &in, rgb, &r)) s->error = g_strdup("Не хватило памяти для обработки"); else if (!write_jpeg(s, rgb, &r)) s->error = g_strdup_printf("Не удалось сохранить снимок: %s", g_strerror(errno));
+ 	for (int i = 0; i < s->n; i++) g_free(s->f[i]);
+ 	free(r.gain); g_free(rgb); s->used = r.used; s->secs = (g_get_monotonic_time() - s->t0) / 1e6;
+-	g_message("shot: %d/%d frames, %.0f us x%.1f, shake %.1f px, align %.0f merge %.0f finish %.0f ms, saved after %.1f s", r.used, s->n, s->us, s->gain, r.shake, r.ms_align, r.ms_merge, r.ms_finish, s->secs); g_idle_add(finished, s);
++	g_message("shot: %d/%d frames, the %d. leads, %.0f us x%.1f, shake %.1f px, align %.0f merge %.0f finish %.0f ms, saved after %.1f s", r.used, s->n, r.reference + 1, s->us, s->gain, r.shake, r.ms_align, r.ms_merge, r.ms_finish, s->secs); g_idle_add(finished, s);
+ }
+ 
+ /* one photo at a time; the queue outlives the camera, so it can be closed at once */
+@@ -810,7 +810,7 @@ void ppp_camera_shoot(PppCamera *c, const char *path, int orient, PppMode mode,
+ {
+ 	const gboolean fast = mode == PPP_MODE_FAST; if (fast) mode = PPP_MODE_PHOTO;
+ 	Shot *s = g_new0(Shot, 1); s->m = c->m; s->plain = c->plain; s->path = g_strdup(path); s->orient = orient; s->raw = raw; s->done = done; s->data = data; s->t0 = g_get_monotonic_time(); g_atomic_int_inc(&pending);
+-	g_mutex_lock(&c->lock); s->rg = c->rg; s->bg = c->bg; s->ev = c->ev; s->zoom = c->zoom; if (mode == PPP_MODE_PHOTO && front_whole(c)) s->m = &FRONT_WHOLE; s->ease = c->m == s->m ? PPP_EASE(c) : 1;
++	g_mutex_lock(&c->lock); s->rg = c->rg; s->bg = c->bg; s->ev = c->ev; s->zoom = c->zoom; if (c->tapped && !c->m->front) { s->spot[0] = c->roix; s->spot[1] = c->roiy; } if (mode == PPP_MODE_PHOTO && front_whole(c)) s->m = &FRONT_WHOLE; s->ease = c->m == s->m ? PPP_EASE(c) : 1;
+ 	if (mode == PPP_MODE_PHOTO && c->want && !c->want->flash && (!c->want->fixed || c->want->nlong) && !c->failure) { /* a second tap while the first burst is still coming in: next in line */
+ 		s->target = s->zoom >= 1.95 ? HOLD : BURST; Shot *l = c->want; int k = 0; while (l->next) { l = l->next; k++; }
+ 		if (k < 3 && reserve(s, s->target * frame_mb(s))) { l->next = s; g_mutex_unlock(&c->lock); return; }
+@@ -848,16 +848,19 @@ void ppp_camera_shoot(PppCamera *c, const char *path, int orient, PppMode mode,
+ 	}
+ 	/* newest frames first, as long as exposure is the same and the lens was at rest */
+ 	Copy *k = g_new0(Copy, 1); k->c = c; k->s = s; const Buf *l = &c->b[c->held[c->nheld - 1]]; s->us = l->us; s->gain = l->gain; int keep = c->nfrozen ? 0 : c->nheld; /* the previous burst is still being copied: take the next frames */
+-	const int want = s->zoom >= 1.95 ? HOLD : BURST; /* super-resolution lives on samples */
++	int want = s->zoom >= 1.95 ? HOLD : BURST; /* super-resolution lives on samples */
++	const char *plan = g_getenv("PPP_PLAN"); int tail = 2; if (plan) sscanf(plan, "%d,%d", &want, &tail); want = CLAMP(want, 1, HOLD); tail = CLAMP(tail, 0, 4); /* tests: frames at once, long frames after */
++	/* the newest ones may have caught the lens or the exposure on the move: back to the last at rest */
++	int top = keep - 1; while (top > 0 && keep - top < 5 && !c->b[c->held[top]].steady) top--; if (keep && c->b[c->held[top]].steady) { l = &c->b[c->held[top]]; s->us = l->us; s->gain = l->gain; } else top = keep - 1; const int newer = keep - 1 - top; if (keep) keep = top + 1;
+ 	while (keep > 0 && s->n < want) { int id = c->held[keep - 1]; const Buf *q = &c->b[id]; if (s->n && (q->us != l->us || q->gain != l->gain || ABS(q->focus - l->focus) > 2 || !q->steady)) break; k->id[s->n++] = id; keep--; }
+-	if (s->n < BURST - 2 || c->fstate == PPP_FOCUS_SEEKING || c->climb) { /* the scene has just changed: let focus and exposure settle, then take new frames */
++	if (s->n < MIN(want, BURST - 2) || c->fstate == PPP_FOCUS_SEEKING || c->climb) { /* the scene has just changed: let focus and exposure settle, then take new frames */
+ 		s->n = 0; s->target = want; c->want = s; c->wskip = 0; g_mutex_unlock(&c->lock); g_free(k); return;
+ 	}
+-	c->nheld = keep; c->nfrozen = s->n; s->parts = 1;
++	memmove(c->held + keep, c->held + top + 1, newer * sizeof *c->held); c->nheld = keep + newer; c->nfrozen = s->n; s->parts = 1;
+ 	/* Deep shadows get two frames of up to four times the light, right after the burst; no longer than the hand allows. */
+ 	int dim = 0; for (int i = 0; i < TILES; i++) dim += c->tile[i] < 10; const char *force = g_getenv("PPP_BRACKET"); const float longer = force ? 4 * s->us : MIN(4 * s->us, c->tmax);
+-	if (c->m->camss && !fast && !c->m->front && s->zoom < 1.95 && longer >= 2 * s->us && (force || dim > TILES / 12) && reserve(s, 2 * frame_mb(s))) {
+-		s->nlong = 2; s->ratio = longer / s->us; s->target = s->n + s->nlong; s->fixed = TRUE; s->parts = 2; c->saved_us = c->tus; c->saved_gain = c->tgain; ppp_expose(c, longer, s->gain); c->want = s; c->wskip = 0;
++	if (c->m->camss && !fast && !c->m->front && s->zoom < 1.95 && longer >= 2 * s->us && tail && (force || dim > TILES / 12) && reserve(s, tail * frame_mb(s))) {
++		s->nlong = tail; s->ratio = longer / s->us; s->target = s->n + s->nlong; s->fixed = TRUE; s->parts = 2; c->saved_us = c->tus; c->saved_gain = c->tgain; ppp_expose(c, longer, s->gain); c->want = s; c->wskip = 0;
+ 	}
+ 	g_mutex_unlock(&c->lock); g_thread_unref(g_thread_new("copy", copy_run, k));
+ }
+diff --git a/src/process.c b/src/process.c
+index d138600..07bcf1e 100644
+--- a/src/process.c
++++ b/src/process.c
+@@ -538,12 +538,13 @@ static void prep(int i, void *p)
+  * of it, and smeared frames used to pass for sharp ones. NOISE_LAP was measured on
+  * featureless noisy frames, gains 1 to 16. */
+ #define NOISE_LAP 4.4f
+-static double sharpness(const Job *j, int i, double *noise)
++static double sharpness(const Job *j, int i, const float r[4], double *noise)
+ {
+ 	const Pyr *p = &j->pyr[i];
+ 	int w = p->w[1], h = p->h[1]; uint64_t s = 0, m = 0; size_t k = 0;
+-	for (int y = 4; y < h - 4; y += 2) { const uint16_t *a = p->l[1] + (size_t) y * w; for (int x = 4; x < w - 4; x++) { int d = 4 * a[x] - a[x - 1] - a[x + 1] - a[x - w] - a[x + w]; d = d * d; s += d > 25600 ? 25600 : d; m += a[x]; } k += w - 8; }
+-	*noise = NOISE_LAP * k * (j->shots[i] * MAX(m * .25 / k - j->black, 0) + j->reads[i]);
++	const int x0 = MAX(4, (int) (r[0] * w)), x1 = MIN(w - 4, (int) (r[2] * w)), y0 = MAX(4, (int) (r[1] * h) & ~1), y1 = MIN(h - 4, (int) (r[3] * h));
++	for (int y = y0; y < y1; y += 2) { const uint16_t *a = p->l[1] + (size_t) y * w; for (int x = x0; x < x1; x++) { int d = 4 * a[x] - a[x - 1] - a[x + 1] - a[x - w] - a[x + w]; d = d * d; s += d > 25600 ? 25600 : d; m += a[x]; } k += MAX(x1 - x0, 0); }
++	*noise = NOISE_LAP * k * (j->shots[i] * MAX(m * .25 / MAX(k, 1) - j->black, 0) + j->reads[i]);
+ 	return (double) s;
+ }
+ 
+@@ -1374,7 +1375,11 @@ static int develop(uint8_t **frames, int n, const PppShot *shot, uint8_t *rgb, P
+ 	par(H/32, find_warm, j);
+ 	par(n, prep, j);
+ 	if (j->failed) goto done;
+-	double best = -1; for (int i = 0; i < n; i++) { double z, s = sharpness(j, i, &z);
++	/* What the photo is of decides, when there is something to see there: a sharp wall behind a blurred face is more texture than the
++	 * other way round, and used to win. */
++	static const float ALL[4] = { 0, 0, 1, 1 }; const float *look = shot->spot[2] > shot->spot[0] && shot->spot[3] > shot->spot[1] ? shot->spot : ALL;
++	if (look != ALL) { double top = 0; for (int i = 0; i < n; i++) { double z, s = sharpness(j, i, look, &z); top = MAX(top, s / MAX(z, 1e-9)); } if (top < 1.5) look = ALL; }
++	double best = -1; for (int i = 0; i < n; i++) { double z, s = sharpness(j, i, look, &z);
+ 		s = MAX(s - z, 0) + .03 * z; /* the share in reserve: where only noise is left, all frames count alike */ j->sharp[i] = s; if (s > best && j->light[i] == 1) { best = s; j->ref = i; } }
+ 	float rg = shot->wb_r, bg = shot->wb_b; if (rg <= 0 || bg <= 0) estimate_light(frames[j->ref], W * (1+j->wide), 1+j->wide, &rg, &bg);
+ 	lens_for(warmth(rg, bg)); color(rg, bg, j->m, j->wb);
+diff --git a/src/process.h b/src/process.h
+index ded8d74..e5f774f 100644
+--- a/src/process.h
++++ b/src/process.h
+@@ -12,6 +12,7 @@ typedef struct {
+ 	int bits;               /* 0 or 8: uint8_t, 10: native uint16_t with bits 0..9 populated */
+ 	int plain;              /* front: taken with the sensor's pixel filter off */
+ 	int nlong; float ratio, long_gain; /* the last nlong frames were exposed ratio times longer, at long_gain */
++	float spot[4];          /* what the photo is of, x0 y0 x1 y1 of the developed area, 0..1: the frame where this is sharpest leads. Zeros: the whole */
+ } PppShot;
+ 
+ #define PPP_LIVE 3              /* bytes_per_sample for memory straight from the camera driver: high 8 bits first, low 2 on top of the second byte */
+-- 
+2.50.1
+

@@ -1,0 +1,98 @@
+From cdd1a143f7b2c221f7abc6eca76cc71d7c00f779 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 20:52:22 +0000
+Subject: [PATCH] 4K films: phase focus and the chosen thing as in 1080p
+
+A blur that darkens the spot is no longer mistaken for a change of light.
+---
+ src/camera.c |  4 ++--
+ src/video.c  | 19 +++++++++++++++----
+ 2 files changed, 17 insertions(+), 6 deletions(-)
+
+diff --git a/src/camera.c b/src/camera.c
+index 8c3c4a8..2d6ae45 100644
+--- a/src/camera.c
++++ b/src/camera.c
+@@ -114,7 +114,7 @@ static gboolean camss_setup(PppCamera *c, int m, struct media_entity_desc *e, in
+ 		struct v4l2_subdev_selection a = { .which = V4L2_SUBDEV_FORMAT_ACTIVE, .pad = 0, .target = V4L2_SEL_TGT_COMPOSE, .r = all }, b = { .which = V4L2_SUBDEV_FORMAT_ACTIVE, .pad = 1, .target = V4L2_SEL_TGT_CROP, .r = all };
+ 		if (fx >= 0) { if (link_set(m, csid->id, 4, pix->id, 0, TRUE)) { if (fmt_set(fc, 4, in, c->rw, c->rh) && fmt_set(fx, 0, in, c->rw, c->rh) && !ioctl(fx, VIDIOC_SUBDEV_S_SELECTION, &a) && !ioctl(fx, VIDIOC_SUBDEV_S_SELECTION, &b)) c->ifd = node(vi); else link_set(m, csid->id, 4, pix->id, 0, FALSE); } close(fx); } }
+ 	g_snprintf(name, sizeof name, "msm_vfe%d_rdi1", K); struct media_entity_desc *side = find(e, n, name); if (side) link_set(m, csid->id, 2, side->id, 0, FALSE);
+-	if (ok && c->film && side && c->bin == 1 && k->eng == &ppp_imx519_film && c->lfd >= 0 && !g_getenv("PPP_NO_PHASE")) { /* the phase statistics beside the picture */
++	if (ok && c->film && side && c->bin == 1 && (k->eng == &ppp_imx519_film || k->eng == &ppp_imx519_4k) && c->lfd >= 0 && !g_getenv("PPP_NO_PHASE")) { /* the phase statistics beside the picture */
+ 		g_snprintf(name, sizeof name, "msm_vfe%d_video1", K); struct media_entity_desc *vp = find(e, n, name); const int fs = vp ? node(side) : -1;
+ 		if (fs >= 0) { if (link_set(m, csid->id, 2, side->id, 0, TRUE)) { if (fmt_set(fc, 2, MEDIA_BUS_FMT_META_10, c->rw, c->rh) && fmt_set(fs, 0, MEDIA_BUS_FMT_META_10, c->rw, c->rh)) c->phfd = node(vp); else link_set(m, csid->id, 2, side->id, 0, FALSE); } close(fs); } }
+ 	close(m); close(fp); close(fc); close(fr); if (!ok) { errno = err ? err : EINVAL; FAIL("Камера не приняла режим %dx%d", c->rw, c->rh); }
+@@ -403,7 +403,7 @@ static void follow(PppCamera *c, const Buf *b)
+ 		if (!tap) {
+ 			if (c->cref <= 0) { c->cref = v; c->clow = 0; return; }
+ 			if (c->film) { /* What was found stays. Only a loss of sharpness is a reason to look, not a change of light, and not again and again. */
+-				if (fabsf(c->gain / MAX(c->cgain, .01f) - 1) > .1f) { c->cgain = c->gain; c->cref = v; c->clow = 0; return; }
++				if (fabsf(c->gain / MAX(c->cgain, .01f) - 1) > .1f && v > .6f * c->cref /* a blur darkens the spot as well: that is no excuse */) { c->cgain = c->gain; c->cref = v; c->clow = 0; return; }
+ 				if (v > .8f * c->cref) { c->cref += (v > c->cref ? .1f : .01f) * (v - c->cref); c->clow = 0; return; }
+ 				if (g_get_monotonic_time() - c->cswept < (G_USEC_PER_SEC * 2ll << MIN(c->vain, 4))) return; }
+ 			else if (fabsf(v - c->cref) < .12f * c->cref) { c->cref += .03f * (v - c->cref); c->clow = 0; return; }
+diff --git a/src/video.c b/src/video.c
+index 0735900..2304c15 100644
+--- a/src/video.c
++++ b/src/video.c
+@@ -31,7 +31,7 @@ struct Video {
+ 	struct { guint8 *map; size_t len; int fd; guint n; } b[NB]; int nb, held[2], nheld;
+ 	/* camera path: x, y in canvas px, roll in radians; index is the frame number % HIST */
+ 	float path[HIST][3], soft[3]; gint64 stamp[HIST]; guint n; float rho; int level;
+-	guint8 *lum[2][2]; float vel[3]; int fifo[NB], nfifo; gboolean stopping; GAsyncQueue *jobs; GQueue line; struct Encoder *enc; GThread *filmer, *film_thread;
++	guint8 *lum[2][2]; guint8 *low[2][2]; /* 4K: an eighth and a sixteenth of the picture, for the chosen thing alone */ float vel[3]; int fifo[NB], nfifo; gboolean stopping; GAsyncQueue *jobs; GQueue line; struct Encoder *enc; GThread *filmer, *film_thread;
+ 	struct rkisp1_params_cfg *par[NP]; size_t plen; gboolean pbusy[NP]; gboolean pon;
+ 	guint8 lin[256]; float linf[256];
+ 	gboolean pvalid; float blackgain;   /* the gain the ISP's black level was set for */
+@@ -334,6 +334,7 @@ void ppp_film_new(PppCamera *c)
+ {
+ 	Video *v = c->v = g_new0(Video, 1); v->orient = 1; v->level = c->steadiness; ppp_film_crop(c); const PppEngine *e = c->m->eng;
+ 	if (CALM(c)) { for (int i = 0; i < 4; i++) v->lum[i / 2][i % 2] = g_malloc0((size_t) e->w * e->h / 16); c->quarter = g_malloc0((size_t) e->w * e->h / 8); }
++	else if (c->film->slow == 1) { for (int i = 0; i < 4; i++) v->low[i / 2][i % 2] = g_malloc0((size_t) e->w * e->h / 64); c->quarter = g_malloc0((size_t) e->w * e->h / 8); }
+ }
+ static void film_room(const PppCamera *c, float r[3])
+ {
+@@ -346,13 +347,23 @@ static void prey(PppCamera *c, const guint8 *q4, int w, int h, const float d[3])
+ 	Track *t = &c->prey; if (!c->tapped) { t->state = TRACK_NONE; c->aim = 0; return; }
+ 	if (c->aim == 1) { if (!track_start(t, q4, w, h, c->roix * w, c->roiy * h)) t->state = TRACK_NONE; c->aim = 0; } else track_step(t, q4, w, h, d[0] / 4, d[1] / 4);
+ 	if (c->aim == 2) { track_learn(t, q4, w, h); c->aim = 0; }
+-	if (t->state == TRACK_NONE) { c->roix = CLAMP(c->roix + d[0] / c->m->eng->w, .05f, .95f); c->roiy = CLAMP(c->roiy + d[1] / c->m->eng->h, .05f, .95f); return; } /* a plain place: with the camera */
++	if (t->state == TRACK_NONE) { c->roix = CLAMP(c->roix + d[0] / 4 / w, .05f, .95f); c->roiy = CLAMP(c->roiy + d[1] / 4 / h, .05f, .95f); return; } /* a plain place: with the camera */
+ 	c->roix = CLAMP(t->x / w, .02f, .98f); c->roiy = CLAMP(t->y / h, .02f, .98f); if (t->state != TRACK_LOST) return;
+ 	t->state = TRACK_NONE; if (c->locked) return; c->tapped = FALSE; c->roix = c->roiy = .5f; c->gvar = 0; g_message("focus: the chosen thing is gone, back to the middle");
+ }
+ /* shift and roll since the last picture, 30 times a second; the green samples of every fourth row, evenly lit whatever the exposure does */
++static void half(const guint8 *s, int w, int h, guint8 *o) { for (int j = 0; j < h / 2; j++, s += 2 * w) for (int i = 0; i < w / 2; i++) *o++ = (s[2 * i] + s[2 * i + 1] + s[w + 2 * i] + s[w + 2 * i + 1] + 2) >> 2; }
++/* 4K is not steadied by the picture, but focus and exposure go with the chosen thing there too */
++static void path_low(PppCamera *c)
++{
++	Video *v = c->v; const PppEngine *e = c->m->eng; const int W4 = e->w / 4 & ~1, W = e->w / 8 & ~1, H = (e->h / 4 & ~1) / 2 & ~1, cur = v->n & 1, up = CLAMP((int) (64 * 48 / MAX(c->track, 1)), 32, 1024), black = 16 * e->black; guint8 *q = v->low[cur][0];
++	for (int j = 0; j < H; j++) { const guint16 *s = c->quarter + 2 * j * W4, *t = s + W4; for (int i = 0; i < W; i++) q[j * W + i] = CLAMP(((s[2 * i] + s[2 * i + 1] + t[2 * i] + t[2 * i + 1] - black) * up) >> 10, 0, 255); }
++	half(q, W, H, v->low[cur][1]); float d[3] = { 0 }, vel[3]; for (int a = 0; a < 3; a++) vel[a] = v->vel[a] / 2; if (v->pvalid) steady_motion(v->low[!cur][0], v->low[!cur][1], q, v->low[cur][1], W, H, vel, d);
++	v->pvalid = TRUE; g_mutex_lock(&c->lock); prey(c, q, W, H, d); v->n++; for (int a = 0; a < 3; a++) v->vel[a] = 2 * d[a]; g_mutex_unlock(&c->lock);
++}
+ void ppp_film_path(PppCamera *c)
+ {
++	if (c->v && c->v->low[0][0]) { path_low(c); return; }
+ 	Video *v = c->v; if (!v || !v->lum[0][0]) return; const PppEngine *e = c->m->eng; const int W4 = e->w / 4 & ~1, H4 = e->h / 4 & ~1, W8 = W4 / 2, H8 = H4 / 2, cur = v->n & 1, up = CLAMP((int) (64 * 48 / MAX(c->track, 1)), 32, 1024), black = 4 * e->black;
+ 	guint8 *q4 = v->lum[cur][0], *q8 = v->lum[cur][1]; const guint16 *s = c->quarter; int k = 0;
+ #ifdef __ARM_NEON
+@@ -365,7 +376,7 @@ void ppp_film_path(PppCamera *c)
+ 	for (int a = 0; a < 3; a++) { v->vel[a] = d[a]; P[a] = old[a] + d[a]; const float x = P[a] - v->soft[a], f = fabsf(x) / lim[a]; v->soft[a] = CLAMP(v->soft[a] + x * MIN(g + .5f * f * f * f, 1), P[a] - lim[a], P[a] + lim[a]); }
+ 	g_mutex_unlock(&c->lock);
+ }
+-gboolean ppp_film_step(const PppCamera *c, float d[2]) { const Video *v = c->v; if (!v || !v->lum[0][0]) return FALSE; d[0] = v->vel[0]; d[1] = v->vel[1]; return TRUE; }
++gboolean ppp_film_step(const PppCamera *c, float d[2]) { const Video *v = c->v; if (!v || (!v->lum[0][0] && !v->low[0][0])) return FALSE; d[0] = v->vel[0]; d[1] = v->vel[1]; return TRUE; }
+ void ppp_film_view(PppCamera *c, View *w) { const Video *v = c->v; if (v && v->lum[0][0]) for (int a = 0; a < 3; a++) { w->path[a] = v->path[v->n % HIST][a]; w->sway[a] = v->level ? w->path[a] - v->soft[a] : 0; } }
+ /* frames whose future is known go to the film; with the lock held */
+ static void film_feed(PppCamera *c, gboolean all)
+@@ -579,5 +590,5 @@ void ppp_video_free(PppCamera *c)
+ {
+ 	Video *v = c->v; if (!v) return; if (v->pipe && !v->ended) ppp_camera_stop_recording(c, NULL, NULL); if (v->saver) g_thread_join(v->saver); if (v->store) munmap(v->store, v->slot * v->slots);
+ 	int t = CAPTURE; ioctl(c->vfd, VIDIOC_STREAMOFF, &t); t = META; if (c->pfd >= 0) ioctl(c->pfd, VIDIOC_STREAMOFF, &t);
+-	for (int i = 0; i < NB; i++) if (v->b[i].map) { munmap(v->b[i].map, v->b[i].len); close(v->b[i].fd); } for (int i = 0; i < NP; i++) if (v->par[i]) munmap(v->par[i], v->plen); for (int i = 0; i < 4; i++) g_free(v->lum[i / 2][i % 2]); if (v->jobs) g_async_queue_unref(v->jobs); g_free(v); c->v = NULL;
++	for (int i = 0; i < NB; i++) if (v->b[i].map) { munmap(v->b[i].map, v->b[i].len); close(v->b[i].fd); } for (int i = 0; i < NP; i++) if (v->par[i]) munmap(v->par[i], v->plen); for (int i = 0; i < 4; i++) { g_free(v->lum[i / 2][i % 2]); g_free(v->low[i / 2][i % 2]); } if (v->jobs) g_async_queue_unref(v->jobs); g_free(v); c->v = NULL;
+ }
+-- 
+2.50.1
+
