@@ -1,0 +1,101 @@
+Subject: [PATCH] system-prompt: drop the login keyring's prompt once the keyring is open
+
+With autologin a program may ask for the login keyring while the lock screen is still up. The passcode then opens
+the keyring through PAM, but gnome-keyring doesn't take its prompt back and it covers the desktop. On unlock ask
+the keyring whether it is open and, if so, cancel the prompt. After a fingerprint the keyring stays locked and so
+does the prompt. Prompts for other keyrings, SSH keys and GPG are left alone.
+
+--- a/src/system-prompt.c
++++ b/src/system-prompt.c
+@@ -441,6 +441,81 @@
+ }
+ 
+ 
++/* gnome-keyring's texts for the login keyring. It has no other mark: the prompter doesn't tell who asks */
++static gboolean
++is_login_keyring_prompt (PhoshSystemPrompt *self)
++{
++  PhoshSystemPromptPrivate *priv = phosh_system_prompt_get_instance_private (self);
++  static const char *const texts[] = {
++    "The login keyring did not get unlocked when you logged into your computer.",
++    "The password you use to log in to your computer no longer matches that of your login keyring.",
++  };
++
++  if (priv->mode != PROMPTING_FOR_PASSWORD)
++    return FALSE;
++
++  /* The daemon may have been started before the session's language was set */
++  for (guint i = 0; i < G_N_ELEMENTS (texts); i++) {
++    if (g_strcmp0 (priv->description, texts[i]) == 0 ||
++        g_strcmp0 (priv->description, dgettext ("gnome-keyring", texts[i])) == 0)
++      return TRUE;
++  }
++
++  return FALSE;
++}
++
++
++static void
++on_login_keyring_locked_ready (GObject *source_object, GAsyncResult *res, gpointer user_data)
++{
++  g_autoptr (PhoshSystemPrompt) self = PHOSH_SYSTEM_PROMPT (user_data);
++  g_autoptr (GVariant) ret = NULL;
++  g_autoptr (GVariant) locked = NULL;
++  g_autoptr (GError) err = NULL;
++
++  ret = g_dbus_connection_call_finish (G_DBUS_CONNECTION (source_object), res, &err);
++  if (!ret) {
++    g_debug ("Can't tell if the login keyring is locked: %s", err->message);
++    return;
++  }
++
++  g_variant_get (ret, "(v)", &locked);
++  /* The prompt may have been answered or closed meanwhile */
++  if (!g_variant_is_of_type (locked, G_VARIANT_TYPE_BOOLEAN) || g_variant_get_boolean (locked) ||
++      !is_login_keyring_prompt (self))
++    return;
++
++  g_debug ("Login keyring is open already, dropping its prompt");
++  prompt_cancel (self);
++}
++
++
++/*
++ * The passcode opens the login keyring too (via PAM), but the keyring doesn't take back a prompt it
++ * asked for before. A fingerprint doesn't open it, so ask the keyring rather than how we got unlocked.
++ */
++static void
++on_shell_locked_changed (PhoshSystemPrompt *self, GParamSpec *pspec, PhoshShell *shell)
++{
++  g_autoptr (GDBusConnection) bus = NULL;
++
++  if (phosh_shell_get_locked (shell) || !is_login_keyring_prompt (self))
++    return;
++
++  /* Doesn't block: the prompter holds this connection already */
++  bus = g_bus_get_sync (G_BUS_TYPE_SESSION, NULL, NULL);
++  if (!bus)
++    return;
++
++  g_dbus_connection_call (bus, "org.freedesktop.secrets",
++                          "/org/freedesktop/secrets/collection/login",
++                          "org.freedesktop.DBus.Properties", "Get",
++                          g_variant_new ("(ss)", "org.freedesktop.Secret.Collection", "Locked"),
++                          G_VARIANT_TYPE ("(v)"), G_DBUS_CALL_FLAGS_NO_AUTO_START, -1, NULL,
++                          on_login_keyring_locked_ready, g_object_ref (self));
++}
++
++
+ static void
+ on_password_changed (PhoshSystemPrompt *self,
+                      GtkEditable *editable)
+@@ -607,6 +682,9 @@
+   g_object_bind_property (self, "continue-label", priv->btn_continue, "label", G_BINDING_DEFAULT);
+ 
+   gtk_widget_grab_default (priv->btn_continue);
++
++  g_signal_connect_object (phosh_shell_get_default (), "notify::locked",
++                           G_CALLBACK (on_shell_locked_changed), self, G_CONNECT_SWAPPED);
+ }
+ 
+ 

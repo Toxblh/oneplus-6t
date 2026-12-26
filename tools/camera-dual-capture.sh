@@ -8,6 +8,7 @@ W0=4656; H0=3496; W1=2592; H1=1940; F=SRGGB10_1X10
 A="imx519 16-001a"; B="imx376 17-0010"; 
 set -- "$A" 0 $W0 $H0 "$B" 1 $W1 $H1
 while [ $# -gt 0 ]; do s=$1 k=$2 w=$3 h=$4; shift 4
+ $M -l "\"msm_csiphy$k\":1->\"msm_csid$k\":0[1]"; $M -l "\"msm_csid$k\":1->\"msm_vfe${k}_rdi0\":0[1]"; $M -l "\"msm_csid$k\":2->\"msm_vfe${k}_rdi1\":0[0]" # после перезагрузки связей второй камеры нет, а от фаз остаётся лишняя
  $M -V "\"$s\":0 [fmt:$F/${w}x$h field:none]"
  for e in "msm_csiphy$k:0" "msm_csiphy$k:1" "msm_csid$k:0" "msm_csid$k:1" "msm_vfe${k}_rdi0:0" "msm_vfe${k}_rdi0:1"; do $M -V "\"${e%:*}\":${e#*:} [fmt:$F/${w}x$h field:none]" || echo "fmt $e"; done
  v4l2-ctl -d $($M -e "msm_vfe${k}_video0") --set-fmt-video=width=$w,height=$h,pixelformat=pRAA >/dev/null

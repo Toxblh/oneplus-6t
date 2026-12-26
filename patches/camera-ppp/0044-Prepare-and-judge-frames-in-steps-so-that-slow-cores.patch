@@ -1,0 +1,335 @@
+From 6543142e2b1ce4a4639eb5614276f537ca849dbb Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 22:24:56 +0000
+Subject: [PATCH 44/44] Prepare and judge frames in steps, so that slow cores
+ hold nobody up; 16-bit cleaning in one pass with the pyramid
+
+---
+ src/process.c | 183 ++++++++++++++++++++++++++++----------------------
+ tools/speed.c |   4 +-
+ 2 files changed, 106 insertions(+), 81 deletions(-)
+
+diff --git a/src/process.c b/src/process.c
+index 31f9496..7102ce3 100644
+--- a/src/process.c
++++ b/src/process.c
+@@ -171,6 +171,25 @@ static void par(int n, Body fn, void *ctx)
+ 	for (int i = 0; i < m; i++) pthread_join(t[i], NULL);
+ }
+ 
++/* The same for frames that take several steps in turn. A whole frame for every core left the fast ones waiting for the slow ones; whoever
++ * is free takes the next step of the frame that is furthest behind. */
++typedef void (*Step)(int i, int step, void *ctx);
++typedef struct { pthread_mutex_t m; pthread_cond_t c; int n, steps, at[MAXN], busy[MAXN]; Step fn; void *ctx; } Turns;
++static void turns_run(int thread, void *p)
++{
++	Turns *l = p; (void) thread; pthread_mutex_lock(&l->m);
++	for (;;) {
++		int b = -1, left = 0; for (int i = 0; i < l->n; i++) if (l->at[i] < l->steps) { left = 1; if (!l->busy[i] && (b < 0 || l->at[i] < l->at[b])) b = i; }
++		if (!left) break; if (b < 0) { pthread_cond_wait(&l->c, &l->m); continue; }
++		l->busy[b] = 1; pthread_mutex_unlock(&l->m); l->fn(b, l->at[b], l->ctx); pthread_mutex_lock(&l->m); l->busy[b] = 0; l->at[b]++; pthread_cond_broadcast(&l->c);
++	}
++	pthread_mutex_unlock(&l->m);
++}
++static void turns(int n, int steps, Step fn, void *ctx)
++{
++	Turns l = { .m = PTHREAD_MUTEX_INITIALIZER, .c = PTHREAD_COND_INITIALIZER, .n = n, .steps = steps, .fn = fn, .ctx = ctx }; par(n, turns_run, &l);
++}
++
+ /* ---- fast log2/exp2, both vectorise ---- */
+ static inline float flog2(float x)
+ {
+@@ -354,7 +373,7 @@ typedef struct {
+ 	int n, ref, wide, bracket, nlong; uint8_t **raw; float shot, read, black; Pyr pyr[MAXN];
+ 	float light[MAXN], shots[MAXN], reads[MAXN];   /* of each frame: light over the short ones, noise when brought down to them */
+ 	float fu[MAXN][TY][TX], fv[MAXN][TY][TX];   /* flow, half-size pixels */
+-	float (*trust)[BY][BX]; float shake[MAXN], drop[MAXN], sharp[MAXN];
++	float (*trust)[BY][BX]; int blind[MAXN]; const float *look; double seen[MAXN][2]; float shake[MAXN], drop[MAXN], sharp[MAXN];
+ 	float wb[3], m[9], rim[2]; Rows *rows;
+ 	uint16_t *mrg[3], *clean[3]; float power[BY][BX], clear[BY][BX], width[BY][BX], means[BY][BX][4];
+ 	float tone[161], head;      /* tone curve of this photo; how far its lights reach over white, stops */
+@@ -375,41 +394,35 @@ static inline void repair(uint8_t *r, int k, int wide, int dx, int dy)
+ }
+ 
+ /* Specialise the hot loops for the two sample widths. Keep the alignment
+- * pyramid in quarter DN too, including in the dark parts of a 10-bit shot. */
+-static inline void prepare_raw(uint8_t *r, int wide, int tol, uint16_t *g)
++ * pyramid in quarter DN too, including in the dark parts of a 10-bit shot.
++ * Rows y0..y1 of the pyramid: the samples under them are cleaned on the way, while they are in the cache. Everything fits 16 bits. */
++static inline void prepare_raw(uint8_t *r, int wide, int tol, uint16_t *g, int y0, int y1)
+ {
+ 	int bytes = wide + 1;
+-	uint16_t line[W];
+-	for (int y = 2; y < H-2; y++) {
+-		uint8_t *restrict q = r + (size_t)y * W * bytes;
+-		const uint8_t *a = q - 2*W*bytes, *b = q + 2*W*bytes;
+-		memcpy(line,q,W*bytes);
+-		for (int x = 2; x < W-2; x++) {
+-			int l = sample((uint8_t *)line,x-2,wide), m = sample((uint8_t *)line,x+2,wide);
+-			int u = sample(a,x,wide), v = sample(b,x,wide), c = sample((uint8_t *)line,x,wide);
+-			int hi = MAX(MAX(l,m),MAX(u,v)), lo = MIN(MIN(l,m),MIN(u,v)), d = tol + (hi>>2);
+-			put_sample(q,x,wide,c > hi+d ? hi : c+d < lo ? lo : c);
++	uint16_t line[W], t[3][GW], v[GW];   /* three half-width lines keep the 3x3 binomial in cache */
++	for (int k = MAX(y0-1,0); k <= y1; k++) {
++		if (k > y0) for (int y = MAX(2*k,2); y < MIN(2*k+2,H-2); y++) {
++			uint8_t *restrict q = r + (size_t)y * W * bytes;
++			const uint8_t *a = q - 2*W*bytes, *b = q + 2*W*bytes;
++			memcpy(line,q,W*bytes);
++			for (int x = 2; x < W-2; x++) {
++				const int16_t l = sample((uint8_t *)line,x-2,wide), m = sample((uint8_t *)line,x+2,wide);
++				const int16_t u = sample(a,x,wide), w = sample(b,x,wide), c = sample((uint8_t *)line,x,wide);
++				const int16_t h1 = MAX(l,m), h2 = MAX(u,w), l1 = MIN(l,m), l2 = MIN(u,w), hi = MAX(h1,h2), lo = MIN(l1,l2), d = tol+(hi>>2), top = hi+d, low = lo-d;
++				const int16_t o = c > top ? hi : c; put_sample(q,x,wide,c < low ? lo : o);
++			}
+ 		}
+-	}
+-	/* Three half-width lines keep the 3x3 binomial in cache. */
+-	uint16_t t[3][GW];
+-	for (int y = 0; y <= GH; y++) {
+-		const uint8_t *a = r + (size_t)2*MIN(y,GH-1)*W*bytes, *b = a + W*bytes;
+-		uint16_t *next = t[y%3];
++		const uint8_t *restrict a = r + (size_t)2*MIN(k,GH-1)*W*bytes, *restrict b = a + W*bytes;
++		uint16_t *restrict next = t[k%3];
+ 		for (int x = 0; x < GW; x++) {
+-			unsigned v = sample(a,2*x,wide)+sample(a,2*x+1,wide)+sample(b,2*x,wide)+sample(b,2*x+1,wide);
+-			next[x] = wide ? (v+2)>>2 : v;
++			const uint16_t s = sample(a,2*x,wide)+sample(a,2*x+1,wide)+sample(b,2*x,wide)+sample(b,2*x+1,wide);
++			next[x] = wide ? (uint16_t)(s+2)>>2 : s;
+ 		}
+-		if (!y) continue;
+-		const uint16_t *mid = t[(y+2)%3], *prev = y == 1 ? mid : t[(y+1)%3];
+-		uint16_t *o = g+(y-1)*GW;
++		const int y = k-1; if (y < y0) continue;
++		const uint16_t *restrict mid = t[y%3], *restrict prev = y ? t[(y+2)%3] : mid; uint16_t *restrict o = g+(size_t)y*GW;
++		for (int x = 0; x < GW; x++) v[x] = prev[x]+2*mid[x]+next[x];
+ 		o[0] = mid[0]; o[GW-1] = mid[GW-1];
+-		for (int x = 1; x < GW-1; x++) {
+-			int l = prev[x-1]+2*mid[x-1]+next[x-1];
+-			int m = prev[x]+2*mid[x]+next[x];
+-			int h = prev[x+1]+2*mid[x+1]+next[x+1];
+-			o[x] = (l+2*m+h+8)>>4;
+-		}
++		for (int x = 1; x < GW-1; x++) o[x] = (uint16_t)(v[x-1]+2*v[x]+v[x+1]+8)>>4;
+ 	}
+ }
+ #ifdef PPP_OP6T
+@@ -420,19 +433,23 @@ static void even_rows(Job *j, int i)
+ {
+ 	uint16_t *r = (uint16_t *)j->raw[i]; const int most = 64+160, far = CLAMP((int)(8*sqrtf(j->shots[i]*j->light[i]*8+j->reads[i]*j->light[i]*j->light[i])),6,80);
+ 	int64_t sum[8][2] = {{0}}; int n[8][2] = {{0}};
+-	for (int y = 2; y < H-2; y += 1+(y&7)/7*8) for (int o = 0; o < 2; o++) {
+-		const uint16_t *q = r+(size_t)y*W; int s = 0, k = 0;
+-		for (int x = o; x < W; x += 2) { const int d = 2*q[x]-q[x-2*W]-q[x+2*W], in = (q[x-2*W]+q[x+2*W] < 2*most) & (abs(d) < 2*far); s += in ? d : 0; k += in; }
+-		sum[y&7][o] += s; n[y&7][o] += k;
++	for (int y = 2; y < H-2; y += 1+(y&7)/7*8) for (int from = 0; from < W; from += 2048) { /* as far as the sums below 2*80 fit 16 bits */
++		const uint16_t *restrict q = r+(size_t)y*W, *restrict up = q-2*W, *restrict dn = q+2*W; int16_t s[16] = {0}, k[16] = {0};
++		for (int x = from; x < MIN(from+2048,W); x += 16) for (int l = 0; l < 16; l++) { const int16_t e = up[x+l]+dn[x+l], d = 2*q[x+l]-e, in = -((e < 2*most) & (d < 2*far) & (d > -2*far)); s[l] += d&in; k[l] -= in; }
++		for (int l = 0; l < 16; l++) { sum[y&7][l&1] += s[l]; n[y&7][l&1] += k[l]; }
+ 	}
++	int by[8][2] = {{0}}; /* what each row and parity of column has too much, in eighths */
+ 	for (int p = 0; p < 4; p++) { /* parity of row, of column */
+ 		const int a = p>>1, o = p&1; float e[4], mean = 0, zig = 0;
+-		for (int k = 0; k < 4; k++) { if (n[a+2*k][o] < W) return; e[k] = .5f*sum[a+2*k][o]/n[a+2*k][o]; mean += .25f*e[k]; zig += k&1 ? -.25f*e[k] : .25f*e[k]; }
++		for (int k = 0; k < 4; k++) { if (n[a+2*k][o] < W) goto out; e[k] = .5f*sum[a+2*k][o]/n[a+2*k][o]; mean += .25f*e[k]; zig += k&1 ? -.25f*e[k] : .25f*e[k]; }
+ 		for (int k = 0; k < 4; k++) { /* of what changes from row to row the difference shows twice as much */
+-			const float off = e[k]-mean-(k&1 ? -.5f : .5f)*zig; const int t = lrintf(8*CLAMP(off,-4.f,4.f)); if (!t) continue;
+-			for (int y = a+2*k; y < H; y += 8) { uint16_t *q = r+(size_t)y*W; const int from = (y>>3)*3+i; for (int x = o; x < W; x += 2) { const int v = q[x]-((t+((from+(x>>1)*5)&7))>>3); q[x] = q[x] >= 1015 ? q[x] : CLAMP(v,0,1023); } }
++			const float off = e[k]-mean-(k&1 ? -.5f : .5f)*zig; by[a+2*k][o] = lrintf(8*CLAMP(off,-4.f,4.f));
+ 		}
+ 	}
++out:
++	for (int y = 0; y < H; y++) { const int from = (y>>3)*3+i; uint16_t *restrict q = r+(size_t)y*W; if (!by[y&7][0] && !by[y&7][1]) continue;
++		int16_t less[16]; for (int x = 0; x < 16; x++) less[x] = (by[y&7][x&1]+((from+(x>>1)*5)&7))>>3;
++		for (int x = 0; x < W; x += 16) for (int k = 0; k < 16; k++) { const int16_t was = q[x+k], v = was-less[k], low = MAX(v,0); q[x+k] = was >= 1015 ? was : low; } }
+ }
+ #endif
+ #ifdef OP_QUAD
+@@ -498,9 +515,18 @@ static void find_warm(int t, void *p)
+ 	list[0] = k;
+ }
+ 
+-static void prep(int i, void *p)
++#define PREP 8                  /* steps of a frame: its rows and defects, then PREP strips of the pyramid */
++static void prep(int i, int step, void *p)
+ {
+-	Job *j = p; uint8_t *r = j->raw[i]; int wide = j->wide;
++	Job *j = p; uint8_t *r = j->raw[i]; int wide = j->wide; Pyr *P = &j->pyr[i]; const float s = j->light[i]; if (j->failed) return;
++	if (step) {
++		const int tol = CLAMP((int)(3.20f*sqrtf(j->shots[i]*s*20+j->reads[i]*s*s)),8,60), y0 = GH*(step-1)/PREP, y1 = GH*step/PREP;
++		if (wide) prepare_raw(r,1,tol*4,P->l[0],y0,y1); else prepare_raw(r,0,tol,P->l[0],y0,y1);
++		if (s > 1) { const float b = j->black*4, k = 1/s; for (size_t q = (size_t)y0*GW; q < (size_t)y1*GW; q++) P->l[0][q] = b + (P->l[0][q]-b)*k + .5f; }
++		if (step < PREP) return;
++		for (int l = 1; l < 5; l++) { int pw = P->w[l - 1]; for (int y = 0; y < P->h[l]; y++) { const uint16_t *a = P->l[l-1] + (size_t) 2 * y * pw, *b = a + pw; uint16_t *o = P->l[l] + (size_t) y * P->w[l]; for (int x = 0; x < P->w[l]; x++) o[x] = (a[2*x] + a[2*x+1] + b[2*x] + b[2*x+1] + 2) >> 2; } }
++		return;
++	}
+ #ifdef PPP_OP6T
+ 	if (wide) even_rows(j,i);
+ #endif
+@@ -522,17 +548,12 @@ static void prep(int i, void *p)
+ 		if (y >= 2 && x >= 2 && y < H-2 && x < W-2) repair(r,g_bad[k],wide,2,2*W);
+ 	}
+ 	for (int t = 0; t < H/32; t++) for (int k = 1; k <= j->warm[t][0]; k++) repair(r,j->warm[t][k],wide,2,2*W);
+-	Pyr *P = &j->pyr[i]; int w = GW, h = GH;
++	int w = GW, h = GH;
+ 	for (int l = 0; l < 5; l++) {
+ 		P->w[l] = w; P->h[l] = h; P->l[l] = malloc((size_t)w*h*2);
+ 		if (!P->l[l]) { j->failed = 1; return; }
+ 		w /= 2; h /= 2;
+ 	}
+-	const float s = j->light[i];
+-	int tol = CLAMP((int)(3.20f*sqrtf(j->shots[i]*s*20+j->reads[i]*s*s)),8,60);
+-	if (wide) prepare_raw(r,1,tol*4,P->l[0]); else prepare_raw(r,0,tol,P->l[0]);
+-	if (s > 1) { const float b = j->black*4, k = 1/s; for (size_t q = 0; q < (size_t)GW*GH; q++) P->l[0][q] = b + (P->l[0][q]-b)*k + .5f; }
+-	for (int l = 1; l < 5; l++) { int pw = P->w[l - 1]; for (int y = 0; y < P->h[l]; y++) { const uint16_t *a = P->l[l-1] + (size_t) 2 * y * pw, *b = a + pw; uint16_t *o = P->l[l] + (size_t) y * P->w[l]; for (int x = 0; x < P->w[l]; x++) o[x] = (a[2*x] + a[2*x+1] + b[2*x] + b[2*x+1] + 2) >> 2; } }
+ }
+ /* Detail energy at quarter size; strong edges saturate. *noise: what the sensor's noise adds to it. In the dark that is most
+  * of it, and smeared frames used to pass for sharp ones. NOISE_LAP was measured on
+@@ -547,6 +568,7 @@ static double sharpness(const Job *j, int i, const float r[4], double *noise)
+ 	*noise = NOISE_LAP * k * (j->shots[i] * MAX(m * .25 / MAX(k, 1) - j->black, 0) + j->reads[i]);
+ 	return (double) s;
+ }
++static void sharp_of(int i, void *p) { Job *j = p; j->seen[i][0] = sharpness(j, i, j->look, &j->seen[i][1]); }
+ 
+ /* ---- alignment ---- */
+ static uint64_t ssd(const uint16_t *a, int aw, const uint16_t *b, int bw, int w, int h)
+@@ -726,10 +748,13 @@ static int full(const Job *j, int i, int x, int y)
+ 	return 0;
+ }
+ 
+-/* how far each block may be believed, against the noise model */
+-static void trust(int i, void *p)
++static void cell_means(int y, void *p) { Job *j = p; for (int x = 0; x < BX; x++) cell_mean(j->raw[j->ref],x*BLK,y*BLK,j->wide,j->means[y][x]); }
++
++/* how far each block may be believed, against the noise model: a strip of blocks in each step */
++#define TRUST 8
++static void trust(int i, int step, void *p)
+ {
+-	Job *j = p; float (*T)[BX] = j->trust[i];
++	Job *j = p; float (*T)[BX] = j->trust[i]; if (i == j->ref && step) return;
+ 	if (i == j->ref) {
+ 		for (int b = 0; b < BY; b++) for (int a = 0; a < BX; a++) {
+ 			T[b][a] = 1;
+@@ -741,14 +766,14 @@ static void trust(int i, void *p)
+ 		return;
+ 	}
+ 	const float down = 1/j->light[i];
+-	const uint16_t *A = j->pyr[j->ref].l[0], *B = j->pyr[i].l[0]; float (*t)[BX] = malloc(sizeof(float) * BX * BY); double sum = 0; int blind = 0;
+-	if (!t) { j->failed = 1; return; }
+-	for (int b = 0; b < BY; b++) for (int a = 0; a < BX; a++) {
+-		float u, v; int x = a * 8, y = b * 8; flow_at(j, i, x + 4, y + 4, &u, &v); int ui = floorf(u), vi = floorf(v); int fx = (u - ui) * 16, fy = (v - vi) * 16; t[b][a] = 0;
++	const uint16_t *A = j->pyr[j->ref].l[0], *B = j->pyr[i].l[0];
++	for (int b = BY*step/TRUST; b < BY*(step+1)/TRUST; b++) for (int a = 0; a < BX; a++) {
++		float u, v; int x = a * 8, y = b * 8; flow_at(j, i, x + 4, y + 4, &u, &v); int ui = floorf(u), vi = floorf(v); int fx = (u - ui) * 16, fy = (v - vi) * 16; T[b][a] = 0;
+ 		if (x + ui < 0 || y + vi < 0 || x + ui + 9 >= GW || y + vi + 9 >= GH || x + 8 > GW) continue;
+-		int sad = 0, sd = 0, sa = 0;
+-		for (int yy = 0; yy < 8; yy++) { const uint16_t *q = A + (size_t) (y + yy) * GW + x, *r = B + (size_t) (y + yy + vi) * GW + x + ui;
+-			for (int xx = 0; xx < 8; xx++) { int c = ((16 - fy) * ((16 - fx) * r[xx] + fx * r[xx + 1]) + fy * ((16 - fx) * r[xx + GW] + fx * r[xx + GW + 1]) + 16) >> 5, e = q[xx] * 8, d = c - e; sad += abs(d); sd += d; sa += e; } }
++		int sad = 0, sd = 0, sa = 0; uint16_t between[9][8];
++		for (int yy = 0; yy < 9; yy++) { const uint16_t *r = B + (size_t) (y + yy + vi) * GW + x + ui; for (int xx = 0; xx < 8; xx++) between[yy][xx] = (16 - fx) * r[xx] + fx * r[xx + 1]; }
++		for (int yy = 0; yy < 8; yy++) { const uint16_t *q = A + (size_t) (y + yy) * GW + x, *r = between[yy];
++			for (int xx = 0; xx < 8; xx++) { int c = ((16 - fy) * r[xx] + fy * r[xx + 8] + 16) >> 5, e = q[xx] * 8, d = c - e; sad += abs(d); sd += d; sa += e; } }
+ 		float mean = sa / 2048.f, sig = sqrtf((j->shot*MAX(mean-j->black,0.f)+j->read) * (.25f * .141f + .25f * .11f)); /* after averaging the CFA cell and the binomial */
+ 		float m1 = sad / 2048.f / (0.960f * sig + .012f * mean + .25f), m2 = fabsf(sd / 2048.f) / (0.425f * sig + .012f * mean + .25f);
+ 		float color[4], diff = 0;
+@@ -762,13 +787,17 @@ static void trust(int i, void *p)
+ 		}
+ 		for (int k = 0; k < 4; k++) diff = MAX(diff,fabsf(color[k]-j->means[b][a][k]));
+ 		float m3 = diff/(0.80f*sig+.035f*mean+.7f);
+-		if (down < 1 && full(j,i,sx,sy)) { blind++; continue; }
+-		t[b][a] = CLAMP(2.6f - MAX(m3,MAX(m1,m2*.75f)),0.f,1.f);
++		if (down < 1 && full(j,i,sx,sy)) { j->blind[i]++; continue; }
++		T[b][a] = CLAMP(2.6f - MAX(m3,MAX(m1,m2*.75f)),0.f,1.f);
+ 	}
++	if (step < TRUST-1) return;
++	float (*t)[BX] = malloc(sizeof(float) * BX * BY); double sum = 0; if (!t) { j->failed = 1; return; } memcpy(t, T, sizeof(float) * BX * BY);
+ 	for (int b = 0; b < BY; b++) for (int a = 0; a < BX; a++) { float m = 1; for (int d = -1; d <= 1; d++) for (int c = -1; c <= 1; c++) if (b + d >= 0 && b + d < BY && a + c >= 0 && a + c < BX) m = MIN(m, .25f * (abs(c) + abs(d)) + t[b + d][a + c]); T[b][a] = m; sum += m; }
+-	j->drop[i] = sum / MAX(BX * BY - blind, 1); free(t);   /* a long frame that is full nearly everywhere still has its shadows to give */
++	j->drop[i] = sum / MAX(BX * BY - j->blind[i], 1); free(t);   /* a long frame that is full nearly everywhere still has its shadows to give */
+ }
+ 
++static void align_step(int i, int step, void *p) { if (step) trust(i, step-1, p); else align(i, p); }
++
+ /* ---- merge ---- */
+ #define RX0 ((W / 4 + 8) / 16 * 16)
+ #define RY0 ((H / 4 + 8) / 16 * 16)
+@@ -967,22 +996,18 @@ static void reconstruct(int t, void *p)
+ 			float (*a)[M] = row[(y+5)%5];
+ 			float gy = (j->fine ? RY0+.5f*sy-.25f : sy)*16.f/(H-1);
+ 			int yi = MIN((int)gy,15); gy -= yi;
+-			for (int x = -G; x < w+G; x++) {
+-				int sx = CLAMP(x+x0,0,W-1), i = sy*W+sx;
+-				float rgb[3];
+-				for (int k = 0; k < 3; k++) {
+-					float raw = j->mrg[k][i]/SCALE-j->black;
+-					const float (*lens)[W] = j->rows->lens[k];
+-					rgb[k] = raw*(lens[yi][sx]*(1-gy)+lens[yi+1][sx]*gy);
+-					if (k == 1) a[5][x+G] = raw;
+-					if (k == 0) a[6][x+G] = raw;
+-					if (k == 2) a[6][x+G] = MAX(a[6][x+G],raw);
+-				}
+-				float r = rgb[0], g = rgb[1], b = rgb[2];
++			const int from = x0 ? 0 : G, to = x0+w < W ? w+2*G : w+G; const size_t at = (size_t)sy*W+x0-G;
++			const uint16_t *restrict mr = j->mrg[0]+at, *restrict mg = j->mrg[1]+at, *restrict mb = j->mrg[2]+at;
++			const float *restrict r0 = j->rows->lens[0][yi]+x0-G, *restrict r1 = r0+W, *restrict g0 = j->rows->lens[1][yi]+x0-G, *restrict g1 = g0+W, *restrict b0 = j->rows->lens[2][yi]+x0-G, *restrict b1 = b0+W, black = j->black;
++			float *restrict al = a[0], *restrict au = a[1], *restrict av = a[2], *restrict ll = a[3], *restrict cc = a[4], *restrict green = a[5], *restrict most = a[6];
++			for (int x = from; x < to; x++) {
++				const float rr = mr[x]/SCALE-black, rg = mg[x]/SCALE-black, rb = mb[x]/SCALE-black;
++				const float r = rr*(r0[x]*(1-gy)+r1[x]*gy), g = rg*(g0[x]*(1-gy)+g1[x]*gy), b = rb*(b0[x]*(1-gy)+b1[x]*gy);
+ 				float l = .25f*(r+2*g+b), u = r-g, v = b-g;
+-				a[0][x+G] = l; a[1][x+G] = u; a[2][x+G] = v;
+-				a[3][x+G] = l*l; a[4][x+G] = u*u+v*v;
++				al[x] = l; au[x] = u; av[x] = v; green[x] = rg; most[x] = MAX(rr,rb);
++				ll[x] = l*l; cc[x] = u*u+v*v;
+ 			}
++			for (int k = 0; k < 7; k++) { for (int x = 0; x < from; x++) a[k][x] = a[k][from]; for (int x = to; x < w+2*G; x++) a[k][x] = a[k][to-1]; }   /* the frame ends here */
+ 			for (int k = 0; k < 3; k++) for (int x = G; x < w+G; x++)
+ 				a[7+k][x] = (10*a[k][x]+4*(a[k][x-1]+a[k][x+1])-a[k][x-2]-a[k][x+2])*(1.f/16);
+ 			if (y < y0+2) continue;
+@@ -1381,23 +1406,21 @@ static int develop(uint8_t **frames, int n, const PppShot *shot, uint8_t *rgb, P
+ 	par(n, remosaic, j); if (j->failed) goto done;
+ #endif
+ 	par(H/32, find_warm, j);
+-	par(n, prep, j);
++	turns(n, PREP+1, prep, j);
+ 	if (j->failed) goto done;
+ 	/* What the photo is of decides, when there is something to see there: a sharp wall behind a blurred face is more texture than the
+ 	 * other way round, and used to win. */
+ 	static const float ALL[4] = { 0, 0, 1, 1 }; const float *look = shot->spot[2] > shot->spot[0] && shot->spot[3] > shot->spot[1] ? shot->spot : ALL;
+-	if (look != ALL) { double top = 0; for (int i = 0; i < n; i++) { double z, s = sharpness(j, i, look, &z); top = MAX(top, s / MAX(z, 1e-9)); } if (top < 1.5) look = ALL; }
+-	double best = -1; for (int i = 0; i < n; i++) { double z, s = sharpness(j, i, look, &z);
++	j->look = look; par(n, sharp_of, j);
++	if (look != ALL) { double top = 0; for (int i = 0; i < n; i++) top = MAX(top, j->seen[i][0] / MAX(j->seen[i][1], 1e-9)); if (top < 1.5) { j->look = ALL; par(n, sharp_of, j); } }
++	double best = -1; for (int i = 0; i < n; i++) { double z = j->seen[i][1], s = j->seen[i][0];
+ 		s = MAX(s - z, 0) + .03 * z; /* the share in reserve: where only noise is left, all frames count alike */ j->sharp[i] = s; if (s > best && j->light[i] == 1) { best = s; j->ref = i; } }
+ 	float rg = shot->wb_r, bg = shot->wb_b; if (rg <= 0 || bg <= 0) estimate_light(frames[j->ref], W * (1+j->wide), 1+j->wide, &rg, &bg);
+ 	lens_for(warmth(rg, bg)); color(rg, bg, j->m, j->wb);
+ 	/* frames smeared by hand shake count less, the sharpest one leads */
+ 	for (int i = 0; i < n; i++) { float q = j->sharp[i] / MAX(best, 1); q = MIN(q, 1.f); j->sharp[i] = i == j->ref ? 1 : j->light[i] > 1 ? MAX(q, .02f) : MAX(q * q * q, .02f); /* a long frame is always smeared a little: what that spoils, trust() finds block by block */ }
+-	par(n, align, j);
+-	if (j->failed) goto done;
+-	for (int y = 0; y < BY; y++) for (int x = 0; x < BX; x++)
+-		cell_mean(frames[j->ref],x*BLK,y*BLK,j->wide,j->means[y][x]);
+-	par(n, trust, j);
++	par(BY, cell_means, j);
++	turns(n, 1+TRUST, align_step, j);
+ 	if (j->failed) goto done;
+ 	free_pyramids(j); t1 = now_ms();
+ 	if (merge(j)) goto done;
+diff --git a/tools/speed.c b/tools/speed.c
+index d0dece7..9921f69 100644
+--- a/tools/speed.c
++++ b/tools/speed.c
+@@ -9,7 +9,9 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+-#define E ppp_imx519
++#ifndef E
++#define E ppp_imx519         /* or -DE=ppp_front and so on, with its file in place of process-imx519.c */
++#endif
+ extern const PppEngine ppp_old;
+ enum { SW = 6000, SH = 4600 };
+ static int cmp(const void *a, const void *b) { const double d = *(double *) a - *(double *) b; return d < 0 ? -1 : d > 0; }
+-- 
+2.50.1
+

@@ -1,0 +1,491 @@
+From 17298a513984364fac72dc0b25e6a73a63d66fe3 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 22:24:55 +0000
+Subject: [PATCH 43/44] Finish by rows, not whole planes: a tile stays in the
+ cache; tools/speed.c compares two versions
+
+---
+ src/process.c | 376 +++++++++++++++++++++++++-------------------------
+ tools/speed.c |  39 ++++++
+ 2 files changed, 227 insertions(+), 188 deletions(-)
+ create mode 100644 tools/speed.c
+
+diff --git a/src/process.c b/src/process.c
+index 6c4bb37..31f9496 100644
+--- a/src/process.c
++++ b/src/process.c
+@@ -1094,16 +1094,17 @@ static uint8_t g_srgb[4097];
+ /* The luma fit needs six pixels. Chroma then needs eight half-size
+  * neighbours per side plus bilinear interpolation. Use even origins. */
+ #define FM 26
+-#define FS 96                    /* output tile height, width */
++#define FS 288
+ #define FW 256
++#define FX 6                     /* where the smooth luma begins */
+ #define FNX ((PPP_OUT_W + FW - 1) / FW)
+ #ifdef PROF
+ static _Atomic long prof[8];
+-#define MARK(k) do { double t_ = now_ms(); prof[k] += (long) ((t_ - tp) * 1000); tp = t_; } while (0)
++static double cpu_ms(void) { struct timespec t; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }   /* its own time of a thread: the viewfinder takes cores away */
++#define MARK(k) do { double t_ = cpu_ms(); prof[k] += (long) ((t_ - tp) * 1000); tp = t_; } while (0)
+ #else
+ #define MARK(k)
+ #endif
+-/* Y, B, E and T are recycled full-tile scratch planes. E aliases C[1]. */
+ /* How much noisier a place is than the photo on average. Where something moved only one or two frames took part: a passer-by at
+  * night came out as coloured grain while everything around was clean. */
+ static void local_noise(const Job *j, const float p[BY][BX], int y, int x, int step, int n, float *restrict out)
+@@ -1116,213 +1117,212 @@ static void local_noise(const Job *j, const float p[BY][BX], int y, int x, int s
+ 		for (; i < end; i++) out[i] = CLAMP(l + d * CLAMP((x + i * step + .5f) / BLK - .5f - ix, 0.f, 1.f), .2f, 30.f);
+ 	}
+ }
+-static void chroma(const Job *j, int a0, int b0, float *C[3], const float *X, int w, int h,
+-                   float n2, float model, float *Y, float *B, float *E, float *T)
++/* What a tile keeps between the steps: a few rows of each, not whole planes. With nine planes per thread nothing stayed in the caches of
++ * the phone. Row y is in place y & 7 or y & 31, for as long as the last step to read it needs. */
++typedef float Line[(FW + 2*FM + 15) & ~15];
++typedef struct {
++	Line C[2][32], X[32], S[32];                      /* red and blue less luma; luma without its noise; share of texture */
++	Line Y[8], A[8], grain[8], hy[8], hq[8], hs[8], hb[8], t[8], u[8], T[8];
++	Line hg[8], hgg[8], hc[2][8], hgc[2][8], he[8], hc5[2][8], mg[8], guard[8], hd[8], ha[4][8], hb5[4][8], strength[8], fit[4][8]; /* at half size */
++	Line tmp[6];
++} Lines;
++/* Means along a row, and of what they left in 5 or 7 rows. Whole windows only: the margins of a tile are there for that. */
++static inline void row5(const float *restrict s, float *restrict d, int from, int to) { for (int x = from; x < to; x++) d[x] = (s[x-2] + s[x-1] + s[x] + s[x+1] + s[x+2]) * (1.f/5); }
++static inline void row7(const float *restrict s, float *restrict d, int from, int to) { for (int x = from; x < to; x++) d[x] = (s[x-3] + s[x-2] + s[x-1] + s[x] + s[x+1] + s[x+2] + s[x+3]) * (1.f/7); }
++static inline void col5(const Line *q, int y, float *restrict o, int from, int to)
++{
++	const float *a = q[(y-2)&7], *b = q[(y-1)&7], *c = q[y&7], *d = q[(y+1)&7], *e = q[(y+2)&7]; for (int x = from; x < to; x++) o[x] = (a[x] + b[x] + c[x] + d[x] + e[x]) * (1.f/5);
++}
++static inline void col7(const Line *q, int y, float *restrict o, int from, int to)
++{
++	const float *a = q[(y-3)&7], *b = q[(y-2)&7], *c = q[(y-1)&7], *d = q[y&7], *e = q[(y+1)&7], *f = q[(y+2)&7], *g = q[(y+3)&7]; for (int x = from; x < to; x++) o[x] = (a[x] + b[x] + c[x] + d[x] + e[x] + f[x] + g[x]) * (1.f/7);
++}
++
++/* One more row of the half-size picture. Both chroma axes use the same luma guide. Regress on half-size samples so isolated CFA errors have
++ * little leverage on the fit. Leaves rows r-8 of the fit, its strength and the mean luma. */
++static void chroma(const Job *j, Lines *L, int r, int a0, int b0, int hw, float n2, float model)
+ {
+-	/* Both chroma axes use the same luma guide. Regress on half-size
+-	 * samples so isolated CFA errors have little leverage on the fit. */
+-	int hw = w/2, hh = h/2, hn = hw*hh;
+-	float *strength = E, *guard = E+hn, *detail = E+2*hn, *energy = E+3*hn;
+-	float *g = Y, *mg = g+hn, *ig = mg+hn, *cc = ig+hn;
+-	float *mc = B, *cov = mc+hn, *a = cov+hn, *b = a+hn;
+-	float unit = j->norm*SCALE, read = j->read*unit*unit;
++	const float unit = j->norm*SCALE, read = j->read*unit*unit; const int y = FX + 2*r;
++	{
++		const float *restrict p = L->X[y&31]+FX, *restrict q = L->X[(y+1)&31]+FX, *restrict r0 = L->C[0][y&31]+FX, *restrict r1 = L->C[0][(y+1)&31]+FX, *restrict b1 = L->C[1][y&31]+FX, *restrict b2 = L->C[1][(y+1)&31]+FX;
++		float *restrict g = L->tmp[0], *restrict gg = L->tmp[1], *restrict u = L->tmp[2], *restrict v = L->tmp[3], *restrict gu = L->tmp[4], *restrict gv = L->tmp[5]; Line e;
++		for (int x = 0; x < hw; x++) { g[x] = .25f*(p[2*x]+p[2*x+1]+q[2*x]+q[2*x+1]); u[x] = .25f*(r0[2*x]+r0[2*x+1]+r1[2*x]+r1[2*x+1]); v[x] = .25f*(b1[2*x]+b1[2*x+1]+b2[2*x]+b2[2*x+1]); }
++		for (int x = 0; x < hw; x++) { gg[x] = g[x]*g[x]; gu[x] = u[x]*g[x]; gv[x] = v[x]*g[x]; e[x] = u[x]*u[x]+v[x]*v[x]; }
++		row7(g,L->hg[r&7],3,hw-3); row7(gg,L->hgg[r&7],3,hw-3); row7(u,L->hc[0][r&7],3,hw-3); row7(v,L->hc[1][r&7],3,hw-3); row7(gu,L->hgc[0][r&7],3,hw-3); row7(gv,L->hgc[1][r&7],3,hw-3);
++		/* Chroma energy measured after binning excludes the CFA carrier. */
++		row5(e,L->he[r&7],3,hw-3); row5(u,L->hc5[0][r&7],3,hw-3); row5(v,L->hc5[1][r&7],3,hw-3);
++	}
++	if ((r -= 3) < 3) return;
++	{
++		float here[FW], *restrict mg = L->mg[r&7], *restrict guard = L->guard[r&7], *restrict ig = L->tmp[0], *restrict energy = L->tmp[1], *restrict mu = L->tmp[2], *restrict mv = L->tmp[3], *restrict detail = L->tmp[4];
++		local_noise(j,j->clear,a0+FX+2*r,b0+FX,2,hw,here);   /* the thresholds are above the noise in the corners already */
++		col7(L->hg,r,mg,3,hw-3); col7(L->hgg,r,ig,3,hw-3); col5(L->he,r,energy,3,hw-3); col5(L->hc5[0],r,mu,3,hw-3); col5(L->hc5[1],r,mv,3,hw-3);
++		for (int i = 3; i < hw-3; i++) {
++			const float grain = here[i];
++			float v = MAX(energy[i]-mu[i]*mu[i]-mv[i]*mv[i],0.f);
++			float noise = (model*mg[i]+read)*j->spread*grain;     /* by the frames that really took part, not by those taken */
++			float lum = MAX(ig[i]-mg[i]*mg[i],0.f);
++			ig[i] = 1.f/(lum + 25*n2*grain*(mg[i]+.02f));
++			/* CFA offsets can create chroma at a pure luminance edge.
++			 * The blue gain also amplifies sensor noise under warm light. */
++			v -= .08f*lum;
++			/* Near bright edges, keep the wide fit unless there is
++			 * strong colour over a larger area than the fringe itself. */
++			float clip = CLAMP((mg[i]+2.5f*sqrtf(lum))/(j->norm*WHITE)*5.f-3.25f,0.f,1.f);
++			float threshold = (noise+5.f*read*j->spread*grain)*(1.6f+2.24f*j->wb[2]*j->wb[2]);
++			guard[i] = 1.f-clip*CLAMP(1.5f - 3.f*energy[i]/(lum+mg[i]*mg[i]+1e-6f),0.f,1.f);
++			detail[i] = CLAMP((v-threshold)/(threshold+1e-9f),0.f,1.f);
++		}
++		row5(detail,L->hd[r&7],5,hw-5);
++		for (int c = 0; c < 2; c++) {
++			float *restrict mc = L->tmp[2], *restrict cov = L->tmp[3]; col7(L->hc[c],r,mc,3,hw-3); col7(L->hgc[c],r,cov,3,hw-3);
++			for (int i = 3; i < hw-3; i++) { cov[i] = (cov[i]-mg[i]*mc[i])*ig[i]; mc[i] -= cov[i]*mg[i]; }
++			row7(cov,L->ha[c][r&7],6,hw-6); row7(mc,L->ha[2+c][r&7],6,hw-6);
++		}
++	}
++	if ((r -= 3) < 6) return;
++	{ /* smooth slope and intercept, once more below */
++		float *restrict s = L->strength[r&7]; const float *restrict guard = L->guard[r&7]; col5(L->hd,r,s,8,hw-8); for (int i = 8; i < hw-8; i++) s[i] *= guard[i]*guard[i];
++		for (int k = 0; k < 4; k++) { col7(L->ha[k],r,L->tmp[0],6,hw-6); row5(L->tmp[0],L->hb5[k][r&7],8,hw-8); }
++	}
++	if ((r -= 2) < 8) return;
++	for (int k = 0; k < 4; k++) col5(L->hb5[k],r,L->fit[k][r&7],8,hw-8);
++}
++
++/* Evaluate the fit at full resolution: m pixels of row y from the edge of the output on. */
++static void chroma_row(const Job *j, const Lines *L, int y, int m, float n2, float *restrict red, float *restrict green, float *restrict blue)
++{
++	const int r = (y-FX)/2, near = r&7, far = (r+((y&1) ? 1 : -1))&7, h0 = (FM-FX)/2; float at[5][FW+2];   /* slope and intercept of both, strength */
++	for (int k = 0; k < 5; k++) { const float *p = (k < 4 ? L->fit[k] : L->strength)[near]+h0, *q = (k < 4 ? L->fit[k] : L->strength)[far]+h0; Line v; float *restrict a = v+1, *restrict o = at[k];
++		for (int x = -1; x <= (m+1)/2; x++) a[x] = .75f*p[x]+.25f*q[x];
++		for (int x = 0; x < (m+1)/2; x++) { o[2*x] = .75f*a[x]+.25f*a[x-1]; o[2*x+1] = .75f*a[x]+.25f*a[x+1]; } }
++	const float *half = L->mg[near]+h0; float mg[FW+2]; for (int x = 0; x < (m+1)/2; x++) mg[2*x] = mg[2*x+1] = half[x];
+ 	/* The black level is known to about a third of a 10-bit step per colour. Light no stronger than that has no colour to speak of:
+ 	 * it came out green. Eyes see no colour there either. */
+-	const float doubt = DOUBT*unit;
+-	for (int y = 0; y < hh; y++) for (int x = 0; x < hw; x++) {
+-		const float *q = X + 2*y*w + 2*x;
+-		g[y*hw+x] = .25f*(q[0]+q[1]+q[w]+q[w+1]);
++	const float unit = j->norm*SCALE, doubt = DOUBT*unit*DOUBT*unit, some = 2*n2+.0002f+0.50f*sqrtf(j->read*unit*unit*j->spread);
++	const float *restrict X = L->X[y&31]+FM, *restrict c0 = L->C[0][y&31]+FM, *restrict c2 = L->C[1][y&31]+FM;
++	for (int x = 0; x < m; x++) {
++		const float dim = mg[x]*mg[x], sat = dim/(dim+doubt)*X[x]/(X[x]+some);
++		/* Do not carry a bright intercept into deep shadow. */
++		const float shadow = MIN(1.f,2*X[x]/(mg[x]+.0001f)), a = (at[0][x]*X[x]+at[2][x])*shadow, b = (at[1][x]*X[x]+at[3][x])*shadow, t = at[4][x]*MIN(1.f,2*at[4][x]);
++		const float r = (a+t*(c0[x]-a))*sat, u = (b+t*(c2[x]-b))*sat; red[x] = r; blue[x] = u; green[x] = -(.2126f*r+.0722f*u)/.7152f;
+ 	}
+-	box_small(g,mg,hw,hh,3,T);
+-	for (int i = 0; i < hn; i++) cc[i] = g[i]*g[i];
+-	box_small(cc,ig,hw,hh,3,T);
+-	/* Chroma energy measured after binning excludes the CFA carrier. */
+-	for (int y = 0; y < hh; y++) for (int x = 0; x < hw; x++) {
+-		int i = y*hw+x, idx = 2*y*w+2*x;
+-		const float *r = C[0]+idx, *blue = C[2]+idx;
+-		float u = .25f*(r[0]+r[1]+r[w]+r[w+1]), v = .25f*(blue[0]+blue[1]+blue[w]+blue[w+1]);
+-		strength[i] = u; guard[i] = v; detail[i] = u*u+v*v;
++}
++
++/* Steepen edges and lift texture with the Laplacian of a 3x3 binomial:
++ * it peaks near a quarter cycle and is zero at the mosaic frequencies.
++ * Never create a new maximum or minimum on either side of a step, go
++ * easy on steps that are strong already, and at high gain. */
++static void sharpen_row(const Job *j, Lines *L, int y, int m, float *restrict o)
++{
++	for (int k = y == FM ? y-1 : y+1; k <= y+1; k++) { const float *restrict a = L->X[(k-1)&31]+FM, *restrict b = L->X[k&31]+FM, *restrict c = L->X[(k+1)&31]+FM; float *restrict t = L->T[k&7]+FM;
++		for (int x = -1; x <= m; x++) t[x] = (4*b[x]+2*(b[x-1]+b[x+1]+c[x]+a[x])+a[x-1]+a[x+1]+c[x-1]+c[x+1])*(1.f/16); }
++	const float *restrict up = L->X[(y-1)&31]+FM, *restrict q = L->X[y&31]+FM, *restrict dn = L->X[(y+1)&31]+FM, *restrict tu = L->T[(y-1)&7]+FM, *restrict t = L->T[y&7]+FM, *restrict td = L->T[(y+1)&7]+FM, *restrict S = L->S[y&31]+FM;
++	const float much = 5.f/(1.f+0.25f*j->shot);
++	for (int x = 0; x < m; x++) {
++		float lo = MIN(MIN(q[x-1],q[x+1]),MIN(dn[x],up[x])), hi = MAX(MAX(q[x-1],q[x+1]),MAX(dn[x],up[x]));
++		float d = t[x]-.25f*(t[x-1]+t[x+1]+td[x]+tu[x]);
++		float limit = CLAMP(1.6f - 2.f*(hi-lo)/(q[x]+0.12f),.15f,1.f);
++		o[x] = CLAMP(q[x]+limit*much*S[x]*d, MIN(lo,q[x]), MAX(hi,q[x]));
+ 	}
+-	box_small(detail,energy,hw,hh,2,T);
+-	box_small(strength,mc,hw,hh,2,T); box_small(guard,cov,hw,hh,2,T);
+-	for (int y = 0; y < hh; y++) { float here[FW]; local_noise(j,j->clear,a0+2*y,b0,2,hw,here); /* the thresholds are above the noise in the corners already */
+-	for (int i = y*hw; i < (y+1)*hw; i++) {
+-		const float grain = here[i-y*hw];
+-		float v = MAX(energy[i]-mc[i]*mc[i]-cov[i]*cov[i],0.f);
+-		float noise = (model*mg[i]+read)*j->spread*grain;     /* by the frames that really took part, not by those taken */
+-		float lum = MAX(ig[i]-mg[i]*mg[i],0.f);
+-		ig[i] = 1.f/(lum + 25*n2*grain*(mg[i]+.02f));
+-		/* CFA offsets can create chroma at a pure luminance edge.
+-		 * The blue gain also amplifies sensor noise under warm light. */
+-		v -= .08f*lum;
+-		/* Near bright edges, keep the wide fit unless there is
+-		 * strong colour over a larger area than the fringe itself. */
+-		float clip = CLAMP((mg[i]+2.5f*sqrtf(lum))/(j->norm*WHITE)*5.f-3.25f,0.f,1.f);
+-		float threshold = (noise+5.f*read*j->spread*grain)*(1.6f+2.24f*j->wb[2]*j->wb[2]);
+-		guard[i] = 1.f-clip*CLAMP(1.5f - 3.f*energy[i]/(lum+mg[i]*mg[i]+1e-6f),0.f,1.f);
+-		detail[i] = CLAMP((v-threshold)/(threshold+1e-9f),0.f,1.f);
+-	} }
+-	box_small(detail,strength,hw,hh,2,T);
+-	for (int i = 0; i < hn; i++) strength[i] *= guard[i]*guard[i];
+-	/* Smooth slope and intercept, then evaluate at full resolution.
+-	 * Interpolate their rows separately to keep the inner loop contiguous. */
+-	for (int c = 0; c < 3; c += 2) {
+-		for (int y = 0; y < hh; y++) for (int x = 0; x < hw; x++) {
+-			const float *q = C[c] + 2*y*w + 2*x;
+-			cc[y*hw+x] = .25f*(q[0]+q[1]+q[w]+q[w+1]);
+-		}
+-		box_small(cc,mc,hw,hh,3,T);
+-		for (int i = 0; i < hn; i++) cc[i] *= g[i];
+-		box_small(cc,cov,hw,hh,3,T);
+-		for (int i = 0; i < hn; i++) {
+-			cov[i] = (cov[i]-mg[i]*mc[i])*ig[i];
+-			mc[i] -= cov[i]*mg[i];
+-		}
+-		box_small(cov,a,hw,hh,3,T);
+-		box_small(mc,b,hw,hh,3,T);
+-		box_small(a,cov,hw,hh,2,T); box_small(b,mc,hw,hh,2,T);
+-		for (int y = FM; y < h-FM; y++) {
+-			int y1 = y/2*hw, y2 = y1 + ((y&1) ? hw : -hw);
+-			float *ar = T, *br = T+hw, *sr = T+2*hw;
+-			for (int x = 0; x < hw; x++) {
+-				sr[x] = .75f*strength[y1+x]+.25f*strength[y2+x];
+-				ar[x] = .75f*cov[y1+x]+.25f*cov[y2+x];
+-				br[x] = .75f*mc[y1+x]+.25f*mc[y2+x];
+-			}
+-			for (int x = FM/2; x < hw-FM/2; x++) for (int k = 0; k < 2; k++) {
+-				int i = y*w+2*x+k, u = x+2*k-1;
+-				float ca = .75f*ar[x]+.25f*ar[u], cb = .75f*br[x]+.25f*br[u];
+-				float dim = mg[y1+x]*mg[y1+x]; dim /= dim + doubt*doubt;
+-				float sat = dim * X[i] / (X[i]+2*n2+.0002f+0.50f*sqrtf(read*j->spread));
+-				/* Do not carry a bright intercept into deep shadow. */
+-				float broad = ca*X[i]+cb;
+-				broad *= MIN(1.f,2*X[i]/(mg[y1+x]+.0001f));
+-				float t = .75f*sr[x]+.25f*sr[u];
+-				t *= MIN(1.f,2*t);
+-				C[c][i] = (broad+t*(C[c][i]-broad))*sat;
+-			}
+-		}
++}
++
++/* Tone and conversion of one row of a tile: m pixels from (x0,Y) on, e sharpened, xx smooth luma, c0..c2 colour less luma. */
++static void tone_row(const Job *j, int Y, int x0, int m, float n2, const float *restrict e, const float *restrict xx, const float *restrict c0, const float *restrict c1, const float *restrict c2, float *restrict gsum)
++{
++	uint8_t *o = j->rgb + ((size_t) (Y - PPP_CROP) * PPP_OUT_W + x0 - PPP_CROP) * 3; float fy = CLAMP((Y + .5f) / DS - .5f, 0.f, j->lh - 1.001f); int yi = fy; fy -= yi; float V[4][FW / DS + 3]; const int k0 = MAX(0, x0 / DS - 1);
++	for (int k = 0; k < 4; k++) { const float *q = j->ab[k] + (size_t) yi * j->lw; for (int x = k0; x <= (x0 + m) / DS; x++) { const int i = MIN(x, j->lw - 1); V[k][x - k0] = (1 - fy) * q[i] + fy * q[i + j->lw]; } }
++	float Lx[FW], ba[FW], mid[FW], lo[FW], hi[FW], rr[FW], gg[FW], bb[FW], hdr[FW]; int at[FW], ig[FW], ib[FW];
++	for (int x = 0; x < m; x++) Lx[x] = flog2(e[x] > 1e-4f ? e[x] : 1e-4f);
++	for (int x = 0; x < m;) { /* straight between the middles of two cells */
++		const int xi = (x0 + x - DS / 2) / DS, end = MIN(m, (xi + 1) * DS + DS / 2 - x0); const float v[4] = { V[0][xi - k0], V[1][xi - k0], V[2][xi - k0], V[3][xi - k0] }, d[4] = { V[0][xi - k0 + 1] - v[0], V[1][xi - k0 + 1] - v[1], V[2][xi - k0 + 1] - v[2], V[3][xi - k0 + 1] - v[3] };
++		for (; x < end; x++) { const float fx = (x0 + x + .5f) / DS - .5f - xi; ba[x] = (v[0] + fx * d[0]) * Lx[x] + v[1] + fx * d[1]; mid[x] = (v[2] + fx * d[2]) * Lx[x] + v[3] + fx * d[3]; }
++	}
++	for (int x = 0; x < m; x++) at[x] = CLAMP((ba[x] + 12) * 10, 0.f, 159.9f);
++	for (int x = 0; x < m; x++) { lo[x] = j->tone[at[x]]; hi[x] = j->tone[at[x] + 1]; }
++	for (int x = 0; x < m; x++) {
++		const float t = CLAMP((ba[x] + 12) * 10, 0.f, 159.9f) - at[x], detail = Lx[x]-mid[x];
++		/* Back off local contrast as shadows approach the noise floor. */
++		const float confidence = xx[x]/(xx[x]+6*n2);
++		ba[x] = fexp2(lo[x] + t * (hi[x] - lo[x]) + CAL_MID * (mid[x] - ba[x]) + CAL_DETAIL * detail - (CAL_DETAIL-1.f)*(1-confidence)*detail);
++	}
++	for (int x = 0; x < m; x++) {
++		float v = xx[x], k = ba[x] / v, r = v + c0[x], g = v + c1[x], b = v + c2[x]; r = (r > 0 ? r : 0) * k; g = (g > 0 ? g : 0) * k; b = (b > 0 ? b : 0) * k;
++		/* roll clipped colours towards white; rational curves stand in for 1-exp */
++		float mx = r > g ? r : g; mx = mx > b ? mx : b; float ov = mx - .75f; ov = ov > 0 ? ov : 0; float tg = .75f + .25f * ov / (ov + .25f) + 0, q = ov > 0 ? tg / (mx + 1e-6f) : 1.f, wh = ov * ov / (ov * ov + 2.2f); tg = ov > 0 ? tg : 0;
++		hdr[x] = r * .2126f + g * .7152f + b * .0722f;
++		rr[x] = r * q * (1 - wh) + tg * wh; gg[x] = g * q * (1 - wh) + tg * wh; bb[x] = b * q * (1 - wh) + tg * wh;
+ 	}
+-	for (int y = FM; y < h-FM; y++) for (int x = FM; x < w-FM; x++) {
+-		int i = y*w+x;
+-		C[1][i] = -(.2126f*C[0][i]+.0722f*C[2][i])/.7152f;
++	if (gsum) { /* the HDR rendition: the same tone, the lights by their own brightness on top, and not rolled off towards white */
++		for (int x = 0; x < m; x++) { const float u = CLAMP((Lx[x] + .4f) / (j->head + .4f), 0.f, 1.f), s = .2126f * rr[x] + .7152f * gg[x] + .0722f * bb[x]; hdr[x] = CLAMP(flog2((hdr[x] + 1.f/64) / (s + 1.f/64)) + j->gain_max * u * u * (3 - 2 * u), 0.f, j->gain_max); }
++		for (int x = 0; x < m; x++) gsum[x / DS] += hdr[x];
+ 	}
++	for (int x = 0; x < m; x++) { at[x] = sqrtf(rr[x]) * 4095.f + .5f; ig[x] = sqrtf(gg[x]) * 4095.f + .5f; ib[x] = sqrtf(bb[x]) * 4095.f + .5f; } /* index by square root: fine steps in the shadows */
++	for (int x = 0; x < m; x++, o += 3) { o[0] = g_srgb[at[x]]; o[1] = g_srgb[ig[x]]; o[2] = g_srgb[ib[x]]; }
+ }
+ 
+ static void finish_strip(int s, void *p)
+ {
+ #ifdef PROF
+-	double tp = now_ms();
++	double tp = cpu_ms();
+ #endif
+ 	Job *j = p; int y0 = PPP_CROP + s / FNX * FS, y1 = MIN(y0 + FS, H - PPP_CROP), a0 = y0 - FM, h = (y1 - y0 + 2 * FM + 1) & ~1;
+-	int x0 = PPP_CROP + s % FNX * FW, x1 = MIN(x0 + FW, W - PPP_CROP), b0 = x0 - FM, w = (x1 - x0 + 2 * FM + 1) & ~1; size_t n = (size_t) w * h;
+-	float *buf = malloc(n * sizeof(float) * 9);
+-	if (!buf) { j->failed = 1; return; }
+-	float *C[3], *Y = buf + 3 * n, *S = buf + 4 * n, *A = buf + 5 * n, *B = buf + 6 * n, *T = buf + 7 * n, *X = buf + 8 * n, *E = buf + n; /* reuse the green residual until the final conversion */
+-	for (int c = 0; c < 3; c++) C[c] = buf + c * n;
+-	for (int y = 0; y < h; y++) {
+-		size_t row = (size_t)CLAMP(a0+y,0,H-1)*W;
+-		for (int x = 0; x < w; x++) {
+-			/* The front crop is narrower than the filter margin. */
+-			float rgb[3]; colour(j,row+CLAMP(b0+x,0,W-1),rgb);
+-			float l = MAX(LUMA(rgb),1e-4f);
+-			int i = y*w+x;
+-			Y[i] = l; C[0][i] = rgb[0]-l; C[2][i] = rgb[2]-l;
+-		}
+-	}
+-	MARK(0);
++	int x0 = PPP_CROP + s % FNX * FW, x1 = MIN(x0 + FW, W - PPP_CROP), b0 = x0 - FM, w = (x1 - x0 + 2 * FM + 1) & ~1, m = x1 - x0, hw = (w - 2 * FX) / 2;
++	Lines *L = malloc(sizeof *L);
++	if (!L) { j->failed = 1; return; }
+ 	/* Estimate the variance of structure above the noise floor, then
+ 	 * average overlapping local fits to avoid printing a box around edges. */
+-	float model = j->shot*j->norm*SCALE;
+-	float n2 = LUMA_N*model*j->spread;
+-	float unit_read = j->read*j->norm*SCALE/j->shot;
+-	int radius = 3;
+-	box_small(Y,A,w,h,radius,T);
+-	for (size_t i = 0; i < n; i++) S[i] = Y[i]*Y[i];
+-	box_small(S,B,w,h,radius,T);
+-	float here[FW+2*FM+2];
+-	for (int y = 0; y < h; y++) { local_noise(j,j->power,a0+y,b0,1,w,here); for (size_t i = (size_t)y*w; i < (size_t)(y+1)*w; i++) {
+-		float v = n2*here[i-(size_t)y*w]*(A[i]+.01f+READ_SEEN*unit_read), texture = MAX(B[i]-A[i]*A[i]-2.5f*v,0.f);
+-		S[i] = texture / (texture+1.4f*v);
+-		B[i] = A[i]*(1-S[i]);
+-	} }
+-	box_small(S,E,w,h,radius,T);
+-	box_small(B,X,w,h,radius,T);
+-	/* The wide window sees an edge from six pixels away and would leave
+-	 * a band of grain beside it. There a 3x3 estimate decides instead. */
++	const float model = j->shot*j->norm*SCALE, n2 = LUMA_N*model*j->spread, unit_read = j->read*j->norm*SCALE/j->shot, extra = .01f+READ_SEEN*unit_read;
++	float gsum[FS / DS][FW / DS] = { { 0 } }, mx[9]; for (int i = 0; i < 9; i++) mx[i] = j->m[i] * j->norm;
+ 	for (int y = 0; y < h; y++) {
+-		const float *q = Y+y*w; float *t = T+y*w, *u = B+y*w;
+-		t[0] = 3*q[0]; u[0] = 3*q[0]*q[0]; t[w-1] = 3*q[w-1]; u[w-1] = 3*q[w-1]*q[w-1];
+-		for (int x = 1; x < w-1; x++) { t[x] = q[x-1]+q[x]+q[x+1]; u[x] = q[x-1]*q[x-1]+q[x]*q[x]+q[x+1]*q[x+1]; }
+-	}
+-	float extra = .01f+READ_SEEN*unit_read;
+-	for (int y = 0; y < h; y++) {
+-		int up = y ? -w : 0, dn = y < h-1 ? w : 0; local_noise(j,j->power,a0+y,b0,1,w,here);
+-		for (int x = 0; x < w; x++) {
+-			int i = y*w+x;
+-			float m = (T[i+up]+T[i]+T[i+dn])*(1.f/9), v = n2*here[x]*(A[i]+extra);
+-			float texture = MAX((B[i+up]+B[i]+B[i+dn])*(1.f/9)-m*m-2*v,0.f);
+-			float near = m+texture/(texture+v)*(Y[i]-m);
+-			X[i] = MAX(X[i]+E[i]*near,1e-4f);
++		{
++			const size_t row = (size_t)CLAMP(a0+y,0,H-1)*W; const uint16_t *q[3]; uint16_t pad[3][FW+2*FM+2];
++			for (int c = 0; c < 3; c++) { q[c] = j->mrg[c]+row+b0; if (b0 >= 0 && b0+w <= W) continue; for (int x = 0; x < w; x++) pad[c][x] = j->mrg[c][row+CLAMP(b0+x,0,W-1)]; q[c] = pad[c]; } /* the front crop is narrower than the filter margin */
++			const uint16_t *restrict qr = q[0], *restrict qg = q[1], *restrict qb = q[2]; float *restrict Y = L->Y[y&7], *restrict c0 = L->C[0][y&31], *restrict c2 = L->C[1][y&31];
++			for (int x = 0; x < w; x++) {
++				const float r = qr[x]-512.f, g = qg[x]-512.f, b = qb[x]-512.f, o[3] = { mx[0]*r+mx[1]*g+mx[2]*b, mx[3]*r+mx[4]*g+mx[5]*b, mx[6]*r+mx[7]*g+mx[8]*b }, l = MAX(LUMA(o),1e-4f);
++				Y[x] = l; c0[x] = o[0]-l; c2[x] = o[2]-l;
++			}
+ 		}
+-	}
+-	memcpy(S,E,n*sizeof *S);
+-	MARK(1);
+-	chroma(j,a0,b0,C,X,w,h,n2,model,Y,B,E,T);
+-	MARK(2);
+-	/* Steepen edges and lift texture with the Laplacian of a 3x3 binomial:
+-	 * it peaks near a quarter cycle and is zero at the mosaic frequencies.
+-	 * Never create a new maximum or minimum on either side of a step, go
+-	 * easy on steps that are strong already, and at high gain. */
+-	for (int y = 1; y < h-1; y++) for (int x = 1; x < w-1; x++) {
+-		const float *q = X+y*w+x;
+-		T[y*w+x] = (4*q[0]+2*(q[-1]+q[1]+q[w]+q[-w])+q[-w-1]+q[-w+1]+q[w-1]+q[w+1])*(1.f/16);
+-	}
+-	for (int y = 2; y < h-2; y++) for (int x = 2; x < w-2; x++) {
+-		int i = y*w+x; const float *q = X+i, *t = T+i;
+-		float lo = MIN(MIN(q[-1],q[1]),MIN(q[w],q[-w])), hi = MAX(MAX(q[-1],q[1]),MAX(q[w],q[-w]));
+-		float d = t[0]-.25f*(t[-1]+t[1]+t[w]+t[-w]);
+-		float limit = CLAMP(1.6f - 2.f*(hi-lo)/(q[0]+0.12f),.15f,1.f);
+-		B[i] = CLAMP(q[0]+limit/(1.f+0.25f*j->shot)*5.f*S[i]*d, MIN(lo,q[0]), MAX(hi,q[0]));
+-	}
+-	MARK(3);
+-	/* tone */
+-	const int gw = PPP_OUT_W / DS, gh = PPP_OUT_H / DS; float gsum[FS / DS][FW / DS] = { { 0 } };
+-	for (int y = FM; y < FM + y1 - y0; y++) {
+-		uint8_t *o = j->rgb + ((size_t) (a0 + y - PPP_CROP) * PPP_OUT_W + x0 - PPP_CROP) * 3; size_t d = (size_t) y * w; float fy = CLAMP((a0 + y + .5f) / DS - .5f, 0.f, j->lh - 1.001f); int yi = fy; fy -= yi; float V[4][W / DS + 1];
+-		for (int k = 0; k < 4; k++) { const float *q = j->ab[k] + (size_t) yi * j->lw; for (int x = MAX(0,b0 / DS - 1); x <= MIN((b0 + w) / DS + 1, j->lw - 1); x++) V[k][x] = (1 - fy) * q[x] + fy * q[x + j->lw]; if ((b0 + w) / DS + 1 >= j->lw - 1) V[k][j->lw] = V[k][j->lw - 1]; }
+-		int m = x1 - x0; float Lx[FW], ba[FW], nl[FW], rr[FW], gg[FW], bb[FW], hdr[FW]; const float *restrict e = B + d + FM, *restrict xx = X + d + FM;
+-		for (int x = 0; x < m; x++) Lx[x] = flog2(e[x] > 1e-4f ? e[x] : 1e-4f);
+-		for (int x = 0; x < m; x++) {
+-			float fx = (x0 + x + .5f) / DS - .5f; int xi = fx; fx -= xi;
+-#define AT(k) (V[k][xi] + fx * (V[k][xi + 1] - V[k][xi]))
+-			float base = AT(0) * Lx[x] + AT(1), mid = AT(2) * Lx[x] + AT(3), t = CLAMP((base + 12) * 10, 0.f, 159.9f); int ti = t; t -= ti;
+-			ba[x] = j->tone[ti] + t * (j->tone[ti + 1] - j->tone[ti]) + CAL_MID * (mid - base) + CAL_DETAIL * (Lx[x] - mid);
+-			/* Back off local contrast as shadows approach the noise floor. */
+-			float detail = Lx[x]-mid;
+-			float confidence = xx[x]/(xx[x]+6*n2);
+-			ba[x] -= (CAL_DETAIL-1.f)*(1-confidence)*detail;
++		MARK(0);
++		{
++			const float *restrict q = L->Y[y&7]; float *restrict z = L->tmp[0], *restrict t = L->t[y&7], *restrict u = L->u[y&7]; for (int x = 0; x < w; x++) z[x] = q[x]*q[x];
++			row7(q,L->hy[y&7],3,w-3); row7(z,L->hq[y&7],3,w-3); for (int x = 1; x < w-1; x++) { t[x] = q[x-1]+q[x]+q[x+1]; u[x] = z[x-1]+z[x]+z[x+1]; }
+ 		}
+-		for (int x = 0; x < m; x++) nl[x] = fexp2(ba[x]);
+-		const float *restrict c0 = C[0] + d + FM, *restrict c1 = C[1] + d + FM, *restrict c2 = C[2] + d + FM;
+-		for (int x = 0; x < m; x++) {
+-			float v = xx[x], k = nl[x] / v, r = v + c0[x], g = v + c1[x], b = v + c2[x]; r = (r > 0 ? r : 0) * k; g = (g > 0 ? g : 0) * k; b = (b > 0 ? b : 0) * k;
+-			/* roll clipped colours towards white; rational curves stand in for 1-exp */
+-			float mx = r > g ? r : g; mx = mx > b ? mx : b; float ov = mx - .75f; ov = ov > 0 ? ov : 0; float tg = .75f + .25f * ov / (ov + .25f) + 0, q = ov > 0 ? tg / (mx + 1e-6f) : 1.f, wh = ov * ov / (ov * ov + 2.2f); tg = ov > 0 ? tg : 0;
+-			hdr[x] = r * .2126f + g * .7152f + b * .0722f;
+-			rr[x] = r * q * (1 - wh) + tg * wh; gg[x] = g * q * (1 - wh) + tg * wh; bb[x] = b * q * (1 - wh) + tg * wh;
++		int r = y-3; if (r < 3) continue;
++		{
++			float *restrict A = L->A[r&7], *restrict B = L->tmp[0], *restrict S = L->tmp[1], *restrict here = L->grain[r&7]; local_noise(j,j->power,a0+r,b0,1,w,here); col7(L->hy,r,A,3,w-3); col7(L->hq,r,B,3,w-3);
++			for (int x = 3; x < w-3; x++) {
++				const float v = n2*here[x]*(A[x]+extra), texture = MAX(B[x]-A[x]*A[x]-2.5f*v,0.f);
++				S[x] = texture / (texture+1.4f*v);
++				B[x] = A[x]*(1-S[x]);
++			}
++			row7(S,L->hs[r&7],6,w-6); row7(B,L->hb[r&7],6,w-6);
++		}
++		if ((r -= 3) < 6) continue;
++		{ /* The wide window sees an edge from six pixels away and would leave
++		   * a band of grain beside it. There a 3x3 estimate decides instead. */
++			float *restrict S = L->S[r&31], *restrict X = L->X[r&31]; col7(L->hs,r,S,6,w-6); col7(L->hb,r,X,6,w-6);
++			const float *restrict Y = L->Y[r&7], *restrict A = L->A[r&7], *restrict here = L->grain[r&7], *restrict t0 = L->t[(r-1)&7], *restrict t1 = L->t[r&7], *restrict t2 = L->t[(r+1)&7], *restrict u0 = L->u[(r-1)&7], *restrict u1 = L->u[r&7], *restrict u2 = L->u[(r+1)&7];
++			for (int x = 6; x < w-6; x++) {
++				const float mean = (t0[x]+t1[x]+t2[x])*(1.f/9), v = n2*here[x]*(A[x]+extra), texture = MAX((u0[x]+u1[x]+u2[x])*(1.f/9)-mean*mean-2*v,0.f);
++				X[x] = MAX(X[x]+S[x]*(mean+texture/(texture+v)*(Y[x]-mean)),1e-4f);
++			}
+ 		}
+-		if (j->gain) { /* the HDR rendition: the same tone, the lights by their own brightness on top, and not rolled off towards white */
+-			float *t = gsum[(y - FM) / DS];
+-			for (int x = 0; x < m; x++) { const float u = CLAMP((Lx[x] + .4f) / (j->head + .4f), 0.f, 1.f), s = .2126f * rr[x] + .7152f * gg[x] + .0722f * bb[x]; hdr[x] = CLAMP(flog2((hdr[x] + 1.f/64) / (s + 1.f/64)) + j->gain_max * u * u * (3 - 2 * u), 0.f, j->gain_max); }
+-			for (int x = 0; x < m; x++) t[x / DS] += hdr[x];
++		MARK(1);
++		if (!((r-FX)&1)) continue;
++		chroma(j,L,r = (r-FX)/2,a0,b0,hw,n2,model);
++		MARK(2);
++		/* the fit is there down to row r-8 of the half-size picture: that is enough for two rows of the photo */
++		for (int f = MAX(FX+2*(r-8)-1,FM); f <= FX+2*(r-8) && f < FM+y1-y0; f++) {
++			float red[FW+2], green[FW+2], blue[FW+2], e[FW+2]; chroma_row(j,L,f,m,n2,red,green,blue); MARK(2);
++			sharpen_row(j,L,f,m,e); MARK(3);
++			tone_row(j,a0+f,x0,m,n2,e,L->X[f&31]+FM,red,green,blue,j->gain ? gsum[(f-FM)/DS] : NULL); MARK(4);
+ 		}
+-		for (int x = 0; x < m; x++) { rr[x] = sqrtf(rr[x]) * 4095.f + .5f; gg[x] = sqrtf(gg[x]) * 4095.f + .5f; bb[x] = sqrtf(bb[x]) * 4095.f + .5f; } /* index by square root: fine steps in the shadows */
+-		for (int x = 0; x < m; x++, o += 3) { o[0] = g_srgb[(int) rr[x]]; o[1] = g_srgb[(int) gg[x]]; o[2] = g_srgb[(int) bb[x]]; }
+ 	}
++	const int gw = PPP_OUT_W / DS, gh = PPP_OUT_H / DS;
+ 	if (j->gain) for (int y = 0, gy = (y0 - PPP_CROP) / DS; y < FS / DS && gy + y < gh; y++) for (int x = 0, gx = (x0 - PPP_CROP) / DS; x < FW / DS && gx + x < gw; x++) j->gain[(size_t) (gy + y) * gw + gx + x] = gsum[y][x] * (255.f / (DS * DS)) / j->gain_max + .5f;
+-	MARK(4);
+-	free(buf);
++	free(L);
+ }
+ 
+ static void free_pyramids(Job *j)
+@@ -1407,7 +1407,7 @@ static int develop(uint8_t **frames, int n, const PppShot *shot, uint8_t *rgb, P
+ 	if (j->failed) goto done;
+ 	t3 = now_ms();
+ #ifdef PROF
+-	static const char *nm[] = { "load", "luma", "chroma", "sharpen", "tone" }; for (int i = 0; i < 5; i++) fprintf(stderr, "%s %.0f  ", nm[i], prof[i] / 1e3); fputc('\n', stderr);
++	static const char *nm[] = { "load", "luma", "chroma", "sharpen", "tone" }; for (int i = 0; i < 5; i++) fprintf(stderr, "%s %.0f  ", nm[i], atomic_exchange(&prof[i], 0) / 1e3); fputc('\n', stderr);
+ #endif
+ 	if (rep) { memset(rep, 0, sizeof *rep); rep->reference = j->ref; for (int i = 0; i < n; i++) { rep->used += i == j->ref || j->drop[i] >= .15f; rep->shake = MAX(rep->shake, j->shake[i]); } rep->ms_align = t1 - t0; rep->ms_merge = t2 - t1; rep->ms_finish = t3 - t2; rep->ms_total = t3 - t0; rep->wb_r = rg; rep->wb_b = bg; }
+ 	status = 0;
+diff --git a/tools/speed.c b/tools/speed.c
+new file mode 100644
+index 0000000..d0dece7
+--- /dev/null
++++ b/tools/speed.c
+@@ -0,0 +1,39 @@
++/* Two versions of the engine on the same burst, turn by turn: speed [ROUNDS] [SHORT] [LONG] [FINE]. The burst is drawn, 10 bits, full size,
++ * with a shaking hand, noise, warm pixels, lights and a thing that moves. Prints the best and median times of both, and how the two photos and
++ * gain maps differ. Build, OLD being a checkout of the version to compare with:
++ *   F="-O3 -ffast-math -std=gnu11 -DPROF"; [ $(uname -m) = aarch64 ] && F="$F -mcpu=cortex-a72 -mlow-precision-div -mlow-precision-sqrt"
++ *   gcc $F -Dppp_imx519=ppp_old -c OLD/src/process-imx519.c -o old.o; gcc $F -c src/process-imx519.c -o new.o
++ *   gcc -O2 tools/speed.c old.o new.o -lm -lpthread -o speed */
++#include "../src/process.h"
++#include <math.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#define E ppp_imx519
++extern const PppEngine ppp_old;
++enum { SW = 6000, SH = 4600 };
++static int cmp(const void *a, const void *b) { const double d = *(double *) a - *(double *) b; return d < 0 ? -1 : d > 0; }
++int main(int c, char **v)
++{
++	const int rounds = c > 1 ? atoi(v[1]) : 5, s = c > 2 ? atoi(v[2]) : 8, l = c > 3 ? atoi(v[3]) : 2, fine = c > 4 ? atoi(v[4]) : 0, n = s + l; const size_t z = (size_t) E.w * E.h, out = (size_t) E.out_w * E.out_h * 3;
++	if (n > 32 || s < 1 || l < 0 || rounds < 1 || rounds > 100) return 1;
++	uint8_t *scene = malloc((size_t) SW * SH), *f[32], *rgb[2], *map[2]; float *g = malloc(65536 * sizeof *g); srand(1);
++	for (int i = 0; i < 65536; i++) g[i] = sqrt(-2 * log((rand() + 1.) / (RAND_MAX + 2.))) * cos(6.2831853 * rand() / RAND_MAX);
++	static uint8_t blocks[SH / 32 + 1][SW / 32 + 1]; for (int y = 0; y <= SH / 32; y++) for (int x = 0; x <= SW / 32; x++) blocks[y][x] = 4 + rand() % 50;
++	for (int y = 0; y < SH; y++) for (int x = 0; x < SW; x++) { float q = blocks[y / 32][x / 32]; if (y > 1500 && y < 2500) q = x < 2500 ? 3 + 12 * (x - 500.f) / 2000 : 25 + 12 * sinf(6.2831853f * x / (4 + (x - 2500) / 400.f)); if (y > 2600 && y < 3000 && x > 1000 && x < 4000) q = 90 + 60 * ((x / 64) & 1); if (hypotf(x - 3000.f, y - 900.f) < 220) q = 250; scene[(size_t) y * SW + x] = fminf(fmaxf(q, 1), 250); }
++	static const float C[4] = { .55f, 1, 1, .507f }; const float gain = 4;
++	for (int i = 0; i < n; i++) { uint16_t *o = malloc(z * 2); f[i] = (uint8_t *) o; const float k = i < s ? 1 : 4; const int dx = 600 + lrintf(17 * sinf(i * 1.3f)), dy = 500 + lrintf(12 * sinf(i * .9f + 1)), sub = i % 4; uint32_t r = 88172645u * (i + 1) + 7;
++		static uint16_t mean[4][256]; static float sig[4][256]; for (int e = 0; e < 4; e++) for (int q = 0; q < 256; q++) { const float a = q * k * C[e]; mean[e][q] = fminf(256 + 16 * a, 4 * 1023); sig[e][q] = 4 * 4 * sqrtf(.027f * gain * a + .03f + .0024f * gain * gain); }
++		for (int y = 0; y < E.h; y++) for (int x = 0; x < E.w; x++) { r ^= r << 13; r ^= r >> 17; r ^= r << 5; const uint8_t *p = scene + (size_t) (y + dy) * SW + x + dx; int q = ((4 - sub) * p[0] + sub * p[1] + 2) >> 2; const int e = (y & 1) * 2 + (x & 1); if (abs(x - 1500 - i * 40) < 150 && abs(y - 2000) < 200) q = 60; int t = (mean[e][q] + g[r >> 16] * sig[e][q]) * .25f + .5f; if ((y * 4640u + x) % 200003 == 77) t += 60; o[(size_t) y * E.w + x] = t < 0 ? 0 : t > 1023 ? 1023 : t; } }
++	uint8_t *w[32]; for (int i = 0; i < n; i++) w[i] = malloc(z * 2); PppReport r[2]; static double t[2][4][100]; const PppEngine *e[2] = { &ppp_old, &E }; for (int k = 0; k < 2; k++) { rgb[k] = malloc(out); map[k] = NULL; }
++	for (int q = 0; q < rounds; q++) for (int m = 0; m < 2; m++) { const int k = m ^ (q & 1); for (int i = 0; i < n; i++) memcpy(w[i], f[i], z * 2);
++		PppShot in = { .gain = gain, .bits = 10, .nlong = l, .ratio = 4, .long_gain = gain, .superres = fine ? 2 : 0 }; fprintf(stderr, "%s ", k ? "new" : "old"); if (e[k]->develop(w, n, &in, rgb[k], &r[k])) return puts("develop failed"), 1;
++		t[k][0][q] = r[k].ms_align; t[k][1][q] = r[k].ms_merge; t[k][2][q] = r[k].ms_finish; t[k][3][q] = r[k].ms_total; free(map[k]); map[k] = r[k].gain; }
++	static const char *nm[] = { "align", "merge", "finish", "total" }; puts("ms       old best median   new best median   best");
++	for (int a = 0; a < 4; a++) { for (int k = 0; k < 2; k++) qsort(t[k][a], rounds, sizeof(double), cmp); printf("%-8s %8.0f %6.0f   %8.0f %6.0f   %+.0f %%\n", nm[a], t[0][a][0], t[0][a][rounds / 2], t[1][a][0], t[1][a][rounds / 2], 100 * (t[1][a][0] / t[0][a][0] - 1)); }
++	size_t d[4] = { 0 }; int most = 0; for (size_t i = 0; i < out; i++) { const int q = abs(rgb[0][i] - rgb[1][i]); d[q > 3 ? 3 : q]++; if (q > most) most = q; }
++	printf("photo: %zu of %zu values differ, by at most %d (1: %zu, 2: %zu, more: %zu)\n", out - d[0], out, most, d[1], d[2], d[3]);
++	if (!map[0] != !map[1] || r[0].gain_max != r[1].gain_max) return puts("gain maps disagree"), 1;
++	if (map[0]) { size_t k = 0; int top = 0; for (int i = 0; i < r[0].gain_w * r[0].gain_h; i++) { const int q = abs(map[0][i] - map[1][i]); k += q > 0; if (q > top) top = q; } printf("gain map up to %.2f stops: %zu values differ, by at most %d\n", r[0].gain_max, k, top); }
++	printf("used %d and %d of %d, reference %d and %d\n", r[0].used, r[1].used, n, r[0].reference, r[1].reference); return most > 1;
++}
+-- 
+2.50.1
+

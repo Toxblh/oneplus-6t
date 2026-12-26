@@ -2,6 +2,7 @@
  * venc-test W H FPS MBIT FRAMES [key=value ...]   prints speed and size of what came out
  *   codec=h264|hevc|vp8  in=file.nv12 (tight rows, played over and over; default moving noise)  out=file
  *   rc=vbr|cbr|cq  q=1..100 (cq)  bf=0..4  gop=30  profile=N level=N (V4L2 menu numbers)  crop=0|1  noise=0..127
+ *   raw=nv12|p010 (ten bits in the upper part of 16, HEVC Main 10, HLG; needs kernel/0009)
  *   coded=bytes  nout=6 ncap=6  pace=0|1 (feed at FPS, else as fast as it goes)
  * Above 2560x1440 it stops unless VENC_4K=yes: that faulted the IOMMU on SDM845 and only a reboot helps. */
 #include <errno.h>
@@ -26,17 +27,17 @@ int main(int argc, char **argv)
 {
 	if (argc < 6) return fprintf(stderr, "see the comment on top\n"), 2;
 	int w = atoi(argv[1]), h = atoi(argv[2]), fps = atoi(argv[3]), n = atoi(argv[5]), bf = 0, gop = 30, crop = 1, q = 50, profile = -1, level = -1, coded = 0, nout = 6, ncap = 6, pace = 0, amp = 31;
-	long rate = atof(argv[4]) * 1e6; const char *codec = "h264", *in = NULL, *out = NULL, *rc = "vbr";
+	long rate = atof(argv[4]) * 1e6; const char *codec = "h264", *in = NULL, *out = NULL, *rc = "vbr", *raw = "nv12";
 	for (int i = 6; i < argc; i++) { char *v = strchr(argv[i], '='); if (!v) return 2; *v++ = 0;
 #define S(k, x) if (!strcmp(argv[i], k)) x = v
 #define I(k, x) if (!strcmp(argv[i], k)) x = atoi(v)
-		S("codec", codec); S("in", in); S("out", out); S("rc", rc); I("bf", bf); I("gop", gop); I("crop", crop); I("q", q); I("profile", profile); I("level", level); I("coded", coded); I("nout", nout); I("ncap", ncap); I("pace", pace); I("noise", amp); }
+		S("codec", codec); S("in", in); S("out", out); S("rc", rc); S("raw", raw); I("bf", bf); I("gop", gop); I("crop", crop); I("q", q); I("profile", profile); I("level", level); I("coded", coded); I("nout", nout); I("ncap", ncap); I("pace", pace); I("noise", amp); }
 	if (w * h > 2560 * 1440 && !getenv("VENC_4K")) return fprintf(stderr, "4K is locked, see the comment on top\n"), 2;
-	int hevc = !strcmp(codec, "hevc"), vp8 = !strcmp(codec, "vp8"); char p[80]; fd = -1;
+	int ten = !strcmp(raw, "p010"), hevc = !strcmp(codec, "hevc"), vp8 = !strcmp(codec, "vp8"); char p[80]; fd = -1;
 	for (int i = 0; i < 40 && fd < 0; i++) { sprintf(p, "/dev/video%d", i); int f = open(p, O_RDWR | O_NONBLOCK); struct v4l2_capability c; if (f >= 0 && !ioctl(f, VIDIOC_QUERYCAP, &c) && !strcmp((char *) c.card, "Qualcomm Venus video encoder")) fd = f; else if (f >= 0) close(f); }
 	if (fd < 0) DIE("no encoder");
 	struct v4l2_format f = { .type = CAP }; struct v4l2_pix_format_mplane *m = &f.fmt.pix_mp; m->width = w; m->height = h; m->num_planes = 1; m->pixelformat = hevc ? V4L2_PIX_FMT_HEVC : vp8 ? V4L2_PIX_FMT_VP8 : V4L2_PIX_FMT_H264; m->plane_fmt[0].sizeimage = coded; if (ioctl(fd, VIDIOC_S_FMT, &f)) DIE("coded format");
-	memset(&f, 0, sizeof f); f.type = OUT; m->width = w; m->height = h; m->num_planes = 1; m->pixelformat = V4L2_PIX_FMT_NV12; m->colorspace = V4L2_COLORSPACE_REC709; if (ioctl(fd, VIDIOC_S_FMT, &f)) DIE("raw format");
+	memset(&f, 0, sizeof f); f.type = OUT; m->width = w; m->height = h; m->num_planes = 1; m->pixelformat = ten ? V4L2_PIX_FMT_P010 : V4L2_PIX_FMT_NV12; m->colorspace = ten ? V4L2_COLORSPACE_BT2020 : V4L2_COLORSPACE_REC709; if (ioctl(fd, VIDIOC_S_FMT, &f)) DIE("raw format"); if (ten && m->pixelformat != V4L2_PIX_FMT_P010) return fprintf(stderr, "the driver has no P010\n"), 1;
 	int stride = m->plane_fmt[0].bytesperline, lines = m->height;
 	if (crop) { struct v4l2_selection s = { .type = V4L2_BUF_TYPE_VIDEO_OUTPUT, .target = V4L2_SEL_TGT_CROP, .r = { 0, 0, w, h } }; if (ioctl(fd, VIDIOC_S_SELECTION, &s)) DIE("crop"); }
 	struct v4l2_streamparm sp = { .type = OUT }; sp.parm.output.timeperframe = (struct v4l2_fract) { 1, fps }; if (ioctl(fd, VIDIOC_S_PARM, &sp)) DIE("rate");
@@ -54,7 +55,7 @@ int main(int argc, char **argv)
 	if (!n) return 0; /* only what the firmware asks for */
 	while (!last) {
 		if (sent < n) for (unsigned i = 0; i < cnt[0] && sent < n; i++) if (!busy[i] && (!pace || now() >= t0 + (double) sent / fps)) { double a = now();
-			if (fi) for (int pl = 0, y; pl < 2; pl++) for (y = 0; y < (pl ? h / 2 : h); y++) { uint8_t *d = map[0][i] + (pl ? stride * lines : 0) + y * stride; if (fread(d, 1, w, fi) != (size_t) w) { rewind(fi); if (fread(d, 1, w, fi) != (size_t) w) DIE("read"); } }
+			if (fi) for (int pl = 0, y; pl < 2; pl++) for (y = 0; y < (pl ? h / 2 : h); y++) { uint8_t *d = map[0][i] + (pl ? stride * lines : 0) + y * stride; if (fread(d, 1, w << ten, fi) != (size_t) (w << ten)) { rewind(fi); if (fread(d, 1, w << ten, fi) != (size_t) (w << ten)) DIE("read"); } }
 			feed += now() - a; struct v4l2_plane pl = { .bytesused = stride * lines * 3 / 2, .length = len[0][i] }; struct v4l2_buffer b = { .index = i, .type = OUT, .memory = V4L2_MEMORY_MMAP, .length = 1, .m.planes = &pl, .flags = V4L2_BUF_FLAG_TIMESTAMP_COPY }; int64_t us = (int64_t) sent * 1000000 / fps; b.timestamp.tv_sec = us / 1000000; b.timestamp.tv_usec = us % 1000000; if (ioctl(fd, VIDIOC_QBUF, &b)) DIE("queue raw"); at[sent & 0xffff] = now(); busy[i] = 1; sent++; }
 		if (sent == n && !stop) { struct v4l2_encoder_cmd c = { .cmd = V4L2_ENC_CMD_STOP }; stop = ioctl(fd, VIDIOC_ENCODER_CMD, &c) ? 2 : 1; } /* 2: the driver of 7.1.0-op6t1 refuses, count the frames instead */
 		if (stop == 2 && (got + bad >= n || now() - idle > 1)) { last = 1; break; }

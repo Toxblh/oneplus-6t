@@ -1,0 +1,75 @@
+From 7a94fee09a02ecc2692be862ebecd76d4d4a6c2b Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 22:24:55 +0000
+Subject: [PATCH 41/44] Photo: the HDR map from two renditions, at 2x as well
+
+Every piece is developed twice, plain and HDR, and the map is what they differ by. It used to be guessed from the
+coarse light, and 2x had none.
+---
+ src/process.c | 21 +++++++++++++--------
+ 1 file changed, 13 insertions(+), 8 deletions(-)
+
+diff --git a/src/process.c b/src/process.c
+index f46c091..6c4bb37 100644
+--- a/src/process.c
++++ b/src/process.c
+@@ -1083,9 +1083,9 @@ static int analyse(Job *j)
+ 	}
+ 	/* how far the lights go: the 99.9th percentile, in stops over white */
+ 	{ unsigned over[60] = { 0 }, c = 0; for (size_t i = 0; i < n; i++) if (L[i] > 0) over[MIN((int) (L[i] * 10), 59)]++; int k = 59; while (k > 0 && (c += over[k]) < n / 1000) k--; j->head = k * .1f; tone_for(j); }
+-	/* Gain map of the HDR rendition: lights may shine up to 2.6 stops brighter than the photo shows them, white paper stays. */
+-	j->gain_max = CLAMP(j->head, 0.f, 2.6f); if (j->gain_max > .4f && !j->fine && (j->gain = malloc(n)))
+-		for (size_t i = 0; i < n; i++) { float x = CLAMP((L[i] + .4f) / (j->head + .4f), 0.f, 1.f); j->gain[i] = 255 * x * x * (3 - 2 * x) + .5f; }
++	/* Gain map of the HDR rendition: lights may shine up to 2.6 stops brighter than the photo shows them, white paper stays.
++	 * finish_strip fills it in with what the two really differ by. */
++	j->gain_max = CLAMP(j->head, 0.f, 2.6f); if (j->gain_max > .4f) j->gain = malloc((size_t) (PPP_OUT_W / DS) * (PPP_OUT_H / DS));
+ 	tone_guide(L, w, h, 90 / DS, .35f, j->ab[0], j->ab[1], Y);
+ 	tone_guide(L, w, h, 24 / DS, .08f, j->ab[2], j->ab[3], Y);
+ 	free(Y); return 0;
+@@ -1287,10 +1287,11 @@ static void finish_strip(int s, void *p)
+ 	}
+ 	MARK(3);
+ 	/* tone */
++	const int gw = PPP_OUT_W / DS, gh = PPP_OUT_H / DS; float gsum[FS / DS][FW / DS] = { { 0 } };
+ 	for (int y = FM; y < FM + y1 - y0; y++) {
+ 		uint8_t *o = j->rgb + ((size_t) (a0 + y - PPP_CROP) * PPP_OUT_W + x0 - PPP_CROP) * 3; size_t d = (size_t) y * w; float fy = CLAMP((a0 + y + .5f) / DS - .5f, 0.f, j->lh - 1.001f); int yi = fy; fy -= yi; float V[4][W / DS + 1];
+ 		for (int k = 0; k < 4; k++) { const float *q = j->ab[k] + (size_t) yi * j->lw; for (int x = MAX(0,b0 / DS - 1); x <= MIN((b0 + w) / DS + 1, j->lw - 1); x++) V[k][x] = (1 - fy) * q[x] + fy * q[x + j->lw]; if ((b0 + w) / DS + 1 >= j->lw - 1) V[k][j->lw] = V[k][j->lw - 1]; }
+-		int m = x1 - x0; float Lx[FW], ba[FW], nl[FW], rr[FW], gg[FW], bb[FW]; const float *restrict e = B + d + FM, *restrict xx = X + d + FM;
++		int m = x1 - x0; float Lx[FW], ba[FW], nl[FW], rr[FW], gg[FW], bb[FW], hdr[FW]; const float *restrict e = B + d + FM, *restrict xx = X + d + FM;
+ 		for (int x = 0; x < m; x++) Lx[x] = flog2(e[x] > 1e-4f ? e[x] : 1e-4f);
+ 		for (int x = 0; x < m; x++) {
+ 			float fx = (x0 + x + .5f) / DS - .5f; int xi = fx; fx -= xi;
+@@ -1308,11 +1309,18 @@ static void finish_strip(int s, void *p)
+ 			float v = xx[x], k = nl[x] / v, r = v + c0[x], g = v + c1[x], b = v + c2[x]; r = (r > 0 ? r : 0) * k; g = (g > 0 ? g : 0) * k; b = (b > 0 ? b : 0) * k;
+ 			/* roll clipped colours towards white; rational curves stand in for 1-exp */
+ 			float mx = r > g ? r : g; mx = mx > b ? mx : b; float ov = mx - .75f; ov = ov > 0 ? ov : 0; float tg = .75f + .25f * ov / (ov + .25f) + 0, q = ov > 0 ? tg / (mx + 1e-6f) : 1.f, wh = ov * ov / (ov * ov + 2.2f); tg = ov > 0 ? tg : 0;
++			hdr[x] = r * .2126f + g * .7152f + b * .0722f;
+ 			rr[x] = r * q * (1 - wh) + tg * wh; gg[x] = g * q * (1 - wh) + tg * wh; bb[x] = b * q * (1 - wh) + tg * wh;
+ 		}
++		if (j->gain) { /* the HDR rendition: the same tone, the lights by their own brightness on top, and not rolled off towards white */
++			float *t = gsum[(y - FM) / DS];
++			for (int x = 0; x < m; x++) { const float u = CLAMP((Lx[x] + .4f) / (j->head + .4f), 0.f, 1.f), s = .2126f * rr[x] + .7152f * gg[x] + .0722f * bb[x]; hdr[x] = CLAMP(flog2((hdr[x] + 1.f/64) / (s + 1.f/64)) + j->gain_max * u * u * (3 - 2 * u), 0.f, j->gain_max); }
++			for (int x = 0; x < m; x++) t[x / DS] += hdr[x];
++		}
+ 		for (int x = 0; x < m; x++) { rr[x] = sqrtf(rr[x]) * 4095.f + .5f; gg[x] = sqrtf(gg[x]) * 4095.f + .5f; bb[x] = sqrtf(bb[x]) * 4095.f + .5f; } /* index by square root: fine steps in the shadows */
+ 		for (int x = 0; x < m; x++, o += 3) { o[0] = g_srgb[(int) rr[x]]; o[1] = g_srgb[(int) gg[x]]; o[2] = g_srgb[(int) bb[x]]; }
+ 	}
++	if (j->gain) for (int y = 0, gy = (y0 - PPP_CROP) / DS; y < FS / DS && gy + y < gh; y++) for (int x = 0, gx = (x0 - PPP_CROP) / DS; x < FW / DS && gx + x < gw; x++) j->gain[(size_t) (gy + y) * gw + gx + x] = gsum[y][x] * (255.f / (DS * DS)) / j->gain_max + .5f;
+ 	MARK(4);
+ 	free(buf);
+ }
+@@ -1406,10 +1414,7 @@ static int develop(uint8_t **frames, int n, const PppShot *shot, uint8_t *rgb, P
+ done:
+ 	free_pyramids(j);
+ 	for (int c = 0; c < 3; c++) { free(j->mrg[c]); free(j->clean[c]); }
+-	if (rep && j->gain && !j->failed) { /* the part of the map that the photo shows */
+-		const int c = PPP_CROP / DS, gw = PPP_OUT_W / DS, gh = PPP_OUT_H / DS; for (int y = 0; y < gh; y++) memmove(j->gain + (size_t) y * gw, j->gain + (size_t) (y + c) * j->lw + c, gw);
+-		rep->gain = j->gain; rep->gain_w = gw; rep->gain_h = gh; rep->gain_max = j->gain_max; j->gain = NULL;
+-	}
++	if (rep && !j->failed) { rep->gain = j->gain; rep->gain_w = PPP_OUT_W / DS; rep->gain_h = PPP_OUT_H / DS; rep->gain_max = j->gain ? j->gain_max : 0; j->gain = NULL; }
+ 	free(j->gain);
+ 	for (int k = 0; k < 4; k++) free(j->ab[k]);
+ 	free(j->rows); free(j->warm); free(j->trust); free(j);
+-- 
+2.50.1
+
