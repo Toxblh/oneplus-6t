@@ -54,7 +54,10 @@ pattern() { # proto, bytes from the source port on: one IPv4 packet for us
 }
 port() { printf '%02x:%02x' $(($1 / 256)) $(($1 % 256)); }
 if iw dev wlan0 link 2>/dev/null | grep -q freq; then
-	p="0+$mac:-:-:-:-:-:-:08:06 $(pattern 06 -:-:"$(port 22)")"
+	# ARP only from the router: it has to know us for a push to get here. Neighbours that check on the phone wait until it is up
+	gw=$(ip -4 route show default dev wlan0 | awk '{print $3; exit}')
+	p="0+$mac:-:-:-:-:-:-:08:06${gw:+:-:-:-:-:-:-:-:-:-:-:-:-:-:-:$(printf '%02x:%02x:%02x:%02x' $(echo "$gw" | tr . ' '))}"
+	p="$p $(pattern 06 -:-:"$(port 22)")"
 	for i in $WAKE_TCP; do p="$p $(pattern 06 "$(port "$i")")"; done
 	for i in $WAKE_UDP; do p="$p $(pattern 11 "$(port "$i")")"; done
 	# shellcheck disable=SC2086 # one argument a pattern

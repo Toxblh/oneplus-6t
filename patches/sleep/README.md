@@ -1,6 +1,6 @@
 # Сон (s2idle) на OnePlus 6T
 
-**26.12.2026:** `op6t-quiet-lte.service` → `/etc/systemd/system/`, `systemctl enable --now op6t-quiet-lte`: поиск телевизоров и принтеров не уходит в мобильную сеть (модем стал спать 50 с из 60). `op6t-sleep` пропускает по Wi-Fi только ответы серверов; порты в `WAKE_TCP` и `WAKE_UDP`, переопределить в `/etc/default/op6t-sleep`.
+**26.12.2026:** `op6t-quiet-lte.service` → `/etc/systemd/system/`, `systemctl enable --now op6t-quiet-lte`: поиск телевизоров и принтеров не уходит в мобильную сеть (модем стал спать 50 с из 60). `op6t-sleep` пропускает по Wi-Fi только ответы серверов; порты в `WAKE_TCP` и `WAKE_UDP`, переопределить в `/etc/default/op6t-sleep`. На ARP во сне отвечаем только роутеру: компьютер по ssh достучится, когда телефон проснётся. `91-op6t-wowlan.conf` → `/etc/NetworkManager/conf.d/`: без него NetworkManager опускает Wi-Fi перед сном.
 
 Проверено 2026-12-22 на ядре op6t1, без кабеля.
 
