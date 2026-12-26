@@ -1,0 +1,53 @@
+--- a/src/iio-sensor-proxy.c
++++ b/src/iio-sensor-proxy.c
+@@ -706,6 +706,32 @@
+ 	exit (0);
+ }
+ 
++/* Sensors that keep running while the system sleeps wake it up with their readings:
++ * stop them, but keep the claims, and start them again afterwards. */
++static void
++prepare_for_sleep_cb (GDBusConnection *connection,
++		      const gchar     *sender_name,
++		      const gchar     *object_path,
++		      const gchar     *interface_name,
++		      const gchar     *signal_name,
++		      GVariant        *parameters,
++		      gpointer         user_data)
++{
++	SensorData *data = user_data;
++	gboolean sleeping;
++	guint i;
++
++	if (!g_variant_is_of_type (parameters, G_VARIANT_TYPE ("(b)")))
++		return;
++	g_variant_get (parameters, "(b)", &sleeping);
++
++	for (i = 0; i < NUM_SENSOR_TYPES; i++) {
++		if (driver_type_exists (data, i) && DEVICE_FOR_TYPE(i) &&
++		    g_hash_table_size (data->clients[i]) > 0)
++			driver_set_polling (DEVICE_FOR_TYPE(i), !sleeping);
++	}
++}
++
+ static void
+ bus_acquired_handler (GDBusConnection *connection,
+ 		      const gchar     *name,
+@@ -723,6 +749,17 @@
+     };
+ 	guint i;
+ 
++	g_dbus_connection_signal_subscribe (connection,
++					    "org.freedesktop.login1",
++					    "org.freedesktop.login1.Manager",
++					    "PrepareForSleep",
++					    "/org/freedesktop/login1",
++					    NULL,
++					    G_DBUS_SIGNAL_FLAGS_NONE,
++					    prepare_for_sleep_cb,
++					    data,
++					    NULL);
++
+ 	g_dbus_connection_register_object (connection,
+ 					   SENSOR_PROXY_DBUS_PATH,
+ 					   data->introspection_data->interfaces[0],

@@ -1,0 +1,1405 @@
+diff -urN -x subprojects a/data/mobi.phosh.phoc.gschema.xml b/data/mobi.phosh.phoc.gschema.xml
+--- a/data/mobi.phosh.phoc.gschema.xml	2026-12-26 02:50:21.826062828 +0000
++++ b/data/mobi.phosh.phoc.gschema.xml	2026-12-26 02:51:48.209041679 +0000
+@@ -8,6 +8,36 @@
+         window.
+       </description>
+     </key>
++
++    <key name="back-gesture-width" type="i">
++      <range min="0" max="64"/>
++      <default>20</default>
++      <summary>Width of the area for the back gesture</summary>
++      <description>
++        Swiping inwards from this many logical pixels at the left and
++        right edge of an application goes back. 0 disables the gesture.
++      </description>
++    </key>
++
++    <key name="back-gesture-key-apps" type="as">
++      <default>['org.gnome.Nautilus', 'org.gnome.Epiphany', 'org.gnome.Console', 'org.gnome.Ptyxis', 'org.gnome.Calculator', 'firefox', 'org.mozilla.']</default>
++      <summary>GTK applications that get the back key</summary>
++      <description>
++        The back gesture sends the Escape key to GTK applications as
++        this closes dialogs and goes back a page. Applications whose
++        id starts with one of these get the XF86Back key like all non GTK
++        applications.
++      </description>
++    </key>
++
++    <key name="switch-gesture" type="b">
++      <default>true</default>
++      <summary>Switch applications by swiping on the home bar</summary>
++      <description>
++        Whether a quick swipe sideways on the shell's home bar switches
++        to the previous (right) or next (left) application.
++      </description>
++    </key>
+   </schema>
+ 
+   <!-- Legacy schema -->
+diff -urN -x subprojects a/doc/phoc.gsettings.rst b/doc/phoc.gsettings.rst
+--- a/doc/phoc.gsettings.rst	2026-12-26 02:50:21.827946371 +0000
++++ b/doc/phoc.gsettings.rst	2026-12-26 02:53:13.326062100 +0000
+@@ -29,6 +29,9 @@
+ - `mobi.phosh.phoc`:
+ 
+     - `focus-frame`: Whether to show a focus frame around focused toplevels
++    - `back-gesture-width`: Width of the area at the left and right edge for the back gesture, 0 disables it
++    - `back-gesture-key-apps`: GTK applications that get the back key rather than Escape
++    - `switch-gesture`: Whether swiping sideways on the home bar switches applications
+ 
+ - Input sources: `org.gnome.desktop.input-sources`
+ 
+diff -urN -x subprojects a/src/cursor.c b/src/cursor.c
+--- a/src/cursor.c	2026-12-26 02:50:21.832064986 +0000
++++ b/src/cursor.c	2026-12-26 02:51:48.206680035 +0000
+@@ -11,6 +11,7 @@
+ #include "color-rect.h"
+ #include "cursor.h"
+ #include "desktop.h"
++#include "edge-gesture.h"
+ #include "gesture-drag.h"
+ #include "gesture-swipe.h"
+ #include "gesture.h"
+@@ -49,6 +50,7 @@
+ 
+   /* The compositor tracked touch points */
+   GHashTable                *touch_points;
++  PhocEdgeGesture           *edge_gesture;
+ 
+   gboolean                   has_pointer_motion;
+ 
+@@ -682,6 +684,22 @@
+   }
+ }
+ 
++/* Take the current touch away from the client */
++static void
++cancel_touch_point (PhocSeat *seat, int touch_id)
++{
++  struct wlr_touch_point *point = wlr_seat_touch_get_point (seat->seat, touch_id);
++  struct wlr_seat_touch_grab *grab = seat->seat->touch_state.grab;
++
++  if (!point)
++    return;
++
++  /* Popup grabs drop the cancel without telling the client */
++  seat->seat->touch_state.grab = seat->seat->touch_state.default_grab;
++  wlr_seat_touch_notify_cancel (seat->seat, point->client);
++  seat->seat->touch_state.grab = grab;
++}
++
+ /**
+  * handle_gestures_for_event_at:
+  *
+@@ -955,6 +973,8 @@
+ 
+   wlr_cursor_attach_output_layout (wlr_cursor, desktop->layout);
+ 
++  priv->edge_gesture = phoc_edge_gesture_new (self->seat);
++
+   priv->interface_settings = g_settings_new ("org.gnome.desktop.interface");
+   g_signal_connect_swapped (priv->interface_settings, "changed::cursor-size",
+                               G_CALLBACK (on_cursor_theme_changed), self);
+@@ -980,6 +1000,7 @@
+   phoc_cursor_clear_view_state_change (self);
+   g_clear_pointer (&priv->touch_points, g_hash_table_destroy);
+   g_clear_pointer (&priv->gestures, free_gestures);
++  g_clear_pointer (&priv->edge_gesture, phoc_edge_gesture_free);
+ 
+   g_clear_object (&priv->interface_settings);
+   phoc_cursor_set_image_surface (self, NULL);
+@@ -1135,6 +1156,7 @@
+ on_swipe (PhocGestureSwipe *swipe_gesture, double vx, double vy, gpointer data)
+ {
+   PhocCursor *self = PHOC_CURSOR (data);
++  PhocCursorPrivate *priv = phoc_cursor_get_instance_private (self);
+   PhocDesktop *desktop = phoc_server_get_desktop (phoc_server_get_default ());
+   PhocLayerSurface *layer_surface;
+   PhocDraggableLayerSurface *drag_surface;
+@@ -1143,6 +1165,10 @@
+ 
+   g_assert (PHOC_IS_GESTURE_SWIPE (swipe_gesture));
+ 
++  /* Swiping sideways on the home bar isn't a sloppy fling up */
++  if (phoc_edge_gesture_is_active (priv->edge_gesture))
++    return;
++
+   sequence = phoc_gesture_get_last_updated_sequence (PHOC_GESTURE (swipe_gesture));
+   if (!phoc_gesture_get_point (PHOC_GESTURE (swipe_gesture), sequence, &lx, &ly)) {
+     g_warning ("Failed to get event point for %p", sequence);
+@@ -1563,6 +1589,7 @@
+   lx = touch_point->lx;
+   ly = touch_point->ly;
+   handle_gestures_for_event_at (self, lx, ly, PHOC_EVENT_TOUCH_BEGIN, event, sizeof (*event));
++  phoc_edge_gesture_begin (priv->edge_gesture, event->touch_id, lx, ly, event->time_msec);
+ 
+   if (seat->touch_id == -1 && priv->mode == PHOC_CURSOR_PASSTHROUGH) {
+     seat->touch_id = event->touch_id;
+@@ -1613,6 +1640,7 @@
+ 
+   handle_gestures_for_event_at (self, touch_point->lx, touch_point->ly,
+                                 PHOC_EVENT_TOUCH_END, event, sizeof (*event));
++  phoc_edge_gesture_end (priv->edge_gesture, event->touch_id, event->time_msec);
+   phoc_cursor_remove_touch_point (self, event->touch_id);
+ 
+   if (self->seat->touch_id == event->touch_id)
+@@ -1650,6 +1678,8 @@
+   lx = touch_point->lx;
+   ly = touch_point->ly;
+   handle_gestures_for_event_at (self, lx, ly, PHOC_EVENT_TOUCH_UPDATE, event, sizeof (*event));
++  if (phoc_edge_gesture_update (priv->edge_gesture, event->touch_id, lx, ly, event->time_msec))
++    cancel_touch_point (self->seat, event->touch_id);
+ 
+   point = wlr_seat_touch_get_point (self->seat->seat, event->touch_id);
+   /* If the gesture got canceled don't notify any clients */
+diff -urN -x subprojects a/src/edge-gesture.c b/src/edge-gesture.c
+--- a/src/edge-gesture.c	1970-01-01 01:00:00.000000000 +0100
++++ b/src/edge-gesture.c	2026-12-26 02:51:48.183922961 +0000
+@@ -0,0 +1,648 @@
++/*
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++#define G_LOG_DOMAIN "phoc-edge-gesture"
++
++#include "phoc-config.h"
++
++#include "bling.h"
++#include "cairo-texture.h"
++#include "cursor.h"
++#include "desktop.h"
++#include "edge-gesture.h"
++#include "gtk-shell.h"
++#include "layer-shell.h"
++#include "layer-surface.h"
++#include "output.h"
++#include "server.h"
++#include "utils.h"
++#include "view.h"
++
++#include <cairo.h>
++#include <gio/gio.h>
++#include <linux/input-event-codes.h>
++#include <math.h>
++#include <wlr/interfaces/wlr_keyboard.h>
++#include <wlr/types/wlr_xdg_shell.h>
++
++/* All distances in logical pixels */
++#define SLOP              16   /* Motion before the touch is taken away from the application */
++#define BACK_COMMIT       48   /* Release further than this to go back… */
++#define BACK_RELEASE      36   /* …and move back below this to change your mind */
++#define SWITCH_SLOP       24   /* Matches where the home bar gives up on dragging up */
++#define SWITCH_COMMIT     48
++#define SWITCH_MAX_MS     800
++#define LONG_PRESS_MS     400  /* Resting longer is a long press or text selection */
++#define INDICATOR_SIZE    40
++
++/**
++ * PhocEdgeGesture:
++ *
++ * Phone style system gestures for touch: swiping in from the left or right
++ * edge of an application goes back, swiping sideways on the shell's home bar
++ * switches between applications.
++ *
++ * Until a swipe is recognized the application gets all events so taps at the
++ * edge aren't delayed. Once recognized the application's touch is canceled.
++ */
++
++/* The arrow shown next to the finger while swiping back */
++#define PHOC_TYPE_BACK_INDICATOR (phoc_back_indicator_get_type ())
++G_DECLARE_FINAL_TYPE (PhocBackIndicator, phoc_back_indicator, PHOC, BACK_INDICATOR, GObject)
++
++struct _PhocBackIndicator {
++  GObject           parent;
++
++  PhocBox           box;
++  float             alpha;
++  PhocCairoTexture *texture;
++};
++
++static void bling_interface_init (PhocBlingInterface *iface);
++
++G_DEFINE_TYPE_WITH_CODE (PhocBackIndicator, phoc_back_indicator, G_TYPE_OBJECT,
++                         G_IMPLEMENT_INTERFACE (PHOC_TYPE_BLING, bling_interface_init))
++
++typedef enum {
++  GESTURE_NONE,
++  GESTURE_BACK,
++  GESTURE_SWITCH,
++} GestureKind;
++
++struct _PhocEdgeGesture {
++  PhocSeat           *seat;
++  GSettings          *settings;
++  GDBusConnection    *bus;
++  GCancellable       *cancel;
++  struct wlr_keyboard keyboard;
++
++  GestureKind         kind;
++  gboolean            active;    /* Swipe was recognized */
++  gboolean            armed;     /* Releasing now triggers the action */
++  int                 touch_id;
++  double              start_x, start_y;
++  double              off_x, off_y;
++  uint32_t            start_time;
++
++  /* Back only */
++  int                 direction; /* 1: from the left edge, -1: from the right edge */
++  gboolean            had_osk;
++  gboolean            had_popup;
++  PhocView           *view;
++  PhocOutput         *output;
++  PhocBackIndicator  *indicator;
++};
++
++
++static PhocBox
++bling_get_box (PhocBling *bling)
++{
++  return PHOC_BACK_INDICATOR (bling)->box;
++}
++
++
++static void
++bling_render (PhocBling *bling, PhocRenderContext *ctx)
++{
++  PhocBackIndicator *self = PHOC_BACK_INDICATOR (bling);
++  struct wlr_texture *texture = phoc_cairo_texture_get_texture (self->texture);
++  struct wlr_box box = self->box;
++  pixman_region32_t damage;
++
++  if (!texture)
++    return;
++
++  box.x -= ctx->output->lx;
++  box.y -= ctx->output->ly;
++  phoc_utils_scale_box (&box, ctx->output->wlr_output->scale);
++  phoc_output_transform_box (ctx->output, &box);
++
++  if (phoc_utils_is_damaged (&box, ctx->damage, NULL, &damage)) {
++    wlr_render_pass_add_texture (ctx->render_pass, &(struct wlr_render_texture_options) {
++      .alpha = &self->alpha,
++      .texture = texture,
++      .dst_box = box,
++      .clip = &damage,
++      .transform = ctx->output->wlr_output->transform,
++    });
++  }
++  pixman_region32_fini (&damage);
++}
++
++
++static void
++bling_map (PhocBling *bling)
++{
++}
++
++
++static void
++bling_unmap (PhocBling *bling)
++{
++  phoc_bling_damage_box (bling);
++  g_clear_object (&PHOC_BACK_INDICATOR (bling)->texture);
++}
++
++
++static gboolean
++bling_is_mapped (PhocBling *bling)
++{
++  return PHOC_BACK_INDICATOR (bling)->texture != NULL;
++}
++
++
++static void
++bling_interface_init (PhocBlingInterface *iface)
++{
++  iface->get_box = bling_get_box;
++  iface->render = bling_render;
++  iface->map = bling_map;
++  iface->unmap = bling_unmap;
++  iface->is_mapped = bling_is_mapped;
++}
++
++
++static void
++phoc_back_indicator_finalize (GObject *object)
++{
++  g_clear_object (&PHOC_BACK_INDICATOR (object)->texture);
++
++  G_OBJECT_CLASS (phoc_back_indicator_parent_class)->finalize (object);
++}
++
++
++static void
++phoc_back_indicator_class_init (PhocBackIndicatorClass *klass)
++{
++  G_OBJECT_CLASS (klass)->finalize = phoc_back_indicator_finalize;
++}
++
++
++static void
++phoc_back_indicator_init (PhocBackIndicator *self)
++{
++}
++
++
++static void
++back_indicator_draw (PhocBackIndicator *self, float scale, int direction, gboolean armed)
++{
++  const double c = INDICATOR_SIZE / 2.0, arm = 5.0;
++  double bg = armed ? 1.0 : 0.15, fg = armed ? 0.1 : 1.0;
++  int size = ceil (INDICATOR_SIZE * scale);
++  cairo_t *cr;
++
++  g_clear_object (&self->texture);
++  self->texture = phoc_cairo_texture_new (size, size);
++  cr = phoc_cairo_texture_get_context (self->texture);
++  if (!cr)
++    return;
++
++  cairo_scale (cr, scale, scale);
++  cairo_arc (cr, c, c, c - 1, 0, 2 * M_PI);
++  cairo_set_source_rgba (cr, bg, bg, bg, 0.9);
++  cairo_fill_preserve (cr);
++  /* Keep it visible on both light and dark applications */
++  cairo_set_source_rgba (cr, fg, fg, fg, 0.3);
++  cairo_set_line_width (cr, 1);
++  cairo_stroke (cr);
++
++  cairo_set_line_width (cr, 3);
++  cairo_set_line_cap (cr, CAIRO_LINE_CAP_ROUND);
++  cairo_set_line_join (cr, CAIRO_LINE_JOIN_ROUND);
++  cairo_set_source_rgb (cr, fg, fg, fg);
++  /* Points to the edge the swipe came from */
++  cairo_move_to (cr, c + direction * arm / 2, c - arm);
++  cairo_line_to (cr, c - direction * arm / 2, c);
++  cairo_line_to (cr, c + direction * arm / 2, c + arm);
++  cairo_stroke (cr);
++
++  phoc_cairo_texture_update (self->texture);
++}
++
++
++static void
++update_indicator (PhocEdgeGesture *self, gboolean redraw)
++{
++  double dx = self->off_x * self->direction;
++  double center = MIN (dx, BACK_COMMIT + INDICATOR_SIZE) / 2;
++
++  if (!self->output)
++    return;
++
++  if (!self->indicator) {
++    self->indicator = g_object_new (PHOC_TYPE_BACK_INDICATOR, NULL);
++    phoc_output_add_bling (self->output, PHOC_BLING (self->indicator));
++    redraw = TRUE;
++  }
++
++  phoc_bling_damage_box (PHOC_BLING (self->indicator));
++  if (redraw) {
++    back_indicator_draw (self->indicator, phoc_output_get_scale (self->output),
++                         self->direction, self->armed);
++  }
++
++  self->indicator->alpha = CLAMP (dx / BACK_COMMIT, 0.0, 1.0);
++  self->indicator->box = (PhocBox) {
++    .x = self->start_x + self->direction * center - INDICATOR_SIZE / 2,
++    .y = self->start_y - INDICATOR_SIZE / 2,
++    .width = INDICATOR_SIZE,
++    .height = INDICATOR_SIZE,
++  };
++  phoc_bling_damage_box (PHOC_BLING (self->indicator));
++}
++
++
++static void
++reset (PhocEdgeGesture *self)
++{
++  if (self->indicator) {
++    phoc_bling_unmap (PHOC_BLING (self->indicator));
++    if (self->output)
++      phoc_output_remove_bling (self->output, PHOC_BLING (self->indicator));
++    g_clear_object (&self->indicator);
++  }
++
++  g_clear_weak_pointer (&self->view);
++  g_clear_weak_pointer (&self->output);
++  self->kind = GESTURE_NONE;
++  self->active = FALSE;
++  self->armed = FALSE;
++  self->off_x = self->off_y = 0;
++}
++
++
++static void
++trigger_feedback (PhocEdgeGesture *self)
++{
++  if (!self->bus)
++    return;
++
++  /* Honors the user's feedback level */
++  g_dbus_connection_call (self->bus,
++                          "org.sigxcpu.Feedback", "/org/sigxcpu/Feedback",
++                          "org.sigxcpu.Feedback", "TriggerFeedback",
++                          g_variant_new ("(ssa{sv}i)", "mobi.phosh.phoc", "button-pressed", NULL, -1),
++                          NULL, G_DBUS_CALL_FLAGS_NO_AUTO_START, -1, NULL, NULL, NULL);
++}
++
++
++static gboolean
++osk_is_visible (PhocOutput *output)
++{
++  PhocLayerSurface *osk = output ? phoc_layer_shell_find_osk (output) : NULL;
++
++  return osk && phoc_layer_surface_get_mapped (osk);
++}
++
++
++static struct wlr_xdg_popup *
++find_popup (struct wlr_xdg_surface *xdg_surface)
++{
++  struct wlr_xdg_popup *popup;
++
++  if (!xdg_surface)
++    return NULL;
++
++  /* Newest first. Popups that don't grab are tooltips, text handles, etc */
++  wl_list_for_each (popup, &xdg_surface->popups, link) {
++    if (popup->seat && popup->base->surface && popup->base->surface->mapped)
++      return find_popup (popup->base) ?: popup;
++  }
++
++  return NULL;
++}
++
++
++static struct wlr_xdg_popup *
++find_view_popup (PhocView *view)
++{
++  return find_popup (wlr_xdg_surface_try_from_wlr_surface (view->wlr_surface));
++}
++
++
++/*
++ * Which key means "back" differs: libadwaita closes dialogs and sheets
++ * only on Escape and this also pops navigation pages. Everything else (and
++ * GTK apps with a history) go by the dedicated back key.
++ */
++static uint32_t
++get_back_key (PhocEdgeGesture *self, PhocView *view)
++{
++  PhocDesktop *desktop = phoc_server_get_desktop (phoc_server_get_default ());
++  PhocGtkShell *gtk_shell = phoc_desktop_get_gtk_shell (desktop);
++  g_auto (GStrv) back_key_apps = NULL;
++  const char *app_id;
++
++  /* Dialogs with their own window */
++  if (view->parent)
++    return KEY_ESC;
++
++  if (!phoc_gtk_shell_get_gtk_surface_from_wlr_surface (gtk_shell, view->wlr_surface))
++    return KEY_BACK;
++
++  app_id = phoc_view_get_app_id (view);
++  back_key_apps = g_settings_get_strv (self->settings, "back-gesture-key-apps");
++  for (int i = 0; app_id && back_key_apps[i]; i++) {
++    if (g_str_has_prefix (app_id, back_key_apps[i]))
++      return KEY_BACK;
++  }
++
++  return KEY_ESC;
++}
++
++
++static void
++send_key (PhocEdgeGesture *self, uint32_t key, uint32_t time)
++{
++  struct wlr_seat *wlr_seat = self->seat->seat;
++  struct wlr_keyboard *previous = wlr_seat_get_keyboard (wlr_seat);
++
++  /* Use our own keyboard as the current one might be an OSK's with only
++   * a few symbols in the keymap or have modifiers pressed */
++  wlr_seat_set_keyboard (wlr_seat, &self->keyboard);
++  wlr_seat_keyboard_notify_key (wlr_seat, time, key, WL_KEYBOARD_KEY_STATE_PRESSED);
++  wlr_seat_keyboard_notify_key (wlr_seat, time, key, WL_KEYBOARD_KEY_STATE_RELEASED);
++  wlr_seat_set_keyboard (wlr_seat, previous);
++}
++
++
++static void
++go_back (PhocEdgeGesture *self, uint32_t time)
++{
++  PhocView *view = phoc_seat_get_focus_view (self->seat);
++  uint32_t key;
++
++  /* Focus moved elsewhere (or the shell got it) in the meantime */
++  if (!self->view || !view || phoc_view_get_root (view) != phoc_view_get_root (self->view))
++    return;
++
++  if (!phoc_view_is_mapped (view) || !phoc_seat_is_input_allowed (self->seat,
++                                                                  view->wlr_surface->resource))
++    return;
++
++  /* Like other phones: first the keyboard, then menus, then the application itself */
++  if (self->had_osk) {
++    if (self->bus && osk_is_visible (self->output)) {
++      g_debug ("Back: hiding OSK");
++      g_dbus_connection_call (self->bus,
++                              "sm.puri.OSK0", "/sm/puri/OSK0", "sm.puri.OSK0", "SetVisible",
++                              g_variant_new ("(b)", FALSE),
++                              NULL, G_DBUS_CALL_FLAGS_NO_AUTO_START, -1, NULL, NULL, NULL);
++    }
++    return;
++  }
++
++  if (self->had_popup) {
++    /* Might be gone already as touching outside usually closes it */
++    struct wlr_xdg_popup *popup = find_view_popup (view);
++
++    g_debug ("Back: closing popup %p", popup);
++    if (popup)
++      wlr_xdg_popup_destroy (popup);
++    return;
++  }
++
++  key = get_back_key (self, view);
++  g_debug ("Back: sending key %d to '%s'", key, phoc_view_get_app_id (view));
++  send_key (self, key, time);
++}
++
++
++static void
++switch_app (PhocEdgeGesture *self)
++{
++  PhocView *view = phoc_seat_get_focus_view (self->seat);
++  PhocView *root;
++
++  if (!view)
++    return;
++
++  /* Going right walks to older applications, going left walks the same way back.
++   * Skip over other windows of the current application window.
++   * ponytail: gives up after a few windows, track roots in the seat if that matters */
++  root = phoc_view_get_root (view);
++  for (int i = 0; i < 8 && view && phoc_view_get_root (view) == root; i++) {
++    phoc_seat_cycle_focus (self->seat, self->off_x < 0);
++    view = phoc_seat_get_focus_view (self->seat);
++  }
++
++  if (view && phoc_view_get_root (view) != root) {
++    g_debug ("Switched to '%s'", phoc_view_get_app_id (view));
++    trigger_feedback (self);
++  }
++}
++
++
++void
++phoc_edge_gesture_begin (PhocEdgeGesture *self, int touch_id, double lx, double ly, uint32_t time)
++{
++  PhocDesktop *desktop = phoc_server_get_desktop (phoc_server_get_default ());
++  PhocOutput *output = phoc_desktop_layout_get_output (desktop, lx, ly);
++  PhocLayerSurface *layer_surface;
++  PhocView *view = NULL;
++  struct wlr_box box;
++  double sx, sy;
++  int width;
++
++  /* A second finger: that's a pinch or the like. */
++  if (self->kind != GESTURE_NONE) {
++    /* Stay active so the canceled touch point isn't picked up again */
++    self->armed = FALSE;
++    if (self->indicator)
++      phoc_bling_unmap (PHOC_BLING (self->indicator));
++    if (!self->active)
++      reset (self);
++    else
++      self->kind = GESTURE_NONE;
++    return;
++  }
++
++  if (self->active || g_hash_table_size (phoc_cursor_get_touch_points (self->seat->cursor)) != 1)
++    return;
++
++  /* Unfolded shell, lock screen, … have the focus */
++  if (!output || self->seat->focused_layer || !phoc_seat_get_focus_view (self->seat))
++    return;
++
++  self->touch_id = touch_id;
++  self->start_x = lx;
++  self->start_y = ly;
++  self->start_time = time;
++
++  layer_surface = phoc_desktop_layer_surface_at (desktop, lx, ly, NULL, NULL);
++  if (layer_surface) {
++    if (g_strcmp0 (phoc_layer_surface_get_namespace (layer_surface), "phosh home") == 0 &&
++        g_settings_get_boolean (self->settings, "switch-gesture"))
++      self->kind = GESTURE_SWITCH;
++    return;
++  }
++
++  width = g_settings_get_int (self->settings, "back-gesture-width");
++  wlr_output_layout_get_box (desktop->layout, output->wlr_output, &box);
++  if (lx < box.x + width)
++    self->direction = 1;
++  else if (lx >= box.x + box.width - width)
++    self->direction = -1;
++  else
++    return;
++
++  /* Leave games and videos alone */
++  if (output->fullscreen_view)
++    return;
++
++  phoc_desktop_wlr_surface_at (desktop, lx, ly, &sx, &sy, &view);
++  if (!view)
++    return;
++
++  self->kind = GESTURE_BACK;
++  g_set_weak_pointer (&self->view, view);
++  g_set_weak_pointer (&self->output, output);
++  /* Needs to be checked before the application gets the touch */
++  self->had_osk = osk_is_visible (output);
++  self->had_popup = !!find_view_popup (view);
++}
++
++/**
++ * phoc_edge_gesture_update:
++ *
++ * Returns: `TRUE` if the swipe was just recognized and the touch should be taken
++ * away from the client.
++ */
++gboolean
++phoc_edge_gesture_update (PhocEdgeGesture *self, int touch_id, double lx, double ly, uint32_t time)
++{
++  struct wlr_seat *wlr_seat = self->seat->seat;
++  gboolean armed;
++  double dx, dy;
++
++  if (self->kind == GESTURE_NONE || self->touch_id != touch_id)
++    return FALSE;
++
++  self->off_x = lx - self->start_x;
++  self->off_y = ly - self->start_y;
++  dx = self->kind == GESTURE_BACK ? self->off_x * self->direction : fabs (self->off_x);
++  dy = fabs (self->off_y);
++
++  if (!self->active) {
++    double slop = self->kind == GESTURE_BACK ? SLOP : SWITCH_SLOP;
++
++    /* Another gesture (e.g. pulling up the home bar) took the touch, a window
++     * gets moved, something is dragged, it's a long press or a scroll */
++    if (!wlr_seat_touch_get_point (wlr_seat, touch_id) || wlr_seat->drag ||
++        phoc_cursor_get_mode (self->seat->cursor) != PHOC_CURSOR_PASSTHROUGH ||
++        (self->kind == GESTURE_BACK && time - self->start_time > LONG_PRESS_MS) ||
++        dx < -SLOP || (dy > SLOP && dy >= dx)) {
++      reset (self);
++      return FALSE;
++    }
++
++    if (dx <= slop || dx <= dy)
++      return FALSE;
++
++    self->active = TRUE;
++    if (self->kind == GESTURE_BACK)
++      update_indicator (self, TRUE);
++    return TRUE;
++  }
++
++  if (self->kind == GESTURE_BACK) {
++    armed = dx >= (self->armed ? BACK_RELEASE : BACK_COMMIT);
++    if (armed && !self->armed)
++      trigger_feedback (self);
++    if (armed != self->armed) {
++      self->armed = armed;
++      update_indicator (self, TRUE);
++    } else {
++      update_indicator (self, FALSE);
++    }
++  }
++
++  return FALSE;
++}
++
++
++void
++phoc_edge_gesture_end (PhocEdgeGesture *self, int touch_id, uint32_t time)
++{
++  if ((self->kind == GESTURE_NONE && !self->active) || self->touch_id != touch_id)
++    return;
++
++  if (self->kind == GESTURE_BACK && self->active && self->armed)
++    go_back (self, time);
++  else if (self->kind == GESTURE_SWITCH && self->active &&
++           fabs (self->off_x) >= SWITCH_COMMIT && fabs (self->off_x) > fabs (self->off_y) &&
++           time - self->start_time <= SWITCH_MAX_MS)
++    switch_app (self);
++
++  reset (self);
++}
++
++
++gboolean
++phoc_edge_gesture_is_active (PhocEdgeGesture *self)
++{
++  return self->active;
++}
++
++
++static void
++on_bus_ready (GObject *source, GAsyncResult *res, gpointer data)
++{
++  g_autoptr (GError) err = NULL;
++  GDBusConnection *bus = g_bus_get_finish (res, &err);
++  PhocEdgeGesture *self = data;
++
++  if (!bus) {
++    if (!g_error_matches (err, G_IO_ERROR, G_IO_ERROR_CANCELLED))
++      g_message ("No session bus, gestures lack feedback: %s", err->message);
++    return;
++  }
++
++  self->bus = bus;
++}
++
++
++static const struct wlr_keyboard_impl keyboard_impl = {
++  .name = "phoc-edge-gesture",
++};
++
++
++PhocEdgeGesture *
++phoc_edge_gesture_new (PhocSeat *seat)
++{
++  PhocEdgeGesture *self = g_new0 (PhocEdgeGesture, 1);
++  struct xkb_context *context = xkb_context_new (XKB_CONTEXT_NO_FLAGS);
++  struct xkb_keymap *keymap = NULL;
++
++  self->seat = seat;
++  self->settings = g_settings_new ("mobi.phosh.phoc");
++  self->cancel = g_cancellable_new ();
++  g_bus_get (G_BUS_TYPE_SESSION, self->cancel, on_bus_ready, self);
++
++  wlr_keyboard_init (&self->keyboard, &keyboard_impl, keyboard_impl.name);
++  if (context)
++    keymap = xkb_keymap_new_from_names (context, NULL, XKB_KEYMAP_COMPILE_NO_FLAGS);
++  if (keymap)
++    wlr_keyboard_set_keymap (&self->keyboard, keymap);
++  else
++    g_warning ("Failed to create keymap for gestures");
++  g_clear_pointer (&keymap, xkb_keymap_unref);
++  g_clear_pointer (&context, xkb_context_unref);
++
++  return self;
++}
++
++
++void
++phoc_edge_gesture_free (PhocEdgeGesture *self)
++{
++  reset (self);
++  g_cancellable_cancel (self->cancel);
++  g_clear_object (&self->cancel);
++  g_clear_object (&self->bus);
++  g_clear_object (&self->settings);
++  wlr_keyboard_finish (&self->keyboard);
++  g_free (self);
++}
+diff -urN -x subprojects a/src/edge-gesture.h b/src/edge-gesture.h
+--- a/src/edge-gesture.h	1970-01-01 01:00:00.000000000 +0100
++++ b/src/edge-gesture.h	2026-12-26 02:51:48.180922913 +0000
+@@ -0,0 +1,33 @@
++/*
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++#pragma once
++
++#include "seat.h"
++
++#include <glib.h>
++
++G_BEGIN_DECLS
++
++typedef struct _PhocEdgeGesture PhocEdgeGesture;
++
++PhocEdgeGesture *phoc_edge_gesture_new       (PhocSeat *seat);
++void             phoc_edge_gesture_free      (PhocEdgeGesture *self);
++
++void             phoc_edge_gesture_begin     (PhocEdgeGesture *self,
++                                              int              touch_id,
++                                              double           lx,
++                                              double           ly,
++                                              uint32_t         time);
++gboolean         phoc_edge_gesture_update    (PhocEdgeGesture *self,
++                                              int              touch_id,
++                                              double           lx,
++                                              double           ly,
++                                              uint32_t         time);
++void             phoc_edge_gesture_end       (PhocEdgeGesture *self,
++                                              int              touch_id,
++                                              uint32_t         time);
++gboolean         phoc_edge_gesture_is_active (PhocEdgeGesture *self);
++
++G_END_DECLS
+diff -urN -x subprojects a/src/meson.build b/src/meson.build
+--- a/src/meson.build	2026-12-26 02:50:21.833542219 +0000
++++ b/src/meson.build	2026-12-26 02:51:48.208764489 +0000
+@@ -43,6 +43,8 @@
+   'device-state.h',
+   'drag-icon.c',
+   'drag-icon.h',
++  'edge-gesture.c',
++  'edge-gesture.h',
+   'event.c',
+   'event.h',
+   'focus-frame.c',
+diff -urN -x subprojects a/tests/meson.build b/tests/meson.build
+--- a/tests/meson.build	2026-12-26 02:50:21.908488100 +0000
++++ b/tests/meson.build	2026-12-26 02:53:05.506159343 +0000
+@@ -36,6 +36,7 @@
+ tests = [
+   'client',
+   'color-rect',
++  'edge-gesture',
+   'input-method-relay',
+   'keybindings',
+   'layer-shell',
+diff -urN -x subprojects a/tests/test-edge-gesture.c b/tests/test-edge-gesture.c
+--- a/tests/test-edge-gesture.c	1970-01-01 01:00:00.000000000 +0100
++++ b/tests/test-edge-gesture.c	2026-12-26 03:07:51.967021833 +0000
+@@ -0,0 +1,533 @@
++/*
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++#include "testlib-layer-shell.h"
++
++#include "input.h"
++#include "seat.h"
++
++#include <linux/input-event-codes.h>
++#include <wayland-client-protocol.h>
++#include <wlr/interfaces/wlr_keyboard.h>
++#include <wlr/interfaces/wlr_touch.h>
++
++#define WIDTH  1024
++#define HEIGHT 768
++
++/* Server side */
++
++static struct wlr_touch touch;
++static struct wlr_keyboard keyboard;
++static uint32_t now = 1000;
++
++static const struct wlr_touch_impl touch_impl = { .name = "test-touch" };
++static const struct wlr_keyboard_impl keyboard_impl = { .name = "test-keyboard" };
++
++typedef struct {
++  enum { DOWN, MOTION, UP, FINISH } type;
++  int       id;
++  double    x, y;
++  int       msecs;
++  gboolean  done;
++  GMutex    mutex;
++  GCond     cond;
++} TouchCmd;
++
++
++static gboolean
++server_prepare (PhocServer *server, gpointer unused)
++{
++  PhocSeat *seat = phoc_server_get_last_active_seat (server);
++
++  g_assert_true (PHOC_IS_SEAT (seat));
++  wlr_touch_init (&touch, &touch_impl, "test-touch");
++  phoc_seat_add_device (seat, &touch.base);
++  wlr_keyboard_init (&keyboard, &keyboard_impl, "test-keyboard");
++  phoc_seat_add_device (seat, &keyboard.base);
++
++  return TRUE;
++}
++
++
++static gboolean
++inject (gpointer data)
++{
++  TouchCmd *cmd = data;
++  PhocServer *server = phoc_server_get_default ();
++  PhocSeat *seat = phoc_server_get_last_active_seat (server);
++
++  now += cmd->msecs;
++  switch (cmd->type) {
++  case DOWN:
++    wl_signal_emit_mutable (&touch.events.down, &(struct wlr_touch_down_event) {
++      .touch = &touch, .time_msec = now, .touch_id = cmd->id,
++      .x = cmd->x / WIDTH, .y = cmd->y / HEIGHT,
++    });
++    break;
++  case MOTION:
++    wl_signal_emit_mutable (&touch.events.motion, &(struct wlr_touch_motion_event) {
++      .touch = &touch, .time_msec = now, .touch_id = cmd->id,
++      .x = cmd->x / WIDTH, .y = cmd->y / HEIGHT,
++    });
++    break;
++  case UP:
++    wl_signal_emit_mutable (&touch.events.up, &(struct wlr_touch_up_event) {
++      .touch = &touch, .time_msec = now, .touch_id = cmd->id,
++    });
++    break;
++  case FINISH:
++    wlr_touch_finish (&touch);
++    wlr_keyboard_finish (&keyboard);
++    break;
++  default:
++    g_assert_not_reached ();
++  }
++  if (cmd->type != FINISH)
++    wl_signal_emit_mutable (&touch.events.frame, NULL);
++  g_assert_true (PHOC_IS_SEAT (seat));
++
++  g_mutex_lock (&cmd->mutex);
++  cmd->done = TRUE;
++  g_cond_signal (&cmd->cond);
++  g_mutex_unlock (&cmd->mutex);
++
++  return G_SOURCE_REMOVE;
++}
++
++/* Client side */
++
++typedef struct {
++  struct wl_keyboard *keyboard;
++  struct wl_touch    *touch;
++  struct wl_surface  *focus;
++  uint32_t            key;
++  int                 n_keys, n_down, n_up, n_cancel;
++} Input;
++
++static void
++keyboard_keymap (void *data, struct wl_keyboard *kbd, uint32_t format, int32_t fd, uint32_t size)
++{
++  close (fd);
++}
++
++static void
++keyboard_enter (void *data, struct wl_keyboard *kbd, uint32_t serial, struct wl_surface *surface,
++                struct wl_array *keys)
++{
++  ((Input *)data)->focus = surface;
++}
++
++static void
++keyboard_leave (void *data, struct wl_keyboard *kbd, uint32_t serial, struct wl_surface *surface)
++{
++  ((Input *)data)->focus = NULL;
++}
++
++static void
++keyboard_key (void *data, struct wl_keyboard *kbd, uint32_t serial, uint32_t time, uint32_t key,
++              uint32_t state)
++{
++  Input *input = data;
++
++  if (state != WL_KEYBOARD_KEY_STATE_PRESSED)
++    return;
++  input->key = key;
++  input->n_keys++;
++}
++
++static void
++keyboard_modifiers (void *data, struct wl_keyboard *kbd, uint32_t serial, uint32_t depressed,
++                    uint32_t latched, uint32_t locked, uint32_t group)
++{
++}
++
++static const struct wl_keyboard_listener keyboard_listener = {
++  .keymap = keyboard_keymap,
++  .enter = keyboard_enter,
++  .leave = keyboard_leave,
++  .key = keyboard_key,
++  .modifiers = keyboard_modifiers,
++};
++
++static void
++touch_down (void *data, struct wl_touch *t, uint32_t serial, uint32_t time,
++            struct wl_surface *surface, int32_t id, wl_fixed_t x, wl_fixed_t y)
++{
++  ((Input *)data)->n_down++;
++}
++
++static void
++touch_up (void *data, struct wl_touch *t, uint32_t serial, uint32_t time, int32_t id)
++{
++  ((Input *)data)->n_up++;
++}
++
++static void
++touch_motion (void *data, struct wl_touch *t, uint32_t time, int32_t id, wl_fixed_t x,
++              wl_fixed_t y)
++{
++}
++
++static void
++touch_frame (void *data, struct wl_touch *t)
++{
++}
++
++static void
++touch_cancel (void *data, struct wl_touch *t)
++{
++  ((Input *)data)->n_cancel++;
++}
++
++static const struct wl_touch_listener touch_listener = {
++  .down = touch_down,
++  .up = touch_up,
++  .motion = touch_motion,
++  .frame = touch_frame,
++  .cancel = touch_cancel,
++};
++
++
++static void
++do_touch (int type, int id, double x, double y, int msecs)
++{
++  TouchCmd cmd = { .type = type, .id = id, .x = x, .y = y, .msecs = msecs };
++
++  g_mutex_init (&cmd.mutex);
++  g_cond_init (&cmd.cond);
++  g_idle_add (inject, &cmd);
++  g_mutex_lock (&cmd.mutex);
++  while (!cmd.done)
++    g_cond_wait (&cmd.cond, &cmd.mutex);
++  g_mutex_unlock (&cmd.mutex);
++}
++
++
++static void
++swipe (double x1, double y1, double x2, double y2, int msecs)
++{
++  do_touch (DOWN, 0, x1, y1, 10);
++  for (int i = 1; i <= 10; i++)
++    do_touch (MOTION, 0, x1 + (x2 - x1) * i / 10, y1 + (y2 - y1) * i / 10, msecs / 10);
++  do_touch (UP, 0, x2, y2, 1);
++}
++
++
++static void
++input_init (PhocTestClientGlobals *globals, Input *input)
++{
++  input->keyboard = wl_seat_get_keyboard (globals->seat);
++  wl_keyboard_add_listener (input->keyboard, &keyboard_listener, input);
++  input->touch = wl_seat_get_touch (globals->seat);
++  wl_touch_add_listener (input->touch, &touch_listener, input);
++  wl_display_roundtrip (globals->display);
++}
++
++
++#define assert_input(input, keys, ups, cancels) G_STMT_START {  \
++    wl_display_roundtrip (globals->display);                    \
++    g_assert_cmpint ((input)->n_keys, ==, (keys));              \
++    g_assert_cmpint ((input)->n_up, ==, (ups));                 \
++    g_assert_cmpint ((input)->n_cancel, ==, (cancels));         \
++    (input)->n_keys = (input)->n_up = (input)->n_cancel = 0;    \
++} G_STMT_END
++
++
++static gboolean
++client_back (PhocTestClientGlobals *globals, gpointer data)
++{
++  PhocTestXdgToplevelSurface *xs;
++  PhocTestLayerSurface *ls;
++  struct gtk_surface1 *gtk_surface;
++  Input input = { 0 };
++
++  input_init (globals, &input);
++  xs = phoc_test_xdg_toplevel_new_with_buffer (globals, 0, 0, "one", 0xFF00FF00);
++  wl_display_roundtrip (globals->display);
++  g_assert_true (input.focus == xs->wl_surface);
++
++  /* From both edges */
++  swipe (3, 300, 150, 310, 150);
++  g_assert_cmpint (input.key, ==, 0);
++  assert_input (&input, 1, 0, 1);
++  g_assert_cmpint (input.key, ==, KEY_BACK);
++  swipe (WIDTH - 3, 300, WIDTH - 150, 290, 150);
++  assert_input (&input, 1, 0, 1);
++  g_assert_cmpint (input.key, ==, KEY_BACK);
++
++  /* A tap at the edge belongs to the application */
++  swipe (3, 300, 5, 301, 50);
++  assert_input (&input, 0, 1, 0);
++  /* Scrolling along the edge too */
++  swipe (3, 300, 60, 500, 150);
++  assert_input (&input, 0, 1, 0);
++  /* Horizontal scrolling away from the edge too */
++  swipe (40, 300, 300, 300, 150);
++  assert_input (&input, 0, 1, 0);
++  /* Outwards */
++  swipe (15, 300, -100, 300, 150);
++  assert_input (&input, 0, 1, 0);
++
++  /* Long press, then drag: selecting text */
++  do_touch (DOWN, 0, 3, 300, 10);
++  do_touch (MOTION, 0, 4, 300, 600);
++  do_touch (MOTION, 0, 200, 300, 50);
++  do_touch (UP, 0, 0, 0, 10);
++  assert_input (&input, 0, 1, 0);
++
++  /* User changed their mind: touch is gone but no key */
++  do_touch (DOWN, 0, 3, 300, 10);
++  do_touch (MOTION, 0, 40, 300, 20);
++  do_touch (MOTION, 0, 100, 300, 20);
++  do_touch (MOTION, 0, 10, 300, 20);
++  do_touch (UP, 0, 0, 0, 10);
++  assert_input (&input, 0, 0, 1);
++
++  /* Second finger aborts */
++  do_touch (DOWN, 0, 3, 300, 10);
++  do_touch (MOTION, 0, 100, 300, 20);
++  do_touch (DOWN, 1, 400, 300, 10);
++  do_touch (MOTION, 0, 200, 300, 20);
++  do_touch (UP, 0, 0, 0, 10);
++  do_touch (UP, 1, 0, 0, 10);
++  assert_input (&input, 0, 1, 1);
++  do_touch (DOWN, 0, 3, 300, 10);
++  do_touch (DOWN, 1, 400, 300, 10);
++  do_touch (MOTION, 0, 200, 300, 20);
++  do_touch (UP, 1, 0, 0, 10);
++  do_touch (UP, 0, 0, 0, 10);
++  assert_input (&input, 0, 2, 0);
++
++  /* GTK applications */
++  gtk_surface = gtk_shell1_get_gtk_surface (globals->gtk_shell1, xs->wl_surface);
++  wl_display_roundtrip (globals->display);
++  swipe (3, 300, 150, 310, 150);
++  assert_input (&input, 1, 0, 1);
++  g_assert_cmpint (input.key, ==, KEY_ESC);
++  xdg_toplevel_set_app_id (xs->xdg_toplevel, "org.gnome.Epiphany.WebApp_123");
++  wl_display_roundtrip (globals->display);
++  swipe (3, 300, 150, 310, 150);
++  assert_input (&input, 1, 0, 1);
++  g_assert_cmpint (input.key, ==, KEY_BACK);
++
++  /* Not when fullscreen */
++  xdg_toplevel_set_fullscreen (xs->xdg_toplevel, NULL);
++  wl_display_roundtrip (globals->display);
++  phoc_test_xdg_update_buffer (globals, xs, 0xFF00FF00);
++  wl_display_roundtrip (globals->display);
++  swipe (3, 300, 150, 310, 150);
++  assert_input (&input, 0, 1, 0);
++  xdg_toplevel_unset_fullscreen (xs->xdg_toplevel);
++  wl_display_roundtrip (globals->display);
++  phoc_test_xdg_update_buffer (globals, xs, 0xFF00FF00);
++  wl_display_roundtrip (globals->display);
++
++  /* Not on or below the shell */
++  ls = phoc_test_layer_surface_new (globals, WIDTH, HEIGHT, 0xFFFF0000, 0, -1);
++  swipe (3, 300, 150, 310, 150);
++  assert_input (&input, 0, 1, 0);
++  phoc_test_layer_surface_free (ls);
++  wl_display_roundtrip (globals->display);
++  swipe (3, 300, 150, 310, 150);
++  assert_input (&input, 1, 0, 1);
++
++  gtk_surface1_destroy (gtk_surface);
++  wl_touch_destroy (input.touch);
++  wl_keyboard_destroy (input.keyboard);
++  do_touch (FINISH, 0, 0, 0, 0);
++  phoc_test_xdg_toplevel_free (xs);
++
++  return TRUE;
++}
++
++
++static void
++home_configure (void *data, struct zwlr_layer_surface_v1 *surface, uint32_t serial,
++                uint32_t width, uint32_t height)
++{
++  zwlr_layer_surface_v1_ack_configure (surface, serial);
++}
++
++static void
++home_closed (void *data, struct zwlr_layer_surface_v1 *surface)
++{
++}
++
++static const struct zwlr_layer_surface_v1_listener home_listener = {
++  .configure = home_configure,
++  .closed = home_closed,
++};
++
++
++#define HOME_HEIGHT 300
++#define HOME_BAR    15
++
++static void
++home_drag_end (void *data, struct zphoc_draggable_layer_surface_v1 *drag_surface, uint32_t state)
++{
++  *(int *)data = state;
++}
++
++static void
++home_dragged (void *data, struct zphoc_draggable_layer_surface_v1 *drag_surface, int32_t margin)
++{
++}
++
++static const struct zphoc_draggable_layer_surface_v1_listener home_drag_listener = {
++  .drag_end = home_drag_end,
++  .dragged = home_dragged,
++};
++
++
++/* A sideways swipe makes phoc settle the home bar where it is, wait for that */
++static void
++wait_home (PhocTestClientGlobals *globals, int *home_state, int expected)
++{
++  while (*home_state == -1)
++    g_assert_cmpint (wl_display_dispatch (globals->display), !=, -1);
++  g_assert_cmpint (*home_state, ==, expected);
++  *home_state = -1;
++}
++
++#define FOLDED   ZPHOC_DRAGGABLE_LAYER_SURFACE_V1_DRAG_END_STATE_FOLDED
++#define UNFOLDED ZPHOC_DRAGGABLE_LAYER_SURFACE_V1_DRAG_END_STATE_UNFOLDED
++
++
++static gboolean
++client_switch (PhocTestClientGlobals *globals, gpointer data)
++{
++  PhocTestXdgToplevelSurface *xs[3];
++  struct wl_surface *home;
++  struct zwlr_layer_surface_v1 *home_layer;
++  struct zphoc_draggable_layer_surface_v1 *home_drag;
++  int home_state = -1;
++  PhocTestBuffer buffer;
++  Input input = { 0 };
++  const int y = HEIGHT - 8;
++
++  input_init (globals, &input);
++
++  home = wl_compositor_create_surface (globals->compositor);
++  home_layer = zwlr_layer_shell_v1_get_layer_surface (globals->layer_shell, home, NULL,
++                                                      ZWLR_LAYER_SHELL_V1_LAYER_TOP, "phosh home");
++  zwlr_layer_surface_v1_add_listener (home_layer, &home_listener, NULL);
++  zwlr_layer_surface_v1_set_size (home_layer, 0, HOME_HEIGHT);
++  zwlr_layer_surface_v1_set_anchor (home_layer, ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
++                                    ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
++                                    ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
++  zwlr_layer_surface_v1_set_margin (home_layer, 0, 0, HOME_BAR - HOME_HEIGHT, 0);
++  zwlr_layer_surface_v1_set_exclusive_zone (home_layer, HOME_HEIGHT);
++  wl_surface_commit (home);
++  wl_display_roundtrip (globals->display);
++  /* Same as phosh's home: can be pulled up */
++  home_drag = zphoc_layer_shell_effects_v1_get_draggable_layer_surface (
++    globals->layer_shell_effects, home_layer);
++  zphoc_draggable_layer_surface_v1_add_listener (home_drag, &home_drag_listener, &home_state);
++  zphoc_draggable_layer_surface_v1_set_margins (home_drag, HOME_BAR - HOME_HEIGHT, 0);
++  zphoc_draggable_layer_surface_v1_set_exclusive (home_drag, HOME_BAR);
++  zphoc_draggable_layer_surface_v1_set_threshold (home_drag, wl_fixed_from_double (0.3));
++  wl_surface_commit (home);
++  wl_display_roundtrip (globals->display);
++  phoc_test_client_create_shm_buffer (globals, &buffer, WIDTH, HOME_HEIGHT, WL_SHM_FORMAT_XRGB8888);
++  wl_surface_attach (home, buffer.wl_buffer, 0, 0);
++  wl_surface_damage (home, 0, 0, WIDTH, HOME_HEIGHT);
++  wl_surface_commit (home);
++  wl_display_roundtrip (globals->display);
++
++  wait_home (globals, &home_state, FOLDED);
++
++  /* No application */
++  swipe (400, y, 600, y, 150);
++  wait_home (globals, &home_state, FOLDED);
++  assert_input (&input, 0, 1, 0);
++
++  for (int i = 0; i < 3; i++) {
++    g_autofree char *title = g_strdup_printf ("app-%d", i);
++    xs[i] = phoc_test_xdg_toplevel_new_with_buffer (globals, 0, 0, title, 0xFF00FF00);
++    wl_display_roundtrip (globals->display);
++  }
++  g_assert_true (input.focus == xs[2]->wl_surface);
++
++  /* Right: walk to the older ones, left: walk back */
++  swipe (400, y, 600, y, 150);
++  wait_home (globals, &home_state, FOLDED);
++  assert_input (&input, 0, 0, 1);
++  g_assert_true (input.focus == xs[1]->wl_surface);
++  swipe (400, y, 600, y - 10, 150);
++  wait_home (globals, &home_state, FOLDED);
++  assert_input (&input, 0, 0, 1);
++  g_assert_true (input.focus == xs[0]->wl_surface);
++  swipe (600, y, 400, y, 150);
++  wait_home (globals, &home_state, FOLDED);
++  assert_input (&input, 0, 0, 1);
++  g_assert_true (input.focus == xs[1]->wl_surface);
++  swipe (600, y, 400, y, 150);
++  wait_home (globals, &home_state, FOLDED);
++  assert_input (&input, 0, 0, 1);
++  g_assert_true (input.focus == xs[2]->wl_surface);
++
++  /* Too short or too slow */
++  swipe (400, y, 420, y, 150);
++  assert_input (&input, 0, 1, 0);
++  swipe (400, y, 600, y, 2000);
++  wait_home (globals, &home_state, FOLDED);
++  assert_input (&input, 0, 0, 1);
++  g_assert_true (input.focus == xs[2]->wl_surface);
++
++  /* Up still unfolds */
++  swipe (400, y, 440, y - 250, 150);
++  wait_home (globals, &home_state, UNFOLDED);
++  g_assert_cmpint (input.n_up, ==, 0);
++  g_assert_true (input.focus == xs[2]->wl_surface);
++
++  for (int i = 0; i < 3; i++)
++    phoc_test_xdg_toplevel_free (xs[i]);
++  zphoc_draggable_layer_surface_v1_destroy (home_drag);
++  zwlr_layer_surface_v1_destroy (home_layer);
++  wl_surface_destroy (home);
++  phoc_test_buffer_free (&buffer);
++  wl_touch_destroy (input.touch);
++  wl_keyboard_destroy (input.keyboard);
++  do_touch (FINISH, 0, 0, 0, 0);
++
++  return TRUE;
++}
++
++
++static void
++test_edge_gesture_back (void)
++{
++  PhocTestClientIface iface = {
++    .server_prepare = server_prepare,
++    .client_run = client_back,
++    .debug_flags = PHOC_SERVER_DEBUG_FLAG_DISABLE_ANIMATIONS,
++  };
++
++  phoc_test_client_run (TEST_PHOC_CLIENT_TIMEOUT, &iface, NULL);
++}
++
++
++static void
++test_edge_gesture_switch (void)
++{
++  PhocTestClientIface iface = {
++    .server_prepare = server_prepare,
++    .client_run = client_switch,
++    .debug_flags = PHOC_SERVER_DEBUG_FLAG_DISABLE_ANIMATIONS,
++  };
++
++  phoc_test_client_run (TEST_PHOC_CLIENT_TIMEOUT, &iface, NULL);
++}
++
++
++int
++main (int argc, char *argv[])
++{
++  g_test_init (&argc, &argv, NULL);
++
++  PHOC_TEST_ADD ("/phoc/edge-gesture/back", test_edge_gesture_back);
++  PHOC_TEST_ADD ("/phoc/edge-gesture/switch", test_edge_gesture_switch);
++
++  return g_test_run ();
++}

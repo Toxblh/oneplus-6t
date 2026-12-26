@@ -53,3 +53,8 @@ phosh op6t3 сам не будит экран пальцем, это делае�
 
 Откат: `sudo systemctl --global disable pocketd; cd ~/rpmbuild-fp/RPMS; sudo rpm -Uvh --oldpackage aarch64/{phosh,libphosh,phosh-devel}-0.59.0-alt1.op6t2.*.rpm noarch/phosh-data-0.59.0-alt1.op6t2.*.rpm; sudo systemctl restart phrog`.
 Права: удалить `/etc/tmpfiles.d/op6t-display.conf`. Плитка: `gsettings set mobi.phosh.shell.plugins quick-settings "$(cat ~/agent-display/backup/quick-settings.txt)"`.
+
+## НЕ СТАВИТЬ: `kernel/0070-0072`
+Они отпускают утечку, из-за которой после первого гашения экрана MDSS не выключается до перезагрузки. Утечка настоящая, но на пробном ядре `#13`
+(26.12.2026, вместе с `camera-kernel/0012` и `0013`) телефон **сбросился на первом же гашении**: ни паники, ни записи в pstore. То же бывает на ядре 7.4.
+Без этих трёх патчей, с теми же модулями и DTB, пять гашений подряд прошли. Значит, утечка прячет другую ошибку: выключение питания MDSS роняет чип. Её надо найти раньше.

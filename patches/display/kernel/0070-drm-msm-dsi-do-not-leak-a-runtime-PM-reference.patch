@@ -1,0 +1,40 @@
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 03:00:00 +0000
+Subject: [PATCH] drm/msm/dsi: do not leak a runtime PM reference at power off
+
+msm_dsi_host_power_off() takes a runtime PM reference before it touches the
+registers and never gives it back. The one from msm_dsi_host_power_on() is
+still held there, so the clocks are on anyway. After the first display off the
+DSI host stays active until reboot, and with it the MDSS: its GDSC, the MDP
+clock and its bandwidth votes, with the screen dark. Mainline has no such call.
+
+Seen on a OnePlus 6T 30 minutes after boot: the display controller had been
+suspended for 220 s, the DSI host for 3 ms.
+
+Signed-off-by: Anton Palgunov <toxblh@gmail.com>
+---
+diff --git a/drivers/gpu/drm/msm/dsi/dsi_host.c b/drivers/gpu/drm/msm/dsi/dsi_host.c
+index 6bc886b..77dcd02 100644
+--- a/drivers/gpu/drm/msm/dsi/dsi_host.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_host.c
+@@ -2550,8 +2550,6 @@ int msm_dsi_host_power_off(struct mipi_dsi_host *host)
+ {
+ 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+ 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
+-	int ret;
+-
+ 
+ 	mutex_lock(&msm_host->dev_mutex);
+ 	if (!msm_host->power_on) {
+@@ -2559,11 +2557,6 @@ int msm_dsi_host_power_off(struct mipi_dsi_host *host)
+ 		goto unlock_ret;
+ 	}
+ 
+-	/* Ensure clocks are enabled before register access */
+-	ret = pm_runtime_get_sync(&msm_host->pdev->dev);
+-	if (ret < 0)
+-		pm_runtime_put_noidle(&msm_host->pdev->dev);
+-
+ 	dsi_ctrl_disable(msm_host);
+ 
+ 	pinctrl_pm_select_sleep_state(&msm_host->pdev->dev);

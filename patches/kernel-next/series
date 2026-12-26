@@ -218,3 +218,19 @@ video/kernel/0006-venus-vdec-reckon-with-60-frames-a-second.patch
 video/kernel/0007-venus-venc-every-I-frame-is-an-IDR.patch
 camera-kernel/0010-camss-two-rdi-lines-of-one-vfe.patch
 camera-kernel/0011-imx519-phase-grid-16x12.patch
+audio/kernel/0003-ASoC-qcom-sdm845-24-bits-for-SLIMBUS_1_RX.patch
+audio/kernel/0004-ASoC-qcom-q6asm-fix-24-bit-PCM-level-via-media-forma.patch
+audio/kernel/0005-ASoC-qcom-q6asm-dai-wrap-the-position-of-a-full-ring.patch
+audio/kernel/0006-ASoC-codecs-wcd934x-do-not-leak-SLIM-channel-bits-ac.patch
+audio/kernel/0007-ASoC-qcom-sdm845-fix-headset-button-key-mapping.patch
+bt-headset/0007-Bluetooth-qca-Disable-SoC-debug-logging-for-WCN3990.patch
+video/kernel/0008-venus-venc-constant-quality-for-HEVC.patch
+camera-kernel/0012-camss-vote-interconnect-bandwidth-on-sdm845.patch
+camera-kernel/0013-dts-sdm845-add-camss-interconnects.patch
+compute/kernel/0001-soc-qcom-icc-bwmon-Reduce-zone1-threshold-count-to-3.patch
+wifi/0004-wifi-ath10k-stop-a-station-before-taking-it-down.patch
+wifi/0005-wifi-ath10k-add-WoW-wake-reasons-28-to-38.patch
+wifi/0006-wifi-ath10k-configure-the-WoW-action-frame-wakeup-filter.patch
+wifi/0007-wifi-ath10k-report-WoW-wakeups-to-the-PM-core.patch
+crashlog/kernel/0088-rpmsg-glink-data-before-the-device.patch
+# display/kernel/0070-0072 не добавлять: сброс на первом гашении экрана

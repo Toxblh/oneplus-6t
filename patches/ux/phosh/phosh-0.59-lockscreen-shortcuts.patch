@@ -1,0 +1,412 @@
+diff --git a/data/mobi.phosh.shell.gschema.xml b/data/mobi.phosh.shell.gschema.xml
+index 064f6f2..a68bd68 100644
+--- a/data/mobi.phosh.shell.gschema.xml
++++ b/data/mobi.phosh.shell.gschema.xml
+@@ -85,6 +85,17 @@
+       </description>
+     </key>
+ 
++    <key name="camera-apps" type="as">
++      <default>[ 'ru.toxblh.CameraPPP.desktop',
++                 'org.gnome.Snapshot.desktop'
++               ]</default>
++      <summary>Desktop file IDs of camera applications</summary>
++      <description>
++        The first one installed is opened by the lock screen's camera button and by pressing
++        the power button twice. An empty list turns both off.
++      </description>
++    </key>
++
+     <key name="shell-layout" enum="mobi.phosh.shell.PhoshShellLayout">
+       <default>'device'</default>
+       <summary>What information to use to layout UI elements.</summary>
+diff --git a/po/ru.po b/po/ru.po
+index 363d87c..3852fe2 100644
+--- a/po/ru.po
++++ b/po/ru.po
+@@ -753,6 +753,12 @@ msgstr "Назад"
+ msgid "Slide up to unlock"
+ msgstr "Проведите вверх для разблокировки"
+ 
++msgid "Unlock to open the camera"
++msgstr "Разблокируйте, чтобы открыть камеру"
++
++msgid "Camera"
++msgstr "Камера"
++
+ #: src/ui/lockscreen.ui:331
+ msgid "Unlock"
+ msgstr "Разблокировать"
+diff --git a/src/lockscreen-priv.h b/src/lockscreen-priv.h
+index c6ce9da..1f2ab6e 100644
+--- a/src/lockscreen-priv.h
++++ b/src/lockscreen-priv.h
+@@ -14,6 +14,7 @@ G_BEGIN_DECLS
+ 
+ GtkWidget *phosh_lockscreen_new (GType lockscreen_type, gpointer layer_shell, gpointer wl_output,
+                                  PhoshCallsManager *calls_manager);
++void       phosh_lockscreen_request_camera (PhoshLockscreen *self);
+ void       phosh_lockscreen_set_bg_image (PhoshLockscreen *self, PhoshBackgroundImage *image);
+ 
+ G_END_DECLS
+diff --git a/src/lockscreen.c b/src/lockscreen.c
+index af0fb5c..bc1b4f0 100644
+--- a/src/lockscreen.c
++++ b/src/lockscreen.c
+@@ -21,6 +21,7 @@
+ #include "notifications/notification-frame.h"
+ #include "osk-manager.h"
+ #include "shell-priv.h"
++#include "torch-manager.h"
+ #include "util.h"
+ #include "widget-box.h"
+ #include "wall-clock-priv.h"
+@@ -45,6 +46,8 @@
+ #define FPRINT_BUS_NAME "net.reactivated.Fprint"
+ /* A claimed sensor stays powered, and that alone keeps the SoC out of its deepest sleep */
+ #define LOCKSCREEN_FP_REST_SECONDS 20
++/* How long an unlock still opens the camera that was asked for */
++#define LOCKSCREEN_CAMERA_SECONDS 30
+ 
+ /**
+  * PhoshLockscreen:
+@@ -99,6 +102,11 @@ typedef struct {
+   GtkRevealer        *rev_notifications;
+   GSettings          *notification_settings;
+   guint               reveals;
++  GtkWidget          *btn_torch;
++  GtkWidget          *img_torch;
++  GtkWidget          *btn_camera;
++  GtkWidget          *lbl_hint;
++  guint               camera_id;    /* set while unlocking opens the camera */
+ 
+   /* unlock page */
+   GtkWidget          *box_unlock;
+@@ -737,6 +745,65 @@ on_fp_system_bus (GObject *source_object, GAsyncResult *res, gpointer user_data)
+ }
+ 
+ 
++static void
++on_camera_timeout (gpointer user_data)
++{
++  PhoshLockscreen *self = PHOSH_LOCKSCREEN (user_data);
++  PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
++
++  priv->camera_id = 0;
++  gtk_label_set_label (GTK_LABEL (priv->lbl_hint), _("Slide up to unlock"));
++}
++
++
++static void
++on_unlock_open_camera (PhoshLockscreen *self)
++{
++  PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
++
++  if (priv->camera_id)
++    phosh_shell_open_camera (phosh_shell_get_default ());
++}
++
++
++static void
++on_torch_clicked (void)
++{
++  phosh_torch_manager_toggle (phosh_shell_get_torch_manager (phosh_shell_get_default ()));
++}
++
++
++static void
++on_torch_enabled (PhoshLockscreen *self, GParamSpec *pspec, PhoshTorchManager *torch)
++{
++  PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
++
++  phosh_util_toggle_style_class (priv->btn_torch, "p-active",
++                                 phosh_torch_manager_get_enabled (torch));
++}
++
++
++static void
++setup_shortcuts (PhoshLockscreen *self)
++{
++  PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
++  PhoshShell *shell = phosh_shell_get_default ();
++  PhoshTorchManager *torch = phosh_shell_get_torch_manager (shell);
++  g_autoptr (GAppInfo) camera = phosh_shell_get_camera_app (shell);
++
++  g_object_bind_property (torch, "present", priv->btn_torch, "visible", G_BINDING_SYNC_CREATE);
++  g_object_bind_property (torch, "icon-name",
++                          priv->img_torch, "icon-name",
++                          G_BINDING_SYNC_CREATE);
++  g_signal_connect_object (torch, "notify::enabled", G_CALLBACK (on_torch_enabled), self,
++                           G_CONNECT_SWAPPED);
++  on_torch_enabled (self, NULL, torch);
++
++  gtk_widget_set_visible (priv->btn_camera, !!camera);
++  g_signal_connect (self, "lockscreen-unlock", G_CALLBACK (on_unlock_open_camera), NULL);
++}
++
++
+ static void
+ on_auth_authenticate_ready (GObject *source_object, GAsyncResult *result, gpointer user_data)
+ {
+@@ -1335,6 +1402,7 @@ phosh_lockscreen_constructed (GObject *object)
+   on_info_reveal_child_changed (self);
+ 
+   phosh_lockscreen_add_background (self);
++  setup_shortcuts (self);
+ 
+   g_bus_get (G_BUS_TYPE_SYSTEM, NULL, on_fp_system_bus, g_object_ref (self));
+ }
+@@ -1367,6 +1435,7 @@ phosh_lockscreen_dispose (GObject *object)
+ 
+   g_clear_object (&priv->notification_settings);
+   g_clear_handle_id (&priv->idle_timer, g_source_remove);
++  g_clear_handle_id (&priv->camera_id, g_source_remove);
+   g_clear_object (&priv->calls_manager);
+   g_clear_pointer (&priv->active, g_free);
+   g_clear_object (&priv->lockscreen_settings);
+@@ -1587,6 +1656,12 @@ phosh_lockscreen_class_init (PhoshLockscreenClass *klass)
+                                                 rev_call_notifications);
+   gtk_widget_class_bind_template_child_private (widget_class, PhoshLockscreen, rev_media_player);
+   gtk_widget_class_bind_template_child_private (widget_class, PhoshLockscreen, rev_notifications);
++  gtk_widget_class_bind_template_child_private (widget_class, PhoshLockscreen, btn_torch);
++  gtk_widget_class_bind_template_child_private (widget_class, PhoshLockscreen, img_torch);
++  gtk_widget_class_bind_template_child_private (widget_class, PhoshLockscreen, btn_camera);
++  gtk_widget_class_bind_template_child_private (widget_class, PhoshLockscreen, lbl_hint);
++  gtk_widget_class_bind_template_callback (widget_class, on_torch_clicked);
++  gtk_widget_class_bind_template_callback (widget_class, phosh_lockscreen_request_camera);
+   gtk_widget_class_bind_template_callback (widget_class, on_call_notification_activated);
+   gtk_widget_class_bind_template_callback (widget_class, on_info_reveal_child_changed);
+   gtk_widget_class_bind_template_callback (widget_class, show_unlock_page);
+@@ -1704,6 +1779,34 @@ phosh_lockscreen_set_page (PhoshLockscreen *self, PhoshLockscreenPage page)
+   hdy_carousel_scroll_to (HDY_CAROUSEL (priv->carousel), scroll_to);
+ }
+ 
++/**
++ * phosh_lockscreen_request_camera:
++ * @self: The `PhoshLockscreen`
++ *
++ * Open the camera as soon as the user unlocked. Nothing is shown above the lock screen: the app
++ * would give access to the photos and to the rest of the session.
++ */
++void
++phosh_lockscreen_request_camera (PhoshLockscreen *self)
++{
++  PhoshLockscreenPrivate *priv;
++  gboolean finger;
++
++  g_return_if_fail (PHOSH_IS_LOCKSCREEN (self));
++  priv = phosh_lockscreen_get_instance_private (self);
++
++  g_clear_handle_id (&priv->camera_id, g_source_remove);
++  priv->camera_id = g_timeout_add_seconds_once (LOCKSCREEN_CAMERA_SECONDS, on_camera_timeout, self);
++  g_source_set_name_by_id (priv->camera_id, "[PhoshLockscreen] camera");
++  gtk_label_set_label (GTK_LABEL (priv->lbl_hint), _("Unlock to open the camera"));
++
++  /* The sensor works on this page only, the keypad is for when there's no use in a finger */
++  finger = priv->require_unlock && priv->fp_device && priv->active == NULL &&
++    priv->fp_failures < LOCKSCREEN_FP_MAX_FAILURES;
++  if (!finger)
++    show_unlock_page (self);
++}
++
+ /**
+  * phosh_lockscreen_set_default_page:
+  * @self: The `PhoshLockscreen`
+diff --git a/src/shell-priv.h b/src/shell-priv.h
+index fb2a279..aefcca2 100644
+--- a/src/shell-priv.h
++++ b/src/shell-priv.h
+@@ -90,6 +90,8 @@ PhoshLocationManager   *phosh_shell_get_location_manager   (PhoshShell *self);
+ PhoshOskManager        *phosh_shell_get_osk_manager        (PhoshShell *self);
+ PhoshRotationManager   *phosh_shell_get_rotation_manager   (PhoshShell *self);
+ PhoshTorchManager      *phosh_shell_get_torch_manager      (PhoshShell *self);
++GAppInfo               *phosh_shell_get_camera_app         (PhoshShell *self);
++void                    phosh_shell_open_camera            (PhoshShell *self);
+ PhoshVpnManager        *phosh_shell_get_vpn_manager        (PhoshShell *self);
+ PhoshEmergencyCallsManager *phosh_shell_get_emergency_calls_manager (PhoshShell *self);
+ 
+diff --git a/src/shell.c b/src/shell.c
+index 2fba033..3a91223 100644
+--- a/src/shell.c
++++ b/src/shell.c
+@@ -2977,6 +2977,53 @@ phosh_shell_get_lockscreen_type (PhoshShell *self)
+   return klass->get_lockscreen_type (self);
+ }
+ 
++/**
++ * phosh_shell_get_camera_app:
++ * @self: The shell
++ *
++ * Returns:(transfer full)(nullable): The app the camera shortcuts open, if any
++ */
++GAppInfo *
++phosh_shell_get_camera_app (PhoshShell *self)
++{
++  PhoshShellPrivate *priv = phosh_shell_get_instance_private (self);
++  g_auto (GStrv) ids = NULL;
++
++  /* A greeter brings its own lockscreen and must not start apps before login */
++  if (phosh_shell_get_lockscreen_type (self) != PHOSH_TYPE_LOCKSCREEN)
++    return NULL;
++
++  ids = g_settings_get_strv (priv->settings, "camera-apps");
++  for (int i = 0; ids[i]; i++) {
++    GDesktopAppInfo *info = g_desktop_app_info_new (ids[i]);
++
++    if (info)
++      return G_APP_INFO (info);
++  }
++
++  return NULL;
++}
++
++/**
++ * phosh_shell_open_camera:
++ * @self: The shell
++ *
++ * Opens the camera app. When locked use phosh_lockscreen_request_camera() instead.
++ */
++void
++phosh_shell_open_camera (PhoshShell *self)
++{
++  PhoshShellPrivate *priv = phosh_shell_get_instance_private (self);
++  g_autoptr (GAppInfo) info = phosh_shell_get_camera_app (self);
++
++  if (!info)
++    return;
++
++  phosh_app_tracker_launch_app_info (priv->app_tracker, info);
++  if (priv->home)
++    phosh_home_set_state (PHOSH_HOME (priv->home), PHOSH_HOME_STATE_FOLDED);
++}
++
+ 
+ void
+ phosh_shell_show_osd (PhoshShell *self,
+diff --git a/src/stylesheet/common.css b/src/stylesheet/common.css
+index 820bf64..1c0e9da 100644
+--- a/src/stylesheet/common.css
++++ b/src/stylesheet/common.css
+@@ -524,6 +524,22 @@ phosh-lockscreen-bg {
+   text-shadow: 1px 1px 1.1px rgba(0, 0, 0, 0.6);
+ }
+ 
++.phosh-lockscreen-shortcut,
++.phosh-lockscreen-shortcut:hover {
++  border: none;
++  border-radius: 9999px;
++  box-shadow: none;
++  padding: 16px;
++  color: @phosh_fg_color;
++  background: alpha(@phosh_fg_color, 0.2);
++}
++
++.phosh-lockscreen-shortcut:active,
++.phosh-lockscreen-shortcut.p-active {
++  color: @phosh_bg_color;
++  background: @phosh_fg_color;
++}
++
+ .phosh-lockscreen-status-icons {
+   padding: 6px;
+ }
+diff --git a/src/ui/lockscreen.ui b/src/ui/lockscreen.ui
+index 0a6852c..0e2ad14 100644
+--- a/src/ui/lockscreen.ui
++++ b/src/ui/lockscreen.ui
+@@ -75,25 +75,85 @@
+                 <child>
+                   <object class="GtkBox">
+                     <property name="visible">1</property>
+-                    <property name="orientation">vertical</property>
+                     <child>
+-                      <object class="GtkImage" id="lock-arrow">
+-                        <property name="visible">1</property>
+-                        <property name="pixel-size">32</property>
+-                        <property name="icon-name">swipe-arrow-symbolic</property>
++                      <object class="GtkButton" id="btn_torch">
++                        <property name="valign">end</property>
++                        <property name="margin-start">24</property>
++                        <property name="margin-end">24</property>
++                        <property name="margin-bottom">32</property>
++                        <property name="focus-on-click">0</property>
++                        <signal name="clicked" handler="on_torch_clicked" object="PhoshLockscreen" swapped="yes"/>
+                         <style>
+-                          <class name="phosh-lockscreen-arrow"/>
++                          <class name="phosh-lockscreen-shortcut"/>
+                         </style>
++                        <child internal-child="accessible">
++                          <object class="AtkObject">
++                            <property name="accessible-name" translatable="yes">Torch</property>
++                          </object>
++                        </child>
++                        <child>
++                          <object class="GtkImage" id="img_torch">
++                            <property name="visible">1</property>
++                            <property name="icon-name">torch-disabled-symbolic</property>
++                            <property name="pixel-size">24</property>
++                          </object>
++                        </child>
+                       </object>
+                     </child>
+-                    <child>
+-                      <object class="GtkLabel">
++                    <child type="center">
++                      <object class="GtkBox">
+                         <property name="visible">1</property>
++                        <property name="orientation">vertical</property>
++                        <child>
++                          <object class="GtkImage" id="lock-arrow">
++                            <property name="visible">1</property>
++                            <property name="pixel-size">32</property>
++                            <property name="icon-name">swipe-arrow-symbolic</property>
++                            <style>
++                              <class name="phosh-lockscreen-arrow"/>
++                            </style>
++                          </object>
++                        </child>
++                        <child>
++                          <object class="GtkLabel" id="lbl_hint">
++                            <property name="visible">1</property>
++                            <property name="valign">end</property>
++                            <property name="margin-top">6</property>
++                            <property name="margin-bottom">32</property>
++                            <property name="wrap">1</property>
++                            <property name="justify">center</property>
++                            <property name="label" translatable="yes">Slide up to unlock</property>
++                          </object>
++                        </child>
++                      </object>
++                    </child>
++                    <child>
++                      <object class="GtkButton" id="btn_camera">
+                         <property name="valign">end</property>
+-                        <property name="margin-top">6</property>
++                        <property name="margin-start">24</property>
++                        <property name="margin-end">24</property>
+                         <property name="margin-bottom">32</property>
+-                        <property name="label" translatable="yes">Slide up to unlock</property>
++                        <property name="focus-on-click">0</property>
++                        <signal name="clicked" handler="phosh_lockscreen_request_camera" object="PhoshLockscreen" swapped="yes"/>
++                        <style>
++                          <class name="phosh-lockscreen-shortcut"/>
++                        </style>
++                        <child internal-child="accessible">
++                          <object class="AtkObject">
++                            <property name="accessible-name" translatable="yes">Camera</property>
++                          </object>
++                        </child>
++                        <child>
++                          <object class="GtkImage">
++                            <property name="visible">1</property>
++                            <property name="icon-name">camera-photo-symbolic</property>
++                            <property name="pixel-size">24</property>
++                          </object>
++                        </child>
+                       </object>
++                      <packing>
++                        <property name="pack-type">end</property>
++                      </packing>
+                     </child>
+                   </object>
+                   <packing>

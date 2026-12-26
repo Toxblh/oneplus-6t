@@ -1,0 +1,31 @@
+From: Jonas Heinrich <onny@project-insanity.org>
+Date: Fri, 20 Nov 2026 12:33:33 +0100
+Subject: [PATCH] ASoC: qcom: sdm845: fix headset button key mapping
+
+Wired headsets report volume up and volume down on BTN_1 and BTN_2. With the
+old mapping volume down made it louder and volume up gave KEY_VOICECOMMAND.
+The buttons only work with the thresholds from usb-headset/0001.
+
+From sdm845-mainline merge request 158, tested there on the OnePlus 6.
+
+---
+ sound/soc/qcom/sdm845.c | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/sound/soc/qcom/sdm845.c b/sound/soc/qcom/sdm845.c
+index b04bef4..b90b374 100644
+--- a/sound/soc/qcom/sdm845.c
++++ b/sound/soc/qcom/sdm845.c
+@@ -270,9 +270,9 @@ static int sdm845_dai_init(struct snd_soc_pcm_runtime *rtd)
+ 		jack = pdata->jack.jack;
+ 
+ 		snd_jack_set_key(jack, SND_JACK_BTN_0, KEY_PLAYPAUSE);
+-		snd_jack_set_key(jack, SND_JACK_BTN_1, KEY_VOICECOMMAND);
+-		snd_jack_set_key(jack, SND_JACK_BTN_2, KEY_VOLUMEUP);
+-		snd_jack_set_key(jack, SND_JACK_BTN_3, KEY_VOLUMEDOWN);
++		snd_jack_set_key(jack, SND_JACK_BTN_1, KEY_VOLUMEUP);
++		snd_jack_set_key(jack, SND_JACK_BTN_2, KEY_VOLUMEDOWN);
++		snd_jack_set_key(jack, SND_JACK_BTN_3, KEY_VOICECOMMAND);
+ 		pdata->jack_setup = true;
+ 	}
+ 

@@ -1,0 +1,37 @@
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 03:00:00 +0000
+Subject: [PATCH] scsi: ufs: qcom: use gear 3 at the top clock before v4
+
+DO NOT INSTALL WITHOUT A BACKUP OF THE DISK, see the README next to it.
+
+ufs_qcom_freq_to_gear_speed() maps a UniPro clock of 150 MHz to HS-G2. That is
+the top clock of SDM845, so the link, brought up in HS-G3, falls to G2 at the
+first clock scaling and never comes back. The vendor kernel runs HS-G3 at the
+same 150 MHz. Map it to G3 for the controllers before v4.
+
+Compiled only.
+
+Signed-off-by: Anton Palgunov <toxblh@gmail.com>
+---
+diff --git a/drivers/ufs/host/ufs-qcom.c b/drivers/ufs/host/ufs-qcom.c
+index c344d97..54825dc 100644
+--- a/drivers/ufs/host/ufs-qcom.c
++++ b/drivers/ufs/host/ufs-qcom.c
+@@ -2480,6 +2480,7 @@ static unsigned long ufs_qcom_opp_freq_to_clk_freq(struct ufs_hba *hba,
+ 
+ static u32 ufs_qcom_freq_to_gear_speed(struct ufs_hba *hba, unsigned long freq)
+ {
++	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+ 	u32 gear = UFS_HS_DONT_CHANGE;
+ 	unsigned long unipro_freq;
+ 
+@@ -2498,6 +2499,9 @@ static u32 ufs_qcom_freq_to_gear_speed(struct ufs_hba *hba, unsigned long freq)
+ 		gear = UFS_HS_G3;
+ 		break;
+ 	case 150000000:
++		/* The top clock of the controllers before v4, their gear 3 runs on it */
++		gear = host->hw_ver.major < 4 ? UFS_HS_G3 : UFS_HS_G2;
++		break;
+ 	case 100000000:
+ 		gear = UFS_HS_G2;
+ 		break;

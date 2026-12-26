@@ -9,6 +9,8 @@ GRACE_DATA=10   # s awake after incoming data or the heartbeat
 GRACE_CLOCK=2   # s awake to draw the next minute of the always-on clock
 GRACE_ALARM=30  # s awake after somebody else's RTC alarm (alarm clock)
 HEARTBEAT=840   # s, wake to let the apps keep their connections alive
+WAKE_TCP="443 80 993 5222 5223 5228 8443" # source ports of servers that may wake the phone over Wi-Fi
+WAKE_UDP="443 4500 51820" # QUIC, VPN
 [ -f /etc/default/op6t-sleep ] && . /etc/default/op6t-sleep
 PATH=$PATH:/usr/sbin:/sbin
 RTC=/sys/class/rtc/rtc0; A=$RTC/wakealarm # all alarm times are in the clock of the RTC, which counts from 1970
@@ -45,7 +47,19 @@ for g in $gps; do mmcli -m any --location-disable-$g >/dev/null; done
 # Like Android: Wi-Fi stays associated and wakes the phone when a packet comes for it. Without this ath10k stops the
 # radio on the way down, the modem reports that, and the report cancels the sleep every time.
 mac=$(cat /sys/class/net/wlan0/address 2>/dev/null)
-iw dev wlan0 link 2>/dev/null | grep -q freq && iw phy phy0 wowlan enable disconnect patterns "0+$mac"
+# Not for every packet: other devices at home look for phones and TVs every few seconds. Answers of servers (push, mail,
+# messengers) do wake it, known by their source port, as well as ARP and ssh. Neither gets in the way of the lit phone.
+pattern() { # proto, bytes from the source port on: one IPv4 packet for us
+	printf '0+%s:-:-:-:-:-:-:08:00:-:-:-:-:-:-:-:-:-:%s:-:-:-:-:-:-:-:-:-:-:%s ' "$mac" "$1" "$2"
+}
+port() { printf '%02x:%02x' $(($1 / 256)) $(($1 % 256)); }
+if iw dev wlan0 link 2>/dev/null | grep -q freq; then
+	p="0+$mac:-:-:-:-:-:-:08:06 $(pattern 06 -:-:"$(port 22)")"
+	for i in $WAKE_TCP; do p="$p $(pattern 06 "$(port "$i")")"; done
+	for i in $WAKE_UDP; do p="$p $(pattern 11 "$(port "$i")")"; done
+	# shellcheck disable=SC2086 # one argument a pattern
+	iw phy phy0 wowlan enable disconnect patterns $p || iw phy phy0 wowlan enable disconnect patterns "0+$mac"
+fi
 
 # the panel may still be on its way off
 for i in 1 2 3 4 5 6; do screen_on || break; sleep 0.5; done

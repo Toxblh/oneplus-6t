@@ -1,0 +1,145 @@
+Subject: [PATCH] ASoC: qcom: 16 kHz on SLIMBUS_7 for mSBC headsets
+
+Compile-tested only. The rate of the Bluetooth ports was fixed at 8 kHz. The
+new control "BT SampleRate" (the vendor's name) selects 8000, the default, or
+16000 for the back end and the vocproc. Set it before the call moves to the
+headset; the chip encodes mSBC itself when the SCO link is opened with that
+codec on data path 1.
+
+Applies on top of bt-headset/0002.
+
+---
+ sound/soc/qcom/qdsp6/q6afe.c | 20 ++++++++++++++++++++
+ sound/soc/qcom/qdsp6/q6afe.h |  2 ++
+ sound/soc/qcom/qdsp6/q6cvp.c |  5 +++--
+ sound/soc/qcom/sdm845.c      | 33 ++++++++++++++++++++++++++++-----
+ 4 files changed, 53 insertions(+), 7 deletions(-)
+
+diff --git a/sound/soc/qcom/qdsp6/q6afe.c b/sound/soc/qcom/qdsp6/q6afe.c
+index 8d9ceb1..4762815 100644
+--- a/sound/soc/qcom/qdsp6/q6afe.c
++++ b/sound/soc/qcom/qdsp6/q6afe.c
+@@ -1079,6 +1079,26 @@ int q6afe_get_port_id(int index)
+ }
+ EXPORT_SYMBOL_GPL(q6afe_get_port_id);
+ 
++/* SLIMBUS_7_RX/TX, Bluetooth SCO: 8 kHz for CVSD, 16 kHz for mSBC */
++static unsigned int q6afe_sco_rate = 8000;
++
++unsigned int q6afe_get_sco_rate(void)
++{
++	return READ_ONCE(q6afe_sco_rate);
++}
++EXPORT_SYMBOL_GPL(q6afe_get_sco_rate);
++
++/* Used when the ports are opened next: set it before routing a call there */
++int q6afe_set_sco_rate(unsigned int rate)
++{
++	if (rate != 8000 && rate != 16000)
++		return -EINVAL;
++
++	WRITE_ONCE(q6afe_sco_rate, rate);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(q6afe_set_sco_rate);
++
+ static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
+ 			    struct q6afe_port *port, uint32_t rsp_opcode)
+ {
+diff --git a/sound/soc/qcom/qdsp6/q6afe.h b/sound/soc/qcom/qdsp6/q6afe.h
+index 4f4c5fb..28334dd 100644
+--- a/sound/soc/qcom/qdsp6/q6afe.h
++++ b/sound/soc/qcom/qdsp6/q6afe.h
+@@ -252,6 +252,8 @@ int q6afe_port_start(struct q6afe_port *port);
+ int q6afe_port_stop(struct q6afe_port *port);
+ void q6afe_port_put(struct q6afe_port *port);
+ int q6afe_get_port_id(int index);
++unsigned int q6afe_get_sco_rate(void);
++int q6afe_set_sco_rate(unsigned int rate);
+ void q6afe_usb_port_prepare(struct q6afe_port *port,
+ 			    struct q6afe_usb_cfg *cfg);
+ void q6afe_hdmi_port_prepare(struct q6afe_port *port,
+diff --git a/sound/soc/qcom/qdsp6/q6cvp.c b/sound/soc/qcom/qdsp6/q6cvp.c
+index c939d3d..d532569 100644
+--- a/sound/soc/qcom/qdsp6/q6cvp.c
++++ b/sound/soc/qcom/qdsp6/q6cvp.c
+@@ -5,6 +5,7 @@
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/soc/qcom/apr.h>
++#include "q6afe.h"
+ #include "q6cvp.h"
+ #include "q6voice-common.h"
+ 
+@@ -46,7 +47,7 @@
+ 
+ #define VSS_NUM_CHANNELS_MAX 8
+ 
+-/* AFE SLIMBUS_7_RX/TX, wired to the Bluetooth chip: 8 kHz mono (HFP, CVSD) */
++/* AFE SLIMBUS_7_RX/TX, wired to the Bluetooth chip: mono, HFP */
+ static bool q6cvp_is_bt_port(int port_id)
+ {
+ 	return port_id == 0x400e || port_id == 0x400f;
+@@ -292,7 +293,7 @@ int q6cvp_send_media_format(struct q6voice_session *cvp, int port_id, bool is_tx
+ 
+ 	cmd.param_data.media_format_info.bits_per_sample = 16;
+ 	cmd.param_data.media_format_info.sample_rate =
+-		q6cvp_is_bt_port(port_id) ? 8000 : 48000;
++		q6cvp_is_bt_port(port_id) ? q6afe_get_sco_rate() : 48000;
+ 	cmd.param_data.media_format_info.channel_mapping[0] = 1;
+ 
+ 	if (mono)
+diff --git a/sound/soc/qcom/sdm845.c b/sound/soc/qcom/sdm845.c
+index b90b374..8271c0c 100644
+--- a/sound/soc/qcom/sdm845.c
++++ b/sound/soc/qcom/sdm845.c
+@@ -540,11 +540,8 @@ static int sdm845_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
+ 
+ 	switch (snd_soc_rtd_to_cpu(rtd, 0)->id) {
+ 	case SLIMBUS_7_RX...SLIMBUS_7_TX:
+-		/*
+-		 * Bluetooth SCO, CVSD.
+-		 * ponytail: mSBC needs 16 kHz here and in q6cvp.c
+-		 */
+-		rate->min = rate->max = 8000;
++		/* Bluetooth SCO */
++		rate->min = rate->max = q6afe_get_sco_rate();
+ 		channels->min = channels->max = 1;
+ 		break;
+ 	default:
+@@ -565,9 +562,35 @@ static const struct snd_soc_dapm_widget sdm845_snd_widgets[] = {
+ 	SND_SOC_DAPM_MIC("Int Mic", NULL),
+ };
+ 
++static const char * const sdm845_bt_rate_text[] = { "8000", "16000" };
++static SOC_ENUM_SINGLE_EXT_DECL(sdm845_bt_rate_enum, sdm845_bt_rate_text);
++
++static int sdm845_bt_rate_get(struct snd_kcontrol *kcontrol,
++			      struct snd_ctl_elem_value *ucontrol)
++{
++	ucontrol->value.enumerated.item[0] = q6afe_get_sco_rate() == 16000;
++	return 0;
++}
++
++static int sdm845_bt_rate_put(struct snd_kcontrol *kcontrol,
++			      struct snd_ctl_elem_value *ucontrol)
++{
++	unsigned int item = ucontrol->value.enumerated.item[0];
++	unsigned int rate = item ? 16000 : 8000;
++
++	if (item >= ARRAY_SIZE(sdm845_bt_rate_text))
++		return -EINVAL;
++	if (rate == q6afe_get_sco_rate())
++		return 0;
++
++	return q6afe_set_sco_rate(rate) ?: 1;
++}
++
+ static const struct snd_kcontrol_new sdm845_snd_controls[] = {
+ 	SOC_DAPM_PIN_SWITCH("Headphone Jack"),
+ 	SOC_DAPM_PIN_SWITCH("Headset Mic"),
++	SOC_ENUM_EXT("BT SampleRate", sdm845_bt_rate_enum,
++		     sdm845_bt_rate_get, sdm845_bt_rate_put),
+ };
+ 
+ static void sdm845_add_ops(struct snd_soc_card *card)

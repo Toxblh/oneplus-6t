@@ -1,0 +1,11 @@
+# Searches for TVs and printers (SSDP, mDNS) make no sense in the mobile network, yet each one keeps LTE on for 10 s.
+# luchd sent one a minute.
+[Unit]
+Description=Keep local network searches out of the mobile network
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft 'table inet op6t-quiet-lte { chain out { type filter hook output priority 0; oifname "qmapmux*" meta l4proto udp ip daddr 224.0.0.0/4 counter drop; oifname "qmapmux*" meta l4proto udp ip6 daddr ff00::/8 counter drop; }; }'
+ExecStop=/usr/sbin/nft delete table inet op6t-quiet-lte
+[Install]
+WantedBy=multi-user.target

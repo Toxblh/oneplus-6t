@@ -1,0 +1,178 @@
+Subject: [PATCH] ASoC: qdsp6: q6voice: allow a second microphone in calls
+
+Not tried in a call. The default is one microphone: the DSP gets the same
+messages as before.
+
+q6voice.tx_mics=2 tells the vocproc that the capture port carries two channels,
+front left (main) and front right (top), as the vendor kernel does. It needs
+the vendor's dual microphone topology (0x1000bff1) with the rx7-tx41
+calibration in cal_dir, and both microphones on the port. Used only at the ear;
+the loudspeaker, Bluetooth and the fallback to the standard topologies stay
+with one.
+
+Applies on top of bt-headset/0008.
+
+---
+ sound/soc/qcom/qdsp6/q6cvp.c   | 45 ++++++++++++++++++++++------------------
+ sound/soc/qcom/qdsp6/q6cvp.h   |  6 ++++--
+ sound/soc/qcom/qdsp6/q6voice.c | 19 +++++++++++++----
+ 3 files changed, 44 insertions(+), 26 deletions(-)
+
+diff --git a/sound/soc/qcom/qdsp6/q6cvp.c b/sound/soc/qcom/qdsp6/q6cvp.c
+index d532569..aa3e703 100644
+--- a/sound/soc/qcom/qdsp6/q6cvp.c
++++ b/sound/soc/qcom/qdsp6/q6cvp.c
+@@ -53,6 +53,21 @@ static bool q6cvp_is_bt_port(int port_id)
+ 	return port_id == 0x400e || port_id == 0x400f;
+ }
+ 
++static unsigned int q6cvp_channels(int port_id, bool is_tx, unsigned int mics)
++{
++	if (is_tx)
++		return mics;
++	return q6cvp_is_bt_port(port_id) ? 1 : 2;
++}
++
++/* two microphones are left and right, as downstream; the earpiece gets left twice */
++static u8 q6cvp_second_channel(unsigned int channels, bool is_tx)
++{
++	if (channels < 2)
++		return 0;
++	return is_tx ? 2 : 1;
++}
++
+ struct vss_ivocproc_cmd_create_full_control_session_v2_cmd {
+ 	struct apr_hdr hdr;
+ 
+@@ -220,9 +235,10 @@ struct q6voice_session *q6cvp_session_create_v3(enum q6voice_path_type path,
+ }
+ EXPORT_SYMBOL_GPL(q6cvp_session_create_v3);
+ 
+-int q6cvp_send_channel_info(struct q6voice_session *cvp, int port_id, bool is_tx)
++int q6cvp_send_channel_info(struct q6voice_session *cvp, int port_id, bool is_tx,
++			    unsigned int mics)
+ {
+-	bool mono = is_tx || q6cvp_is_bt_port(port_id);
++	unsigned int channels = q6cvp_channels(port_id, is_tx, mics);
+ 	struct vss_icommon_cmd_set_param_v2_cmd cmd;
+ 
+ 	cmd.hdr.pkt_size = offsetof(struct vss_icommon_cmd_set_param_v2_cmd,
+@@ -240,18 +256,12 @@ int q6cvp_send_channel_info(struct q6voice_session *cvp, int port_id, bool is_tx
+ 	cmd.param_data.param_size = sizeof(struct vss_param_vocproc_dev_channel_info);
+ 	cmd.param_data.reserved = 0;
+ 
+-	if (mono)
+-		cmd.param_data.channel_info.num_channels = 1;
+-	else
+-		cmd.param_data.channel_info.num_channels = 2;
++	cmd.param_data.channel_info.num_channels = channels;
+ 
+ 	cmd.param_data.channel_info.bits_per_sample = 16;
+ 	cmd.param_data.channel_info.channel_mapping[0] = 1;
+ 
+-	if (mono)
+-		cmd.param_data.channel_info.channel_mapping[1] = 0;
+-	else
+-		cmd.param_data.channel_info.channel_mapping[1] = 1;
++	cmd.param_data.channel_info.channel_mapping[1] = q6cvp_second_channel(channels, is_tx);
+ 
+ 	cmd.param_data.channel_info.channel_mapping[2] = 0;
+ 	cmd.param_data.channel_info.channel_mapping[3] = 0;
+@@ -264,9 +274,10 @@ int q6cvp_send_channel_info(struct q6voice_session *cvp, int port_id, bool is_tx
+ }
+ EXPORT_SYMBOL_GPL(q6cvp_send_channel_info);
+ 
+-int q6cvp_send_media_format(struct q6voice_session *cvp, int port_id, bool is_tx)
++int q6cvp_send_media_format(struct q6voice_session *cvp, int port_id, bool is_tx,
++			    unsigned int mics)
+ {
+-	bool mono = is_tx || q6cvp_is_bt_port(port_id);
++	unsigned int channels = q6cvp_channels(port_id, is_tx, mics);
+ 	struct vss_icommon_cmd_set_param_v2_cmd cmd;
+ 
+ 	cmd.hdr.pkt_size = offsetof(struct vss_icommon_cmd_set_param_v2_cmd,
+@@ -286,20 +297,14 @@ int q6cvp_send_media_format(struct q6voice_session *cvp, int port_id, bool is_tx
+ 
+ 	cmd.param_data.media_format_info.port_id = port_id;
+ 
+-	if (mono)
+-		cmd.param_data.media_format_info.num_channels = 1;
+-	else
+-		cmd.param_data.media_format_info.num_channels = 2;
++	cmd.param_data.media_format_info.num_channels = channels;
+ 
+ 	cmd.param_data.media_format_info.bits_per_sample = 16;
+ 	cmd.param_data.media_format_info.sample_rate =
+ 		q6cvp_is_bt_port(port_id) ? q6afe_get_sco_rate() : 48000;
+ 	cmd.param_data.media_format_info.channel_mapping[0] = 1;
+ 
+-	if (mono)
+-		cmd.param_data.media_format_info.channel_mapping[1] = 0;
+-	else
+-		cmd.param_data.media_format_info.channel_mapping[1] = 1;
++	cmd.param_data.media_format_info.channel_mapping[1] = q6cvp_second_channel(channels, is_tx);
+ 
+ 	cmd.param_data.media_format_info.channel_mapping[2] = 0;
+ 	cmd.param_data.media_format_info.channel_mapping[3] = 0;
+diff --git a/sound/soc/qcom/qdsp6/q6cvp.h b/sound/soc/qcom/qdsp6/q6cvp.h
+index e9261e2..578d009 100644
+--- a/sound/soc/qcom/qdsp6/q6cvp.h
++++ b/sound/soc/qcom/qdsp6/q6cvp.h
+@@ -12,8 +12,10 @@ struct q6voice_session *q6cvp_session_create(enum q6voice_path_type path,
+ struct q6voice_session *q6cvp_session_create_v3(enum q6voice_path_type path,
+ 						u16 tx_port, u16 rx_port,
+ 						u32 tx_topo, u32 rx_topo);
+-int q6cvp_send_channel_info(struct q6voice_session *cvp, int port_id, bool is_tx);
+-int q6cvp_send_media_format(struct q6voice_session *cvp, int port_id, bool is_tx);
++int q6cvp_send_channel_info(struct q6voice_session *cvp, int port_id, bool is_tx,
++			    unsigned int mics);
++int q6cvp_send_media_format(struct q6voice_session *cvp, int port_id, bool is_tx,
++			    unsigned int mics);
+ int q6cvp_topology_commit(struct q6voice_session *cvp);
+ int q6cvp_enable(struct q6voice_session *cvp, bool enable);
+ int q6cvp_register_cal(struct q6voice_session *cvp, u32 opcode, u32 mem_handle,
+diff --git a/sound/soc/qcom/qdsp6/q6voice.c b/sound/soc/qcom/qdsp6/q6voice.c
+index c02c665..49465bb 100644
+--- a/sound/soc/qcom/qdsp6/q6voice.c
++++ b/sound/soc/qcom/qdsp6/q6voice.c
+@@ -65,6 +65,14 @@ static char cal_dir[96];
+ module_param_string(cal_dir, cal_dir, sizeof(cal_dir), 0644);
+ MODULE_PARM_DESC(cal_dir, "firmware dir with voice calibration (empty: none)");
+ 
++/*
++ * Two microphones need a dual-microphone TX topology with its calibration, and
++ * both on the capture port: main first, then the one at the top.
++ */
++static uint tx_mics = 1;
++module_param(tx_mics, uint, 0644);
++MODULE_PARM_DESC(tx_mics, "microphones in calls at the ear (1 or 2)");
++
+ /*
+  * Loudspeaker (QUAT MI2S): its echo is not that of the earpiece, so it has its own
+  * calibration and topologies. Without them the call gets the standard ones there.
+@@ -336,6 +344,9 @@ static struct q6voice_session *session_create_v3(struct q6voice_path *p,
+ 						 u32 tx_topo, u32 rx_topo,
+ 						 const char *dir)
+ {
++	/* only the handset's own topology takes two, the fallback is for one */
++	unsigned int mics = dir == cal_dir && tx_mics == 2 &&
++			    tx_topo != VSS_IVOCPROC_TOPOLOGY_ID_TX_SM_ECNS ? 2 : 1;
+ 	struct q6voice_session *cvp;
+ 	int ret;
+ 
+@@ -343,11 +354,11 @@ static struct q6voice_session *session_create_v3(struct q6voice_path *p,
+ 	if (IS_ERR_OR_NULL(cvp))
+ 		return cvp;
+ 
+-	q6cvp_send_channel_info(cvp, rx_port, false);
+-	q6cvp_send_channel_info(cvp, tx_port, true);
++	q6cvp_send_channel_info(cvp, rx_port, false, mics);
++	q6cvp_send_channel_info(cvp, tx_port, true, mics);
+ 
+-	q6cvp_send_media_format(cvp, rx_port, false);
+-	q6cvp_send_media_format(cvp, tx_port, true);
++	q6cvp_send_media_format(cvp, rx_port, false, mics);
++	q6cvp_send_media_format(cvp, tx_port, true, mics);
+ 
+ 	ret = q6cvp_topology_commit(cvp);
+ 	if (ret) {

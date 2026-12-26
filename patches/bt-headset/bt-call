@@ -16,8 +16,10 @@ RX = "{}_RX Voice Mixer VoiceMMode1"
 TX = "VoiceMMode1 Capture Mixer {}_TX"
 BT, PHONE = "SLIMBUS_7", "SLIMBUS_0"
 SOL_BLUETOOTH, BT_CODEC = 274, 19
-# struct bt_codecs: одна запись, CVSD (2), путь данных 1 = SLIMbus
-CODEC = struct.pack("<BBHHBB", 1, 2, 0, 0, 1, 0)
+# struct bt_codecs: одна запись, CVSD (2) или mSBC (5), путь данных 1 = SLIMbus
+CODEC = {rate: struct.pack("<BBHHBB", 1, codec, 0, 0, 1, 0) for rate, codec in ((8000, 2), (16000, 5))}
+# 16 кГц: BT_CALL_WIDEBAND=1 и ядро с 0008. Включать после проверки 8 кГц
+WIDE = os.environ.get("BT_CALL_WIDEBAND") == "1"
 ENV = dict(os.environ, LC_ALL="C.UTF-8")
 
 
@@ -31,20 +33,23 @@ def talking(listing):
     return bool(states), bool(states & {"active", "dialing", "ringing-out", "held"})
 
 
-def headset(cards):
-    """(карта, адрес, профиль CVSD, текущий профиль) первой гарнитуры с микрофоном, иначе None"""
+def headset(cards, wide=False):
+    """(карта, адрес, профиль, текущий профиль, частота) первой гарнитуры с микрофоном, иначе None"""
     for c in cards:
         addr = c["properties"].get("api.bluez5.address")
+        for profile, p in c["profiles"].items() if wide and addr else ():
+            if profile.startswith("headset-head-unit") and "msbc" in p.get("description", "").lower():
+                return c["name"], addr, profile, c["active_profile"], 16000
         # при нескольких кодеках CVSD стоит отдельным профилем, иначе он единственный
         for profile in ("headset-head-unit-cvsd", "headset-head-unit"):
             if addr and profile in c["profiles"]:
-                return c["name"], addr, profile, c["active_profile"]
+                return c["name"], addr, profile, c["active_profile"], 8000
 
 
-def open_sco(addr):
+def open_sco(addr, rate):
     s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_SEQPACKET, socket.BTPROTO_SCO)
     try:
-        s.setsockopt(SOL_BLUETOOTH, BT_CODEC, CODEC)
+        s.setsockopt(SOL_BLUETOOTH, BT_CODEC, CODEC[rate])
         s.settimeout(6)
         s.connect(addr.encode())
         return s
@@ -64,6 +69,12 @@ def mixer(port, on):
         run("amixer", "-q", "-c0", "cset", f"name={name.format(port)}", "1" if on else "0", check=True)
 
 
+def port_rate(rate):
+    """частота портов SLIMBUS_7; без патча 0008 регулятора нет, порт всегда 8 кГц"""
+    return subprocess.run(("amixer", "-q", "-c0", "cset", "name=BT SampleRate", str(rate)),
+                          stderr=subprocess.DEVNULL, timeout=10, env=ENV).returncode == 0
+
+
 def on_headset():
     return all("values=on" in run("amixer", "-c0", "cget", f"name={n.format(BT)}") for n in (RX, TX))
 
@@ -80,21 +91,26 @@ class Router:
         self.tries = 0
 
     def to_headset(self):
-        dev = headset(json.loads(run("pactl", "-f", "json", "list", "cards") or "[]"))
+        cards = json.loads(run("pactl", "-f", "json", "list", "cards") or "[]")
+        # не вышло на 16 кГц: следующая попытка на 8
+        wide = WIDE and not self.tries and port_rate(16000)
+        dev = headset(cards, wide)
         if not dev:
             return
-        self.card, addr, profile, before = dev
+        self.card, addr, profile, before, rate = dev
         self.profile = before if before != profile else None
         self.tries += 1
         try:
-            if self.profile:  # гасит музыку и согласует CVSD
+            if rate == 8000:
+                port_rate(rate)
+            if self.profile:  # гасит музыку и согласует кодек
                 run("pactl", "set-card-profile", self.card, profile, check=True)
                 time.sleep(1)
-            self.sco = open_sco(addr)
+            self.sco = open_sco(addr, rate)
             mixer(BT, True)
             time.sleep(0.4)  # ядро пересоздаёт путь через 100 мс, старый порт пока открыт
             mixer(PHONE, False)
-            print("звук в гарнитуре", flush=True)
+            print(f"звук в гарнитуре, {rate} Гц", flush=True)
         except (OSError, subprocess.SubprocessError) as e:
             print(f"гарнитура не взяла звук: {e}", flush=True)
             self.to_phone()
@@ -180,13 +196,18 @@ def selftest():
     assert talking(line.format("terminated")) == (False, False)
     assert talking(line.format("terminated") + line.format("dialing")) == (True, True)
     assert talking("No calls were found\n") == (False, False)
-    card = lambda *p: {"name": "bluez_card.X", "active_profile": "a2dp-sink", "profiles": dict.fromkeys(p),
+    card = lambda *p: {"name": "bluez_card.X", "active_profile": "a2dp-sink", "profiles": {x: {} for x in p},
                        "properties": {"api.bluez5.address": "00:00:00:00:00:00"}}
     assert headset([card("a2dp-sink", "headset-head-unit", "headset-head-unit-cvsd")])[2] == "headset-head-unit-cvsd"
-    assert headset([card("a2dp-sink", "headset-head-unit")])[2:] == ("headset-head-unit", "a2dp-sink")
+    assert headset([card("a2dp-sink", "headset-head-unit")])[2:] == ("headset-head-unit", "a2dp-sink", 8000)
+    both = card("a2dp-sink")
+    both["profiles"].update({"headset-head-unit": {"description": "Headset Head Unit (HSP/HFP, codec mSBC)"},
+                             "headset-head-unit-cvsd": {"description": "Headset Head Unit (HSP/HFP, codec CVSD)"}})
+    assert headset([both], True)[2:] == ("headset-head-unit", "a2dp-sink", 16000)
+    assert headset([both])[2:] == ("headset-head-unit-cvsd", "a2dp-sink", 8000)
     assert headset([card("a2dp-sink")]) is None
     assert headset([{"name": "alsa", "properties": {}, "profiles": {"headset-head-unit": 0}}]) is None
-    assert len(CODEC) == 8
+    assert all(len(c) == 8 for c in CODEC.values())
 
     # ход звонка без железа: гарнитура берёт звук, затем кнопка возвращает его в телефон
     g, log = globals(), []
@@ -195,7 +216,8 @@ def selftest():
     g["run"] = lambda *c, check=False: (listing[0] if c[0] == "mmcli" else json.dumps(cards) if "list" in c
                                         else log.append(c[-1]) if c[0] == "pactl" else "values=on")
     g["mixer"] = lambda port, on: log.append((port, on))
-    g["open_sco"] = lambda addr: open(os.devnull)
+    g["port_rate"] = lambda rate: True
+    g["open_sco"] = lambda addr, rate: open(os.devnull)
     up = [True]
     g["alive"] = lambda s: up[0]
     g["time"] = type("T", (), {"sleep": staticmethod(lambda s: None)})

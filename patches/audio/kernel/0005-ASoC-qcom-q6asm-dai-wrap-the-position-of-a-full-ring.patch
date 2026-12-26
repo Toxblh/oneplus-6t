@@ -1,0 +1,34 @@
+From: Vladyslav Tymoshchuk <tvlad744@gmail.com>
+Date: Wed, 14 Oct 2026 19:27:02 +0300
+Subject: [PATCH] ASoC: qcom: q6asm-dai: wrap the position of a full ring to 0
+
+The position reported to ALSA was one frame short. A program that stops
+feeding a playback stream was never told about the underrun, and a drain ended
+only on its timeout.
+
+Full description in the original commit.
+(cherry picked from commit 222d04cf55bc5b4b63602454014619c78deda89a)
+
+---
+ sound/soc/qcom/qdsp6/q6asm-dai.c | 7 +++----
+ 1 file changed, 3 insertions(+), 4 deletions(-)
+
+diff --git a/sound/soc/qcom/qdsp6/q6asm-dai.c b/sound/soc/qcom/qdsp6/q6asm-dai.c
+index ad00e84..0f14622 100644
+--- a/sound/soc/qcom/qdsp6/q6asm-dai.c
++++ b/sound/soc/qcom/qdsp6/q6asm-dai.c
+@@ -488,11 +488,10 @@ static snd_pcm_uframes_t q6asm_dai_pointer(struct snd_soc_component *component,
+ 	struct q6asm_dai_rtd *prtd = runtime->private_data;
+ 	snd_pcm_uframes_t ptr;
+ 
+-	ptr = q6asm_get_hw_pointer(prtd->audio_client, substream->stream) * runtime->period_size;
+-	if (ptr)
+-		return ptr - 1;
++	/* a full lap of period buffers is the start of the ring again */
++	ptr = q6asm_get_hw_pointer(prtd->audio_client, substream->stream) % runtime->periods;
+ 
+-	return 0;
++	return ptr * runtime->period_size;
+ }
+ 
+ static int q6asm_dai_hw_params(struct snd_soc_component *component,

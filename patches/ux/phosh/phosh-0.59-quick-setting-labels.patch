@@ -1,0 +1,71 @@
+diff --git a/src/quick-settings-box.c b/src/quick-settings-box.c
+index 643b2d2..5b2f4ec 100644
+--- a/src/quick-settings-box.c
++++ b/src/quick-settings-box.c
+@@ -240,13 +240,14 @@ phosh_quick_settings_box_destroy (GtkWidget *widget)
+  */
+ 
+ static int
+-compute_child_height (PhoshQuickSettingsBox *self)
++compute_child_height (PhoshQuickSettingsBox *self, int child_width)
+ {
+   int height = 0;
+   int nat_height = 0;
+ 
+   for (int i = 0; i < self->children->len; i++) {
+-    gtk_widget_get_preferred_height (g_ptr_array_index (self->children, i), NULL, &nat_height);
++    gtk_widget_get_preferred_height_for_width (g_ptr_array_index (self->children, i), child_width,
++                                               NULL, &nat_height);
+     height = MAX (height, nat_height);
+   }
+ 
+@@ -356,7 +357,7 @@ phosh_quick_settings_box_get_preferred_height_for_width (GtkWidget *widget, int
+            self, len, self->children->len, self->max_columns, self->spacing);
+ 
+   child_width = compute_child_width (self);
+-  child_height = compute_child_height (self);
++  child_height = compute_child_height (self, child_width);
+   cols = (int) floor ((float) (width + self->spacing) / (child_width + self->spacing));
+   cols = MIN (cols, self->max_columns);
+   rows = (int) ceil ((float) len / cols);
+@@ -486,7 +487,7 @@ phosh_quick_settings_box_size_allocate (GtkWidget *widget, GtkAllocation *alloca
+   }
+ 
+   child_width = compute_child_width (self);
+-  child_height = compute_child_height (self);
++  child_height = compute_child_height (self, child_width);
+ 
+   g_debug ("%p: Before: revealer width = %d\trevealer height = %d\tchild width = %d\t"
+            "child height = %d",
+diff --git a/src/stylesheet/common.css b/src/stylesheet/common.css
+index 08d1f01..820bf64 100644
+--- a/src/stylesheet/common.css
++++ b/src/stylesheet/common.css
+@@ -157,7 +157,9 @@ phosh-quick-setting button {
+   -gtk-icon-shadow: none;
+   padding: 0;
+   text-shadow: none;
+-  padding: 8px 12px;
++  /* As high as with one line of text */
++  padding: 3px 12px;
++  min-height: 34px;
+ }
+ 
+ phosh-brightness-settings scale {
+diff --git a/src/ui/quick-setting.ui b/src/ui/quick-setting.ui
+index 88b7c99..0314786 100644
+--- a/src/ui/quick-setting.ui
++++ b/src/ui/quick-setting.ui
+@@ -18,7 +18,11 @@
+                 <property name="visible">1</property>
+                 <property name="halign">start</property>
+                 <property name="hexpand">1</property>
+-                <property name="ellipsize">middle</property>
++                <property name="xalign">0</property>
++                <property name="wrap">1</property>
++                <property name="wrap-mode">word-char</property>
++                <property name="lines">2</property>
++                <property name="ellipsize">end</property>
+               </object>
+             </child>
+           </object>

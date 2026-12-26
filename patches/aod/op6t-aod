@@ -19,8 +19,9 @@ Raw Wayland client on the connection class of fp-spot, proximity from pocketd. K
   AOD_WARM=20:00-23:00   hours of a warm white, as a night light
   AOD_RED=23:00-07:00    hours of red, which spares eyes used to the dark
   AOD_SLEEP_BELOW=20     % of battery without a charger from which sleep turns the clock off
-  AOD_SHOW=weather,steps,alarm,timer,music   lines under the clock; the weather is that of the first place
-                         in GNOME Weather, asked from open-meteo.com once an hour
+  AOD_SHOW=weather,steps,alarm,timer,music,notifications   lines under the clock; the weather is that of the first
+                         place in GNOME Weather, asked from open-meteo.com once an hour; notifications: icons of the
+                         applications with unread ones, and a new one is named for a few seconds on a brighter clock
   AOD_PANEL_LP=0         10 or 50 = use the panel's low power mode of so many nits (../display/kernel/0066)
 Usage: op6t-aod | op6t-aod --selftest | op6t-aod --png FILE
 """
@@ -51,7 +52,7 @@ from gi.repository import GdkPixbuf, Gio, GioUnix, GLib, GLibUnix, Pango, PangoC
 NITS = min(50, max(1, float(os.environ.get("AOD_NITS", "2"))))
 OFF = os.environ.get("AOD_OFF", "23:00-07:00")
 WARM, RED = os.environ.get("AOD_WARM", "20:00-23:00"), os.environ.get("AOD_RED", "23:00-07:00")
-SHOW = os.environ.get("AOD_SHOW", "weather,steps,alarm,timer,music").split(",")
+SHOW = os.environ.get("AOD_SHOW", "weather,steps,alarm,timer,music,notifications").split(",")
 STEPS = "/var/lib/motiond/steps.csv"    # ../motion
 TIMERS = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/run"), "gnome-clocks-timers")  # ../functions/gnome-clocks
 PLAYER = "org.mpris.MediaPlayer2"
@@ -71,6 +72,8 @@ NAME = "ru.op6t.Aod"                    # on the session bus while shown: phosh 
 TAP, GAP, NEAR = 0.25, 0.3, 120         # double tap as in dt2w: s, s, panel pixels
 REST = 0.15                             # s of a finger on the place of the sensor
 SLEEP_BELOW = int(os.environ.get("AOD_SLEEP_BELOW", "20"))
+FLASH, FLASH_GLOW = 5, 4                # a new notification: s, and times the usual light; op6t-sleep stays up 6 s
+BELL = "/usr/share/icons/Adwaita/symbolic/legacy/preferences-system-notifications-symbolic.svg"  # no icon of its own
 ASK = 0.3                               # s to wait for proximity
 RESUME_DELAY = 5                        # s after a suspend, the phone often goes right back
 
@@ -92,9 +95,9 @@ def grey(nits, level, lp=0):
     return min(1, (nits / (lp or FULL_NITS * max(level, 1) / 1023)) ** (1 / GAMMA))
 
 
-def glow(level):
+def glow(level, times=1):
     """Pixel value of the clock: the lighter the room, and so the backlight, the more nits."""
-    return grey(NITS * (1 + 4 * level / 1023), level, PANEL_LP)
+    return grey(NITS * times * (1 + 4 * level / 1023), level, PANEL_LP)
 
 
 def ink(v, now=None):
@@ -187,21 +190,32 @@ def place(locations):
 
 
 def app_icon(names):
-    """Symbolic icon file of an application, by its desktop entry, icon or name."""
+    """Icon file of an application, by its desktop entry, icon or name; a symbolic one if there is."""
     for n in filter(None, names):
         try:
             icon = GioUnix.DesktopAppInfo.new(n + ".desktop").get_icon()
+            if isinstance(icon, Gio.FileIcon) and os.path.exists(icon.get_file().get_path() or ""):
+                return icon.get_file().get_path()         # web applications
             n = icon.get_names()[0]
-        except (TypeError, AttributeError):  # no such entry, or an icon from a file
+        except (TypeError, AttributeError):               # no such entry
             pass
         n = os.path.basename(n)
-        for p in (f"symbolic/apps/{n}-symbolic.svg", f"scalable/apps/{n}.svg"):
-            if os.path.exists("/usr/share/icons/hicolor/" + p):
-                return "/usr/share/icons/hicolor/" + p
+        for base in ("/usr/share", GLib.get_user_data_dir()):
+            for p in (f"symbolic/apps/{n}-symbolic.svg", f"scalable/apps/{n}.svg", f"48x48/apps/{n}.png"):
+                if os.path.exists(f"{base}/icons/hicolor/{p}"):
+                    return f"{base}/icons/hicolor/{p}"
     return None
 
 
-def picture(level, icons, now, lines=()):
+def app_name(entry, name):
+    """What to call the sender; never the text of the notification."""
+    try:
+        return GioUnix.DesktopAppInfo.new(entry + ".desktop").get_name()
+    except TypeError:                                     # no such entry
+        return name if name and name != "notify-send" else "Уведомление"
+
+
+def picture(level, icons, now, lines=(), times=1):
     """The clock, centred in CW x CH, as premultiplied ARGB8888."""
     img = cairo.ImageSurface(cairo.FORMAT_ARGB32, CW, CH)
     cr = cairo.Context(img)
@@ -228,13 +242,16 @@ def picture(level, icons, now, lines=()):
         d, ms = m.get_data(), m.get_stride()
         for j in range(pb.get_height()):
             for i in range(pb.get_width()):
-                d[j * ms + i] = px[j * rs + i * n + a] if pb.get_has_alpha() else 255
+                o = j * rs + i * n
+                v = px[o + a] if pb.get_has_alpha() else 255
+                # a coloured icon by its light, or it would be a blot
+                d[j * ms + i] = v if "-symbolic" in path else v * (3 * px[o] + 6 * px[o + 1] + px[o + 2]) // 2550
         m.mark_dirty()
         cr.mask_surface(m, x, y + 10)
         x += 72
     # black shapes so far: paint them in the grey that gives the wanted brightness
     cr.set_operator(cairo.OPERATOR_IN)
-    cr.set_source_rgb(*ink(glow(level)))
+    cr.set_source_rgb(*ink(glow(level, times)))
     cr.paint()
     img.flush()
     return img
@@ -367,7 +384,8 @@ class Aod:
         self.saver = Gio.DBusProxy.new_sync(self.ses, 0, None, "org.gnome.ScreenSaver", "/org/gnome/ScreenSaver",
                                             "org.gnome.ScreenSaver", None)
         self.saver.connect("g-signal", self.on_saver)
-        self.watch_notifications()
+        if "notifications" in SHOW:
+            self.watch_notifications()
         self.watch_music()
         self.clocks, self.places = (Gio.Settings.new(i) if Gio.SettingsSchemaSource.get_default().lookup(i, True)
                                     else None for i in ("org.gnome.clocks", "org.gnome.Weather"))
@@ -388,7 +406,11 @@ class Aod:
         self.scale = 1
         self.key_at = self.touch_at = -10
         self.taps, self.down = None, None
-        self.icons, self.owner, self.key_timer = [], 0, 0
+        self.owner = self.key_timer = 0
+        self.notes = {}                 # unread notifications by the id phosh gave: (icon, name), new ones last
+        self.calls = {}                 # Notify on its way: (sender, serial) -> the same, None = not worth showing
+        self.flash = None, 0            # the notification to name, and until when
+        self.banners = None             # the settings of notifications
         self.inhibit = None
         self.players = {}               # unique bus name: [playing, title]
         self.weather, self.weather_at, self.weather_try = "", 0, 0
@@ -484,13 +506,19 @@ class Aod:
                 level = int(f.read())
         except OSError:
             level = 1023
-        # somewhere else every minute, so that nothing burns in
-        look = ((picture(level, self.icons, datetime.datetime.now(), self.lines()),
-                 random.randint(0, W - CW), random.randint(300, 1250)),
-                (finger_picture(level), FX - FS // 2 + random.randint(-FMOVE, FMOVE),
-                 FY - FS // 2 + random.randint(-FMOVE, FMOVE)),
-                (text_picture(level, self.charging()), (W - TW) // 2 + random.randint(-60, 60),
-                 random.randint(2150, 2215)))
+        note, until = self.flash
+        now = datetime.datetime.now()
+        if time.time() < until:
+            clock = picture(level, [note[0]], now, [note[1]], FLASH_GLOW)
+        else:
+            clock = picture(level, self.icons(), now, self.lines())
+        # somewhere else every minute, so that nothing burns in, but not within the minute
+        rnd = random.Random(int(time.time() // 60))
+        look = ((clock, rnd.randint(0, W - CW), rnd.randint(300, 1250)),
+                (finger_picture(level), FX - FS // 2 + rnd.randint(-FMOVE, FMOVE),
+                 FY - FS // 2 + rnd.randint(-FMOVE, FMOVE)),
+                (text_picture(level, self.charging()), (W - TW) // 2 + rnd.randint(-60, 60),
+                 rnd.randint(2150, 2215)))
         old, self.bufs = getattr(self, "bufs", []), []
         for (surf, sub, _, size), (img, x, y) in zip(self.parts, look):
             self.wl.send(sub, 1, struct.pack("<ii", round(x / self.scale), round(y / self.scale)))
@@ -819,8 +847,6 @@ class Aod:
     def on_session(self, changed):
         if "LockedHint" in changed:
             self.locked = changed["LockedHint"]
-            if not self.locked:
-                self.icons = []
             self.update()
 
     def on_finger(self, changed):
@@ -921,9 +947,15 @@ class Aod:
         self.saver.call_sync("SetActive", GLib.Variant("(b)", (True,)), 0, 5000, None)
 
     def watch_notifications(self):
-        """Icons of the applications that notified since the last unlock."""
-        match = ("type='method_call',interface='org.freedesktop.Notifications',member='Notify'",
-                 "type='method_call',interface='org.gtk.Notifications',member='AddNotification'")
+        """Phosh lists its notifications to nobody, so listen to what it is told, and the numbers it gives.
+        GNotification and the portal end up in the same call. Nothing runs here until there is one."""
+        me = "org.freedesktop.Notifications"
+        if Gio.SettingsSchemaSource.get_default().lookup("org.gnome.desktop.notifications", True):
+            self.banners = Gio.Settings.new("org.gnome.desktop.notifications")
+        # a new phosh starts with none
+        self.saver.connect("notify::g-name-owner", lambda *_: self.notes.clear())
+        match = (f"type='method_call',interface='{me}',member='Notify'", f"type='method_return',sender='{me}'",
+                 f"type='signal',interface='{me}',member='NotificationClosed'")
         p = Gio.Subprocess.new(["busctl", "--user", "--json=short", *("--match=" + m for m in match),
                                 "monitor"], Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE)
         lines = Gio.DataInputStream.new(p.get_stdout_pipe())
@@ -934,23 +966,63 @@ class Aod:
                 return log("no more notifications")
             try:
                 self.on_notify(json.loads(line))
-            except (ValueError, KeyError, IndexError, TypeError) as e:
-                log("notification:", e)
+            except (ValueError, KeyError, IndexError, TypeError, AttributeError) as e:
+                log("notification:", type(e).__name__)    # its text is nobody's business
             stream.read_line_async(0, None, got)
         lines.read_line_async(0, None, got)
 
     def on_notify(self, msg):
-        data = msg["payload"]["data"]
-        if msg["member"] == "Notify":
-            hints = data[6]
-            entry = hints.get("desktop-entry", {}).get("data")
-            icon = app_icon((entry, data[2], data[0]))
-        else:
-            icon = app_icon((data[0],))
-        if self.locked and icon and icon not in self.icons:
-            self.icons = [*self.icons, icon][-5:]
-            if self.on:
+        before = self.icons()
+        if msg["type"] == "method_call":
+            if not msg["flags"] & 1:                      # else there is no answer
+                self.calls[msg["sender"], msg["cookie"]] = self.note(msg["payload"]["data"])
+        elif msg["type"] == "signal":
+            self.notes.pop(msg["payload"]["data"][0], None)
+        elif (key := (msg["destination"], msg["reply_cookie"])) in self.calls:
+            note, i = self.calls.pop(key), msg["payload"]["data"][0]
+            new = i not in self.notes                     # phosh makes no noise about a changed one either
+            if note:
+                self.notes[i] = note
+                if new and self.may("show-banners", note[2]):
+                    return self.pulse(note)
+        if self.on and self.icons() != before:
+            self.draw()
+
+    def note(self, data):
+        """Icon, name and desktop entry for the arguments of Notify; None if it is not for this screen."""
+        hint = lambda k: data[6].get(k, {}).get("data")
+        entry = hint("desktop-entry") or ""
+        if hint("urgency") == 0 or hint("transient") or not (self.may("enable", entry, own=True)
+                                                              and self.may("show-in-lock-screen", entry)):
+            return None
+        return app_icon((entry, data[2], data[0])) or BELL, app_name(entry, data[0]), entry
+
+    def may(self, key, entry, own=False):
+        """A switch of the notification settings: for all, unless it is the application's own only, and for this one."""
+        if not self.banners:
+            return True
+        app = "".join(c if c.isascii() and c.isalnum() else "-" for c in entry).lower()
+        return ((own or self.banners.get_boolean(key))
+                and (not app or Gio.Settings.new_with_path("org.gnome.desktop.notifications.application",
+                     f"/org/gnome/desktop/notifications/application/{app}/").get_boolean(key)))
+
+    def pulse(self, note):
+        """Name the application on a brighter clock. What phosh lights the screen for has taken the clock away by then."""
+        if not (self.wanted and self.on):
+            return
+
+        def answer(near):
+            self.near = near
+            if not near:
+                self.flash = note, time.time() + FLASH
                 self.draw()
+                GLib.timeout_add(FLASH * 1000 + 20, self.draw)
+            self.update()                                 # covered: off, as at the next minute
+        self.ask(answer)
+
+    def icons(self):
+        """Of the applications with unread notifications, five at most, the latest first."""
+        return list(dict.fromkeys(n[0] for n in reversed(self.notes.values())))[:5]
 
 
 def selftest():
@@ -1039,6 +1111,27 @@ def selftest():
         a.on_power(True); a.wake("key"); assert not a.holding and not a.surf, "woken from it"
         a = Fake(); a.locked = False; a.on_power(False); assert a.out == [], "not locked: stays off"
         a.on_session({"LockedHint": True}); assert a.on and a.surf, "locked later"
+        a = Fake(); a.on_power(False); shown = []
+        a.draw = lambda: shown.append((a.flash[0] and a.flash[0][1], len(a.icons())))
+
+        def notify(i, serial, app="X", **hints):
+            a.on_notify({"type": "method_call", "flags": 0, "sender": ":1.9", "cookie": serial, "payload": {"data": [
+                app, 0, "", "secret", "secret", [], {k: {"data": v} for k, v in hints.items()}, -1]}})
+            a.on_notify({"type": "method_return", "destination": ":1.8", "reply_cookie": serial, "payload": {"data": [i]}})
+            a.on_notify({"type": "method_return", "destination": ":1.9", "reply_cookie": serial, "payload": {"data": [i]}})
+        closed = lambda i: a.on_notify({"type": "signal", "payload": {"data": [i, 2]}})
+        notify(1, 5); assert shown == [("X", 1)] and a.flash[1] > time.time() and "secret" not in str(a.notes), "named"
+        notify(1, 6); assert len(shown) == 1 and len(a.notes) == 1, "only changed"
+        notify(2, 7, urgency=0); notify(3, 8, transient=True); assert len(shown) == 1 and len(a.notes) == 1, "minor"
+        notify(4, 9, "Y"); closed(1); assert len(shown) == 2 and a.icons() == [BELL], "one of two read"
+        closed(4); assert shown[-1][1] == 0 and not a.notes and not a.calls, "all read"
+        a.may = lambda key, *_, **__: key != "show-banners"
+        notify(5, 10, "Z"); assert shown[-1] == ("Y", 1) and a.notes, "do not disturb: only the icon"
+        a.may = lambda *_, **__: True
+        a.covered = True; notify(6, 11); assert not a.on and len(a.notes) == 2, "in a pocket: off"
+        n = len(shown); a.covered = False; notify(7, 12); assert not a.on and len(shown) == n, "still dark"
+        a.on_minute(); assert a.on, "out of the pocket with notifications"
+        a.wake("phosh"); n = len(shown); notify(8, 13); assert len(shown) == n, "phosh has the screen"
         a = Fake(near=True); a.on_power(False); assert a.out == [] and not a.owner, "turned off in a pocket"
     finally:
         Gio.bus_own_name_on_connection, Gio.bus_unown_name = own, unown
@@ -1051,10 +1144,12 @@ if __name__ == "__main__":
     if "--selftest" in sys.argv:
         selftest()
     elif "--png" in sys.argv:
-        img = picture(1023, [i for i in map(app_icon, (["sm.puri.Chatty"], ["org.gnome.Calls"])) if i],
+        img = picture(1023, [app_icon([i]) or BELL for i in ("sm.puri.Chatty", "org.gnome.Calls", "chromium", "luch", "none")],
                       datetime.datetime.now(), ["−3°, снег  •  4\u202f512 шагов", "Будильник 07:30  •  Таймер до 14:35",
                                                 "Очень длинный исполнитель — И очень длинное название песни"])
         img.write_to_png(sys.argv[-1])
+        picture(1023, [app_icon(["org.telegram.desktop"]) or BELL], datetime.datetime.now(),
+                [app_name("org.telegram.desktop", "")], FLASH_GLOW).write_to_png(sys.argv[-1] + ".flash.png")
         finger_picture(1023).write_to_png(sys.argv[-1] + ".finger.png")
         text_picture(1023, charge_lines(("USB PD", "6,7 Вт", 80, "45 мин"), True, "")).write_to_png(sys.argv[-1] + ".text.png")
     else:

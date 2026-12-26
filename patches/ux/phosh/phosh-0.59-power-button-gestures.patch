@@ -1,0 +1,506 @@
+diff --git a/src/gnome-shell-manager.c b/src/gnome-shell-manager.c
+index 854aa24..330fc9b 100644
+--- a/src/gnome-shell-manager.c
++++ b/src/gnome-shell-manager.c
+@@ -559,6 +559,11 @@ accelerator_activated_action (GSimpleAction *action,
+   uint32_t action_id;
+ 
+   action_id = info->action_id;
++  if (g_strcmp0 (info->accelerator, "XF86AudioLowerVolume") == 0 &&
++      phosh_screen_saver_manager_volume_down (
++        phosh_shell_get_screen_saver_manager (phosh_shell_get_default ()), press))
++    return;
++
+   if (!press) {
+     g_debug ("accelerator released for id %u", action_id);
+     g_clear_handle_id (&info->repeat_id, g_source_remove);
+diff --git a/src/screen-saver-manager.c b/src/screen-saver-manager.c
+index 16031e1..3018fad 100644
+--- a/src/screen-saver-manager.c
++++ b/src/screen-saver-manager.c
+@@ -15,6 +15,8 @@
+ #include "login1-manager-dbus.h"
+ #include "login1-session-dbus.h"
+ #include "lockscreen-manager.h"
++#include "lockscreen-priv.h"
++#include "screenshot-manager.h"
+ #include "session-presence.h"
+ #include "util.h"
+ 
+@@ -22,6 +24,11 @@
+ #include <gio/gunixfdlist.h>
+ 
+ #define LONG_PRESS_TIMEOUT 1 /* seconds */
++/* Between two presses of the power button. Android has 300 ms, but times the key itself, while we
++ * only get to the second press after setting up the lock screen */
++#define DOUBLE_PRESS_MS 500
++/* From volume down to power for a screenshot; longer is someone turning the volume down */
++#define CHORD_MS 500
+ 
+ /**
+  * PhoshScreenSaverManager:
+@@ -69,6 +76,7 @@ enum {
+ static guint signals[N_SIGNALS] = { 0 };
+ 
+ static void phosh_screen_saver_manager_screen_saver_iface_init (PhoshDBusScreenSaverIface *iface);
++static void phosh_screen_saver_manager_wakeup_screen (PhoshScreenSaverManager *self);
+ 
+ typedef struct _PhoshScreenSaverManager
+ {
+@@ -82,6 +90,10 @@ typedef struct _PhoshScreenSaverManager
+ 
+   /* Power button */
+   guint    long_press_id;
++  gint64   last_press;     /* boot time in ms, 0: the next press starts anew */
++  gboolean locked_by_press;
++  guint    camera_id;
++  gint64   volume_press;   /* same for volume down, 0 when released */
+ 
+   GSettings *settings;
+   gboolean lock_enabled;
+@@ -190,6 +202,111 @@ on_long_press (gpointer data)
+ }
+ 
+ 
++/* Unlike the monotonic clock this one counts suspend: two presses around it aren't a double press */
++static gint64
++boot_time_ms (void)
++{
++  struct timespec ts;
++
++  clock_gettime (CLOCK_BOOTTIME, &ts);
++  return ts.tv_sec * 1000LL + ts.tv_nsec / 1000000;
++}
++
++
++static void
++take_screenshot (void)
++{
++  PhoshShell *shell = phosh_shell_get_default ();
++
++  phosh_shell_hide_osd (shell);
++  phosh_screenshot_manager_take_screenshot (phosh_shell_get_screenshot_manager (shell),
++                                            NULL, NULL, TRUE, FALSE);
++}
++
++
++/**
++ * phosh_screen_saver_manager_volume_down:
++ * @self: The screen saver manager
++ * @press: Whether the button got pressed or released
++ *
++ * Tell about the volume down button. With the power button held it takes a screenshot.
++ *
++ * Returns: %TRUE if the press was used up and must not change the volume
++ */
++gboolean
++phosh_screen_saver_manager_volume_down (PhoshScreenSaverManager *self, gboolean press)
++{
++  g_return_val_if_fail (PHOSH_IS_SCREEN_SAVER_MANAGER (self), FALSE);
++
++  self->volume_press = press ? boot_time_ms () : 0;
++  if (!press || !self->long_press_id)
++    return FALSE;
++
++  /* Without the timer releasing the power button does nothing */
++  g_clear_handle_id (&self->long_press_id, g_source_remove);
++  self->last_press = self->volume_press = 0;
++  take_screenshot ();
++  return TRUE;
++}
++
++
++static void
++open_camera (gpointer data)
++{
++  PhoshScreenSaverManager *self = PHOSH_SCREEN_SAVER_MANAGER (data);
++  PhoshShell *shell = phosh_shell_get_default ();
++
++  self->camera_id = 0;
++  g_debug ("Power button pressed twice, opening camera");
++  phosh_screen_saver_manager_wakeup_screen (self);
++  phosh_shell_enable_power_save (shell, FALSE);
++
++  /* The first press locked a phone that was in use: that's undone, not a way around the lock */
++  if (self->locked_by_press)
++    phosh_lockscreen_manager_set_locked (self->lockscreen_manager, FALSE);
++  self->locked_by_press = FALSE;
++
++  if (phosh_lockscreen_manager_get_locked (self->lockscreen_manager)) {
++    phosh_lockscreen_request_camera (
++      phosh_lockscreen_manager_get_lockscreen (self->lockscreen_manager));
++  } else {
++    phosh_shell_open_camera (shell);
++  }
++}
++
++
++/* Returns: %TRUE if the press was part of a double press or a chord */
++static gboolean
++handle_power_gestures (PhoshScreenSaverManager *self)
++{
++  gint64 now = boot_time_ms ();
++  gboolean twice = self->last_press && now - self->last_press < DOUBLE_PRESS_MS;
++
++  self->last_press = 0;
++  if (!self->active && self->volume_press && now - self->volume_press < CHORD_MS) {
++    self->volume_press = 0;
++    take_screenshot ();
++    return TRUE;
++  }
++
++  if (twice) {
++    g_autoptr (GAppInfo) camera = phosh_shell_get_camera_app (phosh_shell_get_default ());
++
++    /* Setting up the lock screen for the first press dispatches Wayland events, this one may be
++     * among them: let the locking finish first */
++    if (camera) {
++      if (!self->camera_id)
++        self->camera_id = g_idle_add_once (open_camera, self);
++      return TRUE;
++    }
++  }
++
++  self->last_press = now;
++  self->locked_by_press = FALSE;
++  return FALSE;
++}
++
++
+ static void
+ on_power_button_pressed (GSimpleAction *action, GVariant *param, gpointer data)
+ {
+@@ -197,6 +314,10 @@ on_power_button_pressed (GSimpleAction *action, GVariant *param, gpointer data)
+   static gboolean state_on_press;
+   gboolean press = g_variant_get_boolean (param);
+ 
++  /* No long press timer, so the release doesn't blank the screen */
++  if (press && handle_power_gestures (self))
++    return;
++
+   /* We only detect long press when screen is active */
+   if (press && self->active == FALSE) {
+     if (self->long_press_id) {
+@@ -228,10 +349,11 @@ on_power_button_pressed (GSimpleAction *action, GVariant *param, gpointer data)
+     return;
+ 
+   g_debug ("Power button released, activating screensaver");
+-  screen_saver_set_active (self, TRUE, self->lock_enabled);
+-
+-  /* Disable long press timer */
++  /* Disable long press timer; first, as locking may already dispatch the next press */
+   g_clear_handle_id (&self->long_press_id, g_source_remove);
++
++  self->locked_by_press = !phosh_lockscreen_manager_get_locked (self->lockscreen_manager);
++  screen_saver_set_active (self, TRUE, self->lock_enabled);
+ }
+ 
+ 
+@@ -554,6 +676,7 @@ on_logind_prepare_for_sleep (PhoshScreenSaverManager *self,
+ 
+   g_debug ("Got PrepareForSleep signal: %s", suspending ? "suspend" : "resume");
+   if (suspending) {
++    self->locked_by_press = FALSE;
+     phosh_lockscreen_manager_set_locked (self->lockscreen_manager, TRUE);
+   } else {
+     PhoshIdleManager *idle_manager;
+@@ -632,6 +755,7 @@ phosh_screen_saver_manager_dispose (GObject *object)
+ 
+   unarm_lock_delay_timer (self, "dispose");
+   g_clear_handle_id (&self->idle_id, g_source_remove);
++  g_clear_handle_id (&self->camera_id, g_source_remove);
+   g_clear_handle_id (&self->dbus_name_id, g_bus_unown_name);
+ 
+   phosh_clear_fd (&self->inhibit_pwr_btn_fd, NULL);
+diff --git a/src/screen-saver-manager.h b/src/screen-saver-manager.h
+index e20e91c..6cbcbd2 100644
+--- a/src/screen-saver-manager.h
++++ b/src/screen-saver-manager.h
+@@ -22,5 +22,7 @@ G_DECLARE_FINAL_TYPE (PhoshScreenSaverManager, phosh_screen_saver_manager, PHOSH
+                       PhoshDBusScreenSaverSkeleton)
+ 
+ PhoshScreenSaverManager *phosh_screen_saver_manager_new (PhoshLockscreenManager *lockscreen_manager);
++gboolean                 phosh_screen_saver_manager_volume_down (PhoshScreenSaverManager *self,
++                                                                 gboolean                 press);
+ 
+ G_END_DECLS
+diff --git a/src/shell-priv.h b/src/shell-priv.h
+index aefcca2..e36df8e 100644
+--- a/src/shell-priv.h
++++ b/src/shell-priv.h
+@@ -92,6 +92,7 @@ PhoshRotationManager   *phosh_shell_get_rotation_manager   (PhoshShell *self);
+ PhoshTorchManager      *phosh_shell_get_torch_manager      (PhoshShell *self);
+ GAppInfo               *phosh_shell_get_camera_app         (PhoshShell *self);
+ void                    phosh_shell_open_camera            (PhoshShell *self);
++void                    phosh_shell_hide_osd               (PhoshShell *self);
+ PhoshVpnManager        *phosh_shell_get_vpn_manager        (PhoshShell *self);
+ PhoshEmergencyCallsManager *phosh_shell_get_emergency_calls_manager (PhoshShell *self);
+ 
+diff --git a/src/shell.c b/src/shell.c
+index 3a91223..2f7376b 100644
+--- a/src/shell.c
++++ b/src/shell.c
+@@ -2032,7 +2032,7 @@ phosh_shell_get_screen_saver_manager (PhoshShell *self)
+   g_return_val_if_fail (PHOSH_IS_SHELL (self), NULL);
+   priv = phosh_shell_get_instance_private (self);
+ 
+-  g_return_val_if_fail (PHOSH_IS_SCREEN_SAVER_MANAGER (self), NULL);
++  g_return_val_if_fail (PHOSH_IS_SCREEN_SAVER_MANAGER (priv->screen_saver_manager), NULL);
+   return priv->screen_saver_manager;
+ }
+ 
+@@ -3063,6 +3063,16 @@ phosh_shell_show_osd (PhoshShell *self,
+   }
+ }
+ 
++
++void
++phosh_shell_hide_osd (PhoshShell *self)
++{
++  PhoshShellPrivate *priv = phosh_shell_get_instance_private (self);
++
++  if (priv->osd)
++    gtk_widget_destroy (GTK_WIDGET (priv->osd));
++}
++
+ /**
+  * phosh_shell_show_notification_for_app:
+  * @self: The shell
+diff --git a/tests/meson.build b/tests/meson.build
+index 34cc6ee..5bc0bc8 100644
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -168,6 +168,7 @@ tests_manager = [
+   ['lockscreen', true],
+   ['monitor-manager', true],
+   ['notify-manager', true],
++  ['power-button', true],
+   ['screenshot-manager', true],
+ ]
+ 
+diff --git a/tests/test-power-button.c b/tests/test-power-button.c
+new file mode 100644
+index 0000000..5b377cb
+--- /dev/null
++++ b/tests/test-power-button.c
+@@ -0,0 +1,220 @@
++/*
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * Power button gestures: one press locks, two open the camera, with volume down a screenshot
++ */
++
++#include "phosh-gnome-shell-dbus.h"
++#include "gnome-shell-manager.h"
++#include "lockscreen-priv.h"
++#include "shell-priv.h"
++#include "testlib-full-shell.h"
++
++#include <gdk/gdkwayland.h>
++
++#define POP_TIMEOUT 50000000
++
++typedef struct {
++  PhoshTestFullShellFixture       base;
++  struct zwp_virtual_keyboard_v1 *keyboard;
++  int                             launched;
++} Fixture;
++
++/* Temporary home directory */
++static char *shots_dir;
++
++
++static void
++pause_ms (int msecs)
++{
++  /* The shell has its own thread */
++  wl_display_flush (gdk_wayland_display_get_wl_display (gdk_display_get_default ()));
++  g_usleep (msecs * 1000);
++}
++
++
++static void
++key (Fixture *fixture, guint code, gboolean press)
++{
++  zwp_virtual_keyboard_v1_key (fixture->keyboard, g_get_monotonic_time () / 1000, code,
++                               press ? WL_KEYBOARD_KEY_STATE_PRESSED :
++                               WL_KEYBOARD_KEY_STATE_RELEASED);
++  pause_ms (60);
++}
++
++
++static void
++press_power (Fixture *fixture, int times)
++{
++  for (int i = 0; i < times; i++) {
++    key (fixture, KEY_POWER, TRUE);
++    key (fixture, KEY_POWER, FALSE);
++  }
++  pause_ms (1500);
++}
++
++
++static void
++on_launch (Fixture *fixture)
++{
++  fixture->launched++;
++}
++
++
++static void
++prepare (gpointer data)
++{
++  Fixture *fixture = data;
++
++  g_signal_connect_swapped (phosh_shell_get_app_tracker (phosh_shell_get_default ()),
++                            "app-launch-started", G_CALLBACK (on_launch), fixture);
++  g_async_queue_push (fixture->base.queue, (gpointer) TRUE);
++}
++
++
++static void
++unlock (gpointer data)
++{
++  Fixture *fixture = data;
++  PhoshShell *shell = phosh_shell_get_default ();
++
++  /* What a right PIN or finger does */
++  g_signal_emit_by_name (phosh_lockscreen_manager_get_lockscreen (
++                           phosh_shell_get_lockscreen_manager (shell)), "lockscreen-unlock");
++  g_async_queue_push (fixture->base.queue, (gpointer) TRUE);
++}
++
++
++static void
++in_shell (Fixture *fixture, GSourceOnceFunc func)
++{
++  g_idle_add_once (func, fixture);
++  g_assert_nonnull (g_async_queue_timeout_pop (fixture->base.queue, POP_TIMEOUT));
++}
++
++
++static int
++count_screenshots (void)
++{
++  g_autofree char *path = g_build_filename (shots_dir, "Screenshots", NULL);
++  g_autoptr (GDir) dir = g_dir_open (path, 0, NULL);
++  int n = 0;
++
++  while (dir && g_dir_read_name (dir))
++    n++;
++  return n;
++}
++
++
++static void
++test_power_button (Fixture *fixture, gconstpointer unused)
++{
++  g_autoptr (PhoshDBusGnomeShell) proxy = NULL;
++  g_autoptr (GError) err = NULL;
++  PhoshShell *shell;
++  guint action;
++
++  g_assert_nonnull (g_async_queue_timeout_pop (fixture->base.queue, POP_TIMEOUT));
++  shell = phosh_shell_get_default ();
++  fixture->keyboard = phosh_test_keyboard_new (phosh_wayland_get_default ());
++  in_shell (fixture, prepare);
++
++  /* What gnome-settings-daemon does */
++  proxy = phosh_dbus_gnome_shell_proxy_new_for_bus_sync (G_BUS_TYPE_SESSION, 0, "org.gnome.Shell",
++                                                         "/org/gnome/Shell", NULL, &err);
++  g_assert_no_error (err);
++  phosh_dbus_gnome_shell_call_grab_accelerator_sync (proxy, "XF86AudioLowerVolume",
++                                                     PHOSH_SHELL_ACTION_MODE_ALL, 0, &action,
++                                                     NULL, &err);
++  g_assert_no_error (err);
++  pause_ms (500);
++
++  /* Screenshot, in either order, doesn't lock */
++  key (fixture, KEY_POWER, TRUE);
++  key (fixture, KEY_VOLUMEDOWN, TRUE);
++  key (fixture, KEY_VOLUMEDOWN, FALSE);
++  key (fixture, KEY_POWER, FALSE);
++  pause_ms (3000);
++  g_assert_cmpint (count_screenshots (), ==, 1);
++  key (fixture, KEY_VOLUMEDOWN, TRUE);
++  key (fixture, KEY_POWER, TRUE);
++  key (fixture, KEY_POWER, FALSE);
++  key (fixture, KEY_VOLUMEDOWN, FALSE);
++  pause_ms (3000);
++  g_assert_cmpint (count_screenshots (), ==, 2);
++  g_assert_false (phosh_shell_get_locked (shell));
++
++  /* The camera of a phone in use opens at once */
++  press_power (fixture, 2);
++  g_assert_cmpint (fixture->launched, ==, 1);
++  g_assert_false (phosh_shell_get_locked (shell));
++
++  /* One press locks */
++  press_power (fixture, 1);
++  g_assert_true (phosh_shell_get_locked (shell));
++
++  /* A locked one stays locked, slow presses don't unlock it either */
++  press_power (fixture, 1);
++  press_power (fixture, 1);
++  g_assert_true (phosh_shell_get_locked (shell));
++  press_power (fixture, 2);
++  g_assert_true (phosh_shell_get_locked (shell));
++  g_assert_cmpint (fixture->launched, ==, 1);
++
++  /* The camera follows the unlock */
++  in_shell (fixture, unlock);
++  pause_ms (500);
++  g_assert_false (phosh_shell_get_locked (shell));
++  g_assert_cmpint (fixture->launched, ==, 2);
++
++  zwp_virtual_keyboard_v1_destroy (fixture->keyboard);
++}
++
++
++static void
++fixture_setup (Fixture *fixture, gconstpointer cfg)
++{
++  g_autoptr (GSettings) saver = g_settings_new ("org.gnome.desktop.screensaver");
++  g_autoptr (GSettings) settings = g_settings_new ("mobi.phosh.shell");
++
++  g_settings_set_boolean (saver, "lock-enabled", TRUE);
++  g_settings_set_uint (saver, "lock-delay", 0);
++  g_settings_set_strv (settings, "camera-apps",
++                       (const char *const[]) { "not.installed.desktop",
++                                               "demo.app.Second.desktop", NULL });
++  phosh_test_full_shell_setup (&fixture->base, cfg);
++}
++
++
++static void
++fixture_teardown (Fixture *fixture, gconstpointer unused)
++{
++  /* The screenshots' notifications end without a feedback service on the test's bus */
++  g_log_set_always_fatal (G_LOG_FATAL_MASK);
++  phosh_test_full_shell_teardown (&fixture->base, NULL);
++}
++
++
++int
++main (int argc, char *argv[])
++{
++  g_autoptr (PhoshTestFullShellFixtureCfg) cfg = NULL;
++  g_autofree char *data = NULL;
++  g_autofree char *dirs = NULL;
++
++  shots_dir = g_dir_make_tmp ("phosh-test-shots.XXXXXX", NULL);
++  g_assert_nonnull (shots_dir);
++  g_setenv ("HOME", shots_dir, TRUE);
++  g_setenv ("XDG_CONFIG_HOME", shots_dir, TRUE);
++
++  g_test_init (&argc, &argv, NULL);
++  data = g_test_build_filename (G_TEST_DIST, "user", "share", NULL);
++  g_setenv ("XDG_DATA_HOME", shots_dir, TRUE);
++  dirs = g_strjoin (":", data, g_getenv ("XDG_DATA_DIRS") ?: "/usr/local/share:/usr/share", NULL);
++  g_setenv ("XDG_DATA_DIRS", dirs, TRUE);
++
++  cfg = phosh_test_full_shell_fixture_cfg_new ("phosh-screen-saver-manager");
++  g_test_add ("/phosh/power-button", Fixture, cfg, fixture_setup, test_power_button,
++              fixture_teardown);
++  return g_test_run ();
++}

@@ -1,0 +1,75 @@
+From: Michael Auer <mick@yoxcu.de>
+Subject: [PATCH v3] wifi: ath10k: add WoW wake reasons 28 to 38
+Link: https://lists.infradead.org/pipermail/ath10k/2026-December/017640.html
+
+ath10k's WoW wake reason enum stops at 27,
+WOW_REASON_CLIENT_KICKOUT_EVENT. WCN3990 firmware also reports higher
+reasons, for example 38 (WOW_REASON_ACTION_FRAME_RECV in Qualcomm's
+fw-api), and the debug log then shows "wow wakeup host reason (null)".
+
+Add reasons 28 to 38 with their fw-api names, and also print the
+reason number, so a reason without a name is still visible.
+
+Tested-on: WCN3990 hw1.0 SNOC WLAN.HL.2.0.c8-00050-QCAHLSWMTPLZ-1
+
+Signed-off-by: Michael Auer <mick at yoxcu.de>
+---
+ drivers/net/wireless/ath/ath10k/wmi.c |  4 ++--
+ drivers/net/wireless/ath/ath10k/wmi.h | 22 ++++++++++++++++++++++
+ 2 files changed, 24 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/net/wireless/ath/ath10k/wmi.c b/drivers/net/wireless/ath/ath10k/wmi.c
+index e57588c19c80..eca6bb189577 100644
+--- a/drivers/net/wireless/ath/ath10k/wmi.c
++++ b/drivers/net/wireless/ath/ath10k/wmi.c
+@@ -4673,8 +4673,8 @@ void ath10k_wmi_event_wow_wakeup_host(struct ath10k *ar, struct sk_buff *skb)
+ 		return;
+ 	}
+ 
+-	ath10k_dbg(ar, ATH10K_DBG_WMI, "wow wakeup host reason %s\n",
+-		   wow_reason(ev.wake_reason));
++	ath10k_dbg(ar, ATH10K_DBG_WMI, "wow wakeup host reason %d %s\n",
++		   ev.wake_reason, wow_reason(ev.wake_reason));
+ }
+ 
+ void ath10k_wmi_event_dcs_interference(struct ath10k *ar, struct sk_buff *skb)
+diff --git a/drivers/net/wireless/ath/ath10k/wmi.h b/drivers/net/wireless/ath/ath10k/wmi.h
+index 7f50a1de6b97..b59ec3728f13 100644
+--- a/drivers/net/wireless/ath/ath10k/wmi.h
++++ b/drivers/net/wireless/ath/ath10k/wmi.h
+@@ -7060,6 +7060,17 @@ enum wmi_wow_wake_reason {
+ 	WOW_REASON_DFS_PHYERR_RADADR_EVENT,
+ 	WOW_REASON_BEACON_RECV,
+ 	WOW_REASON_CLIENT_KICKOUT_EVENT,
++	WOW_REASON_NAN_EVENT,
++	WOW_REASON_EXTSCAN,
++	WOW_REASON_RSSI_BREACH_EVENT,
++	WOW_REASON_IOAC_REV_KA_FAIL_EVENT,
++	WOW_REASON_IOAC_SOCK_EVENT,
++	WOW_REASON_NLO_SCAN_COMPLETE,
++	WOW_REASON_PACKET_FILTER_MATCH,
++	WOW_REASON_ASSOC_RES_RECV,
++	WOW_REASON_REASSOC_REQ_RECV,
++	WOW_REASON_REASSOC_RES_RECV,
++	WOW_REASON_ACTION_FRAME_RECV,
+ 	WOW_REASON_DEBUG_TEST = 0xFF,
+ };
+ 
+@@ -7095,6 +7106,17 @@ static inline const char *wow_reason(enum wmi_wow_wake_reason reason)
+ 	C2S(WOW_REASON_DFS_PHYERR_RADADR_EVENT);
+ 	C2S(WOW_REASON_BEACON_RECV);
+ 	C2S(WOW_REASON_CLIENT_KICKOUT_EVENT);
++	C2S(WOW_REASON_NAN_EVENT);
++	C2S(WOW_REASON_EXTSCAN);
++	C2S(WOW_REASON_RSSI_BREACH_EVENT);
++	C2S(WOW_REASON_IOAC_REV_KA_FAIL_EVENT);
++	C2S(WOW_REASON_IOAC_SOCK_EVENT);
++	C2S(WOW_REASON_NLO_SCAN_COMPLETE);
++	C2S(WOW_REASON_PACKET_FILTER_MATCH);
++	C2S(WOW_REASON_ASSOC_RES_RECV);
++	C2S(WOW_REASON_REASSOC_REQ_RECV);
++	C2S(WOW_REASON_REASSOC_RES_RECV);
++	C2S(WOW_REASON_ACTION_FRAME_RECV);
+ 	C2S(WOW_REASON_DEBUG_TEST);
+ 	default:
+ 		return NULL;

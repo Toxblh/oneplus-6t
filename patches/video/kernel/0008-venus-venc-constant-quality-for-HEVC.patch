@@ -1,0 +1,76 @@
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 03:00:00 +0000
+Subject: [PATCH] media: venus: venc: make constant quality work on Venus 4xx
+
+The menu of V4L2_CID_MPEG_VIDEO_BITRATE_MODE ended at CBR, so setting CQ gave
+-ERANGE although the menu mask allows it. The quality itself was sent to
+Venus 6xx only. The vendor driver sends the same property to 4xx, and lets
+constant quality through for HEVC only, so refuse it for the other codecs.
+6xx falls back to the 4xx properties and keeps its behaviour.
+
+Whether the firmware of the OnePlus 6T takes it has not been tried.
+
+Signed-off-by: Anton Palgunov <toxblh@gmail.com>
+---
+diff --git a/drivers/media/platform/qcom/venus/hfi_cmds.c b/drivers/media/platform/qcom/venus/hfi_cmds.c
+index 3ae0630..ef5ae25 100644
+--- a/drivers/media/platform/qcom/venus/hfi_cmds.c
++++ b/drivers/media/platform/qcom/venus/hfi_cmds.c
+@@ -1282,6 +1282,13 @@ pkt_session_set_property_4xx(struct hfi_session_set_property_pkt *pkt,
+ 		pkt->shdr.hdr.size += sizeof(u32) + sizeof(*range);
+ 		break;
+ 	}
++	case HFI_PROPERTY_CONFIG_HEIC_FRAME_QUALITY: {
++		struct hfi_heic_frame_quality *in = pdata, *cq = prop_data;
++
++		cq->frame_quality = in->frame_quality;
++		pkt->shdr.hdr.size += sizeof(u32) + sizeof(*cq);
++		break;
++	}
+ 	case HFI_PROPERTY_CONFIG_VENC_MAX_BITRATE:
+ 	case HFI_PROPERTY_CONFIG_VDEC_POST_LOOP_DEBLOCKER:
+ 	case HFI_PROPERTY_PARAM_BUFFER_ALLOC_MODE:
+@@ -1327,13 +1334,6 @@ pkt_session_set_property_6xx(struct hfi_session_set_property_pkt *pkt,
+ 		pkt->shdr.hdr.size += sizeof(u32) + sizeof(*info);
+ 		break;
+ 	}
+-	case HFI_PROPERTY_CONFIG_HEIC_FRAME_QUALITY: {
+-		struct hfi_heic_frame_quality *in = pdata, *cq = prop_data;
+-
+-		cq->frame_quality = in->frame_quality;
+-		pkt->shdr.hdr.size += sizeof(u32) + sizeof(*cq);
+-		break;
+-	}
+ 	case HFI_PROPERTY_PARAM_WORK_ROUTE: {
+ 		struct hfi_video_work_route *in = pdata, *wr = prop_data;
+ 
+diff --git a/drivers/media/platform/qcom/venus/venc.c b/drivers/media/platform/qcom/venus/venc.c
+index a6a58b9..5ee16b9 100644
+--- a/drivers/media/platform/qcom/venus/venc.c
++++ b/drivers/media/platform/qcom/venus/venc.c
+@@ -676,6 +676,12 @@ static int venc_set_properties(struct venus_inst *inst)
+ 	u32 profile, level;
+ 	int ret;
+ 
++	/* The firmware of Venus 4xx knows constant quality for HEVC only */
++	if (IS_V4(inst->core) && ctr->rc_enable &&
++	    ctr->bitrate_mode == V4L2_MPEG_VIDEO_BITRATE_MODE_CQ &&
++	    inst->fmt_cap->pixfmt != V4L2_PIX_FMT_HEVC)
++		return -EINVAL;
++
+ 	ret = venus_helper_set_work_mode(inst);
+ 	if (ret)
+ 		return ret;
+diff --git a/drivers/media/platform/qcom/venus/venc_ctrls.c b/drivers/media/platform/qcom/venus/venc_ctrls.c
+index 4d36c44..f2191d3 100644
+--- a/drivers/media/platform/qcom/venus/venc_ctrls.c
++++ b/drivers/media/platform/qcom/venus/venc_ctrls.c
+@@ -442,7 +442,7 @@ int venc_ctrl_init(struct venus_inst *inst)
+ 
+ 	v4l2_ctrl_new_std_menu(&inst->ctrl_handler, &venc_ctrl_ops,
+ 		V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
+-		V4L2_MPEG_VIDEO_BITRATE_MODE_CBR,
++		V4L2_MPEG_VIDEO_BITRATE_MODE_CQ,
+ 		~((1 << V4L2_MPEG_VIDEO_BITRATE_MODE_VBR) |
+ 		  (1 << V4L2_MPEG_VIDEO_BITRATE_MODE_CBR) |
+ 		  (1 << V4L2_MPEG_VIDEO_BITRATE_MODE_CQ)),
