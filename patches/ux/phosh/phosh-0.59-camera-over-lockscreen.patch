@@ -1,0 +1,251 @@
+Subject: [PATCH] lockscreen: camera above the lock screen, sensor off under the always-on clock
+
+An app from camera-apps with X-Phosh-Locked-Exec in its desktop file opens without unlocking, on a layer above
+the lock screen that stays locked. It gets SIGTERM when the screen goes dark, on a call and on unlock.
+The fingerprint sensor is given back after 20 s of the always-on clock too, not only of a dark screen: ~93 mA
+instead of ~125.
+The power button under that clock wakes the lock screen at once instead of blanking first. Goes on top of phosh-0.59-power-button-gestures.patch.
+---
+diff -ruN a/src/lockscreen.c b/src/lockscreen.c
+--- a/src/lockscreen.c	2026-12-26 10:29:37.118117082 +0000
++++ b/src/lockscreen.c	2026-12-26 10:29:37.128294267 +0000
+@@ -28,6 +28,7 @@
+ 
+ #include "gmobile.h"
+ 
++#include <signal.h>
+ #include <string.h>
+ #include <glib/gi18n.h>
+ #include <math.h>
+@@ -107,6 +108,8 @@
+   GtkWidget          *btn_camera;
+   GtkWidget          *lbl_hint;
+   guint               camera_id;    /* set while unlocking opens the camera */
++  GSubprocess        *camera;       /* shown above us, without unlocking */
++  guint               camera_dark_id;
+ 
+   /* unlock page */
+   GtkWidget          *box_unlock;
+@@ -504,6 +507,7 @@
+   want = priv->require_unlock &&
+     priv->fp_failures < LOCKSCREEN_FP_MAX_FAILURES &&
+     priv->active == NULL &&
++    priv->camera == NULL && /* its shutter button is where the sensor is */
+     hdy_deck_get_visible_child (priv->deck) == priv->box_info &&
+     phosh_lockscreen_get_page (self) != PHOSH_LOCKSCREEN_PAGE_UNLOCK;
+   if (want != priv->fp_verifying)
+@@ -599,7 +603,9 @@
+   if (priv->fp_suspending)
+     return;
+ 
+-  if (phosh_shell_get_blanked (phosh_shell_get_default ())) {
++  /* The always-on clock wakes the phone for a finger on its mark, then the sensor is claimed for it */
++  if (phosh_shell_get_blanked (phosh_shell_get_default ()) ||
++      phosh_shell_get_aod_shown (phosh_shell_get_default ())) {
+     if (priv->fp_claimed && !priv->fp_rest_id)
+       priv->fp_rest_id = g_timeout_add_seconds (LOCKSCREEN_FP_REST_SECONDS, on_fp_rest_timeout, self);
+     return;
+@@ -746,6 +752,92 @@
+ 
+ 
+ static void
++stop_camera (PhoshLockscreen *self)
++{
++  PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
++
++  /* Not killed: it may have a film to finish */
++  if (priv->camera)
++    g_subprocess_send_signal (priv->camera, SIGTERM);
++}
++
++
++static void
++on_camera_exited (GObject *source_object, GAsyncResult *res, gpointer user_data)
++{
++  g_autoptr (PhoshLockscreen) self = PHOSH_LOCKSCREEN (user_data);
++  PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
++
++  g_subprocess_wait_finish (G_SUBPROCESS (source_object), res, NULL);
++  if (priv->camera != G_SUBPROCESS (source_object))
++    return;
++
++  g_clear_object (&priv->camera);
++  fp_update (self);
++}
++
++
++/*
++ * A camera that can be used without unlocking says so in its desktop file. It draws a layer of its
++ * own above the lock screen and only shows what was taken since; we stay locked below. It ends with
++ * the screen, a call or the unlock.
++ */
++static gboolean
++open_locked_camera (PhoshLockscreen *self)
++{
++  PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
++  g_autoptr (GAppInfo) info = phosh_shell_get_camera_app (phosh_shell_get_default ());
++  g_autofree char *exec = NULL;
++  g_auto (GStrv) argv = NULL;
++  g_autoptr (GError) err = NULL;
++
++  if (priv->camera)
++    return TRUE;
++  if (!info || priv->active)
++    return FALSE;
++
++  exec = g_desktop_app_info_get_string (G_DESKTOP_APP_INFO (info), "X-Phosh-Locked-Exec");
++  if (!exec)
++    return FALSE;
++
++  if (g_shell_parse_argv (exec, NULL, &argv, &err))
++    priv->camera = g_subprocess_newv ((const char *const *)argv, G_SUBPROCESS_FLAGS_NONE, &err);
++  if (!priv->camera) {
++    g_warning ("Failed to start %s: %s", exec, err->message);
++    return FALSE;
++  }
++
++  g_subprocess_wait_async (priv->camera, NULL, on_camera_exited, g_object_ref (self));
++  fp_update (self);
++  return TRUE;
++}
++
++
++static void
++on_camera_dark (gpointer user_data)
++{
++  PhoshLockscreen *self = PHOSH_LOCKSCREEN (user_data);
++  PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
++  PhoshShell *shell = phosh_shell_get_default ();
++
++  priv->camera_dark_id = 0;
++  if (phosh_shell_get_blanked (shell) || phosh_shell_get_aod_shown (shell))
++    stop_camera (self);
++}
++
++
++static void
++on_shell_state_changed (PhoshLockscreen *self)
++{
++  PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
++
++  /* Pressing the power button twice for the camera darkens the screen in between: see if it stays */
++  if (priv->camera && !priv->camera_dark_id && phosh_shell_get_blanked (phosh_shell_get_default ()))
++    priv->camera_dark_id = g_timeout_add_once (1000, on_camera_dark, self);
++}
++
++
++static void
+ on_camera_timeout (gpointer user_data)
+ {
+   PhoshLockscreen *self = PHOSH_LOCKSCREEN (user_data);
+@@ -801,6 +893,8 @@
+ 
+   gtk_widget_set_visible (priv->btn_camera, !!camera);
+   g_signal_connect (self, "lockscreen-unlock", G_CALLBACK (on_unlock_open_camera), NULL);
++  g_signal_connect_object (shell, "notify::shell-state", G_CALLBACK (on_shell_state_changed), self,
++                           G_CONNECT_SWAPPED);
+ }
+ 
+ 
+@@ -1064,6 +1158,7 @@
+   g_debug ("New call %s", path);
+   g_signal_emit (self, signals[WAKEUP_OUTPUT], 0);
+ 
++  stop_camera (self);
+   g_free (priv->active);
+   priv->active = g_strdup (path);
+ 
+@@ -1436,6 +1531,9 @@
+   g_clear_object (&priv->notification_settings);
+   g_clear_handle_id (&priv->idle_timer, g_source_remove);
+   g_clear_handle_id (&priv->camera_id, g_source_remove);
++  g_clear_handle_id (&priv->camera_dark_id, g_source_remove);
++  stop_camera (self);
++  g_clear_object (&priv->camera);
+   g_clear_object (&priv->calls_manager);
+   g_clear_pointer (&priv->active, g_free);
+   g_clear_object (&priv->lockscreen_settings);
+@@ -1783,8 +1881,8 @@
+  * phosh_lockscreen_request_camera:
+  * @self: The `PhoshLockscreen`
+  *
+- * Open the camera as soon as the user unlocked. Nothing is shown above the lock screen: the app
+- * would give access to the photos and to the rest of the session.
++ * Open the camera above the lock screen if the app can do that without giving access to the photos
++ * and the rest of the session. Otherwise open it as soon as the user unlocked.
+  */
+ void
+ phosh_lockscreen_request_camera (PhoshLockscreen *self)
+@@ -1795,6 +1893,9 @@
+   g_return_if_fail (PHOSH_IS_LOCKSCREEN (self));
+   priv = phosh_lockscreen_get_instance_private (self);
+ 
++  if (open_locked_camera (self))
++    return;
++
+   g_clear_handle_id (&priv->camera_id, g_source_remove);
+   priv->camera_id = g_timeout_add_seconds_once (LOCKSCREEN_CAMERA_SECONDS, on_camera_timeout, self);
+   g_source_set_name_by_id (priv->camera_id, "[PhoshLockscreen] camera");
+diff -ruN a/src/screen-saver-manager.c b/src/screen-saver-manager.c
+--- a/src/screen-saver-manager.c	2026-12-26 10:29:37.119331166 +0000
++++ b/src/screen-saver-manager.c	2026-12-26 10:29:37.127958322 +0000
+@@ -352,6 +352,13 @@
+   /* Disable long press timer; first, as locking may already dispatch the next press */
+   g_clear_handle_id (&self->long_press_id, g_source_remove);
+ 
++  /* The always-on clock counts as dark, and its user wants the lock screen. Blanking first would also
++   * have gsd-power repeat that, by then over the camera of a second press */
++  if (phosh_shell_get_aod_shown (phosh_shell_get_default ())) {
++    phosh_screen_saver_manager_wakeup_screen (self);
++    return;
++  }
++
+   self->locked_by_press = !phosh_lockscreen_manager_get_locked (self->lockscreen_manager);
+   screen_saver_set_active (self, TRUE, self->lock_enabled);
+ }
+diff -ruN a/src/shell.c b/src/shell.c
+--- a/src/shell.c	2026-12-26 10:29:37.118785906 +0000
++++ b/src/shell.c	2026-12-26 10:29:37.127641547 +0000
+@@ -612,6 +612,7 @@
+ 
+   priv->aod_shown = TRUE;
+   update_top_panel_hidden (PHOSH_SHELL (data));
++  g_object_notify_by_pspec (G_OBJECT (data), props[PROP_SHELL_STATE]);
+ }
+ 
+ 
+@@ -622,6 +623,7 @@
+ 
+   priv->aod_shown = FALSE;
+   update_top_panel_hidden (PHOSH_SHELL (data));
++  g_object_notify_by_pspec (G_OBJECT (data), props[PROP_SHELL_STATE]);
+ }
+ 
+ 
+@@ -2930,6 +2932,15 @@
+   return phosh_shell_get_state (self) & PHOSH_STATE_BLANKED;
+ }
+ 
++/* Whether the always-on display has its clock on the screen: lit, but nobody is using it */
++gboolean
++phosh_shell_get_aod_shown (PhoshShell *self)
++{
++  PhoshShellPrivate *priv = phosh_shell_get_instance_private (self);
++
++  return priv->aod_shown;
++}
++
+ /**
+  * phosh_shell_activate_action:
+  * @self: The #PhoshShell singleton
+diff -ruN a/src/shell-priv.h b/src/shell-priv.h
+--- a/src/shell-priv.h	2026-12-26 10:29:37.119079568 +0000
++++ b/src/shell-priv.h	2026-12-26 10:29:37.127905640 +0000
+@@ -111,6 +111,7 @@
+ gboolean             phosh_shell_get_show_splash (PhoshShell *self);
+ gboolean             phosh_shell_get_docked      (PhoshShell *self);
+ gboolean             phosh_shell_get_blanked     (PhoshShell *self);
++gboolean             phosh_shell_get_aod_shown   (PhoshShell *self);
+ void                 phosh_shell_set_top_panel_hidden (PhoshShell *self, gboolean hidden);
+ gboolean             phosh_shell_activate_action (PhoshShell *self,
+                                                   const char *action,

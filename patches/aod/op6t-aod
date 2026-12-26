@@ -6,8 +6,8 @@ When phosh turns the locked screen off, puts a black overlay with a clock on it 
 screen back on. Any reason to use the phone (power key, double tap, finger on the sensor, call,
 notification) removes the overlay; pocket, lying face down, AOD_OFF and suspend turn the screen off as usual.
 On battery the phone sleeps under the clock: the panel shows it from its own memory (../display/kernel/0067), and
-op6t-sleep wakes the phone for every new minute. The scanner is off then: a finger on its place is known by the touch,
-which wakes the phone too, and the lock screen takes the scanner back for the same finger.
+op6t-sleep wakes the phone for every new minute. The scanner goes off after 20 s of the clock: a finger on its place is
+known by the touch, which wakes the phone too, and the lock screen takes the scanner back for the same finger.
 On a charger, or without that patch, it stays awake instead.
 
 Proximity is not watched all the time: one reading before the clock shows, one a minute, and one
@@ -828,9 +828,9 @@ class Aod:
             x, y = (v * self.scale / 256 for v in struct.unpack_from("<ii", p, 16))
             # a second finger spoils the tap
             self.down = down = (now, x, y, 1000 if self.down else 0)
-            if self.dozing and math.hypot(x - FX, y - FY) <= 100:
+            if math.hypot(x - FX, y - FY) <= 100:
                 GLib.timeout_add(int(REST * 1000), lambda: self.down and self.down[0] == down[0]
-                                 and self.wake_open("finger in sleep") and False)
+                                 and self.wake_open("finger held") and False)
         elif op == 2 and self.down:
             x, y = (v * self.scale / 256 for v in struct.unpack_from("<ii", p, 8))
             t, x0, y0, moved = self.down
