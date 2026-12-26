@@ -1,0 +1,109 @@
+From 76cd1d81a3633ca6b0e7bffb8a35721e7feab7eb Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 23:04:14 +0000
+Subject: [PATCH 47/49] White balance: judged five times a second from a fifth
+ of the rows, no big coloured thing takes the room with it, no steps of colour
+
+---
+ src/camera-private.h |  1 +
+ src/camera.c         | 21 ++++++++++++++++++---
+ tools/test-light.c   | 19 +++++++++++++++++--
+ 3 files changed, 36 insertions(+), 5 deletions(-)
+
+diff --git a/src/camera-private.h b/src/camera-private.h
+index 678e436..1b8a9be 100644
+--- a/src/camera-private.h
++++ b/src/camera-private.h
+@@ -81,6 +81,7 @@ struct _PppCamera {
+ 	int which, stuck; /* orders the lens did not take */ gint64 phased; /* the last use of a phase grid */ float goal, gvar; /* where the lens should be by all grids so far, and how sure: steps, steps squared; 0: not known */ int odd; float oddat; float cgain; int vain; /* searches by sharpness that found nothing */ PppFocus fstate; int fpos, fwait, fiter, foff; gint64 fstart; int ffrom, fmoves; PppFocus flast; float slope, plast; int poslast; int sweep; float swept[8], ftrack; int climb, cdir, cbpos, clow; float cref, cbest, cside, cprev; gint64 cswept; float pd, pdconf;
+ 	Shot *want;                                   /* tripod burst being collected */ int wskip; float saved_us, saved_gain;
+ 	int vb; float rowstep; /* how far the picture went down since the last, sensor px */ int hz; gboolean pulsing; /* the mains' pulses that exposures are made of, 120 or (0 too) 100 a second; bright lamps were seen to pulse */ struct { float p[800], us; int n, seen; gint64 t; double re[2], im[2], den[2], pow[2]; } lamp; /* see lamps() */
++	float hue[TILES][3], hue0[TILES][2], white0[2]; int whiten; /* colours of the parts of the picture, now and when the light was judged last, and what it was judged to be; judgements still to follow */
+ 	float tile[TILES], track, rgoal, bgoal;       /* parts of the last picture, its brightness as the exposure moves it; where the white balance is going */ float hpath[3], hmap[6]; float crop; /* part of the picture a steadied film shows, 0: all */ gboolean rolling; /* a film from RAW is being recorded */ /* path at the picture in the history */
+ 	float fcol[1024], frow[768]; guint16 prow[192], pcol[256]; gboolean pvalid; float speed; int calm; float tmax; float px, py, sx, sy, step; /* path of the picture and its smoothed copy, sensor px */   /* hand movement, sensor px per ms */
+ 	double fps; gint64 last; int rot;            /* quarter turns of the picture: 1 portrait, 0 and 2 landscape */ double zoom, ev;
+diff --git a/src/camera.c b/src/camera.c
+index 3688f74..3331d3e 100644
+--- a/src/camera.c
++++ b/src/camera.c
+@@ -323,7 +323,8 @@ static void meter(PppCamera *c, Buf *b)
+ {
+ 	float tile[TILES][2] = { { 0 } };
+ 	int hist[256] = { 0 }, other[2][256] = { { 0 } }, n = 0; double roi = 0; int rn = 0; guint8 row[4672 * 2]; int rx = c->roix * c->w, ry = c->roiy * c->h;
+-	for (int y = 48; y < c->h - 48; y += 48) { if (b->raw && !b->whole) unpack_rows(c, b, y, y + 2); memcpy(row, b->map + (size_t) y * c->stride, c->w * 2); for (int x = 49; x < c->w - 48; x += 16) { int v = row[2 * x]; hist[v]++; n++; { float *s = tile[y * 12 / c->h * 16 + x * 16 / c->w]; s[0] += v - c->m->eng->black; s[1]++; } other[0][row[2 * (x - 1)]]++; if (y + 1 < c->h) other[1][b->map[(size_t) (y + 1) * c->stride + 2 * x]]++; if (ABS(x - rx) < c->w / 10 && ABS(y - ry) < c->h / 10) { roi += v; rn++; } } }
++	for (int y = 48; y < c->h - 48; y += 48) { if (b->raw && !b->whole) unpack_rows(c, b, y, y + 2); memcpy(row, b->map + (size_t) y * c->stride, c->w * 2); for (int x = 49; x < c->w - 48; x += 16) { int v = row[2 * x]; hist[v]++; n++; { float *s = tile[y * 12 / c->h * 16 + x * 16 / c->w]; s[0] += v - c->m->eng->black; s[1]++; const int red = row[2 * (x - 1)], blue = b->map[(size_t) (y + 1) * c->stride + 2 * x]; other[0][red]++; other[1][blue]++; if (v < 240) { float *u = c->hue[y * 12 / c->h * 16 + x * 16 / c->w]; u[0] += red - c->m->eng->black; u[1] += v - c->m->eng->black; u[2] += blue - c->m->eng->black; } } if (ABS(x - rx) < c->w / 10 && ABS(y - ry) < c->h / 10) { roi += v; rn++; } } }
++	for (int i = 0; i < TILES; i++) for (int k = 0; k < 3; k++) c->hue[i][k] *= .8f; /* the last five pictures */
+ 	int a = 0, q = 255, w = 255; while (q > c->m->eng->black + 2 && (a += hist[q]) < n / 100) q--; a = 0; while (w > c->m->eng->black + 2 && (a += hist[w]) < n * 3 / 100) w--;
+ 	/* Exposure and gain reach the sensor in different frames, lamps pulse: show every
+ 	 * frame at a slowly moving common brightness instead of its own. */
+@@ -350,6 +351,17 @@ static void meter(PppCamera *c, Buf *b)
+ 	if (fabsf(us / c->tus - 1) > .05f || fabsf(gain / c->tgain - 1) > .05f) ppp_expose(c, us, gain);
+ }
+ 
++/* Another lamp changes the colour of every part of the picture, a big coloured thing that comes in only of those it covers. While a fifth
++ * of the parts have kept the colours they had when the white balance was set, the light is the same whatever the estimate says now: it is
++ * then followed over ten seconds, in case it was the first one that was wrong. The thing gone and the view the old one: so is the balance. */
++static void hues(const PppCamera *c, float o[TILES][2]) { for (int i = 0; i < TILES; i++) { const float *h = c->hue[i]; const gboolean ok = h[1] > 200 && h[0] > 20 && h[2] > 20; o[i][0] = ok ? logf(h[0] / h[1]) : 99; o[i][1] = ok ? logf(h[2] / h[1]) : 99; } }
++static float same_light(const PppCamera *c) /* the share of the parts that say so */
++{
++	float h[TILES][2]; int kept = 0, all = 0; hues(c, h); for (int i = 0; i < TILES; i++) if (h[i][0] < 9 && c->hue0[i][0] < 9) { all++; kept += fabsf(h[i][0] - c->hue0[i][0]) < .06f && fabsf(h[i][1] - c->hue0[i][1]) < .06f; }
++	return all > TILES / 8 ? (float) kept / all : 0;
++}
++/* the rows estimate_light looks at: a fifth of a film's picture */
++static void light_rows(PppCamera *c, Buf *b) { for (int cy = 1; cy < 48; cy++) for (int j = 0; j < 16; j += 4) { const int y = c->m->oy + (cy * (c->m->eng->h / 49) & ~1) + 2 + j; unpack_rows(c, b, y, y + 2); } }
+ /* Which mains the lamps hang on. They light the rows of a picture in stripes 100 or 120 times a second. The change of the rows from one
+  * picture to the next, moved along with the camera, holds no scene, only stripes; at the right frequency those of a second all agree in
+  * phase by the clock, and nothing else does. Whole pulses hide the stripes of their own mains, never those of the other: what is seen then
+@@ -810,8 +822,11 @@ static gpointer run(gpointer p)
+ 		/* 4K at 60 a second leaves the GPU 2 ms a picture: the viewfinder shows 15 meanwhile */
+ 		if (!(c->rolling && c->film->fps > 30 && c->film->h > 1080) || c->seq - (guint) c->shown >= 4) g_atomic_int_set(&c->shown, c->seq); if (c->film && (c->film->slow == 1 || ppp_film_store(c, q->raw, t))) ppp_film_push(c, b.index, t, c->view.mean, FALSE);
+ 		g_mutex_unlock(&c->lock); if (c->isp) ppp_isp_follow(c, &c->view); g_mutex_lock(&c->lock); cells_probe(c, q); focus(c, q);
+-		if (c->seq % (c->seq < 40 ? 8 : 24) == 1 && c->us > 200) { /* not from frames without light */ float rg, bg; c->m->eng->scene(q->gain, c->tev); g_mutex_unlock(&c->lock); if (q->raw && !q->whole) unpack(c, q); c->m->eng->estimate_light(q->map + (size_t) c->m->oy * c->stride + c->m->ox * 2, c->stride, PPP_LIVE, &rg, &bg); g_mutex_lock(&c->lock); float a = c->seq < 20 ? 1 : fabsf(rg - c->rgoal) + fabsf(bg - c->bgoal) > .08f ? .6f : .25f; /* another lamp */ c->rgoal += a * (rg - c->rgoal); c->bgoal += a * (bg - c->bgoal); }
+-		if (c->rgoal > 0) { const float a = c->seq < 40 ? 1 : .08f; /* no steps of colour */ c->rg += a * (c->rgoal - c->rg); c->bg += a * (c->bgoal - c->bg); }
++		if (c->seq % (c->seq < 40 ? 8 : 6) == 1 && c->us > 200) { /* not from frames without light */
++			float rg, bg; c->m->eng->scene(q->gain, c->tev); g_mutex_unlock(&c->lock); if (q->raw && !q->whole) light_rows(c, q); c->m->eng->estimate_light(q->map + (size_t) c->m->oy * c->stride + c->m->ox * 2, c->stride, PPP_LIVE, &rg, &bg); g_mutex_lock(&c->lock);
++			const float same = same_light(c); if (same < .2f || c->seq < 40) c->whiten = 5; const gboolean judge = c->whiten > 0, back = !judge && same > .8f; const float a = c->seq < 20 ? 1 : judge ? .6f : back ? .3f : .02f; if (back) { rg = c->white0[0]; bg = c->white0[1]; }
++			c->rgoal += a * (rg - c->rgoal); c->bgoal += a * (bg - c->bgoal); if (judge) { c->whiten--; hues(c, c->hue0); c->white0[0] = c->rgoal; c->white0[1] = c->bgoal; } }
++		if (c->rgoal > 0) { const float r = c->rgoal - c->rg, g = c->bgoal - c->bg, a = c->seq < 40 ? 1 : MIN(.08f, .02f / MAX(hypotf(r, g), 1e-4f)); /* no steps of colour */ c->rg += a * r; c->bg += a * g; }
+ 		c->held[c->nheld++] = b.index;
+ 		while (c->nheld > 2 && (c->nheld > (!c->film ? HOLD : c->film->slow > 1 ? 3 : c->nb - 6) || c->nheld + c->nfrozen > c->nb - 5)) { queue(c, c->held[0]); memmove(c->held, c->held + 1, --c->nheld * sizeof *c->held); }
+ 		g_mutex_unlock(&c->lock);
+diff --git a/tools/test-light.c b/tools/test-light.c
+index 781f045..aa2c4ec 100644
+--- a/tools/test-light.c
++++ b/tools/test-light.c
+@@ -1,4 +1,4 @@
+-/* Exposure, lamps and white balance of films against a made-up scene, through the real run(): test-light [lamps|ae|tap [part of a name]], LOG=1 for every picture. The driver, the clock
++/* Exposure, lamps and white balance of films against a made-up scene, through the real run(): test-light [lamps|ae|tap|white [part of a name]], LOG=1 for every picture. The driver, the clock
+  * and the encoder are played here: the scene comes as the packed RAW10 of the IMX519 with its noise and shading, row by row under pulsing
+  * lamps, and exposure reaches it two pictures after it was asked for. Limits are checked, the numbers printed.
+  * From the root:
+@@ -137,9 +137,24 @@ static void tap_tests(void)
+ 	for (int i = 0; i < 5; i++) { value = (float[]) { .02, .06, .3, 2, 6 }[i]; sway = 1; covered = 0; for (int k = 0; k < 2; k++) { if (k) prepare = tap; char n[60]; sprintf(n, "thing of %.2f%s", value, k ? ", chosen" : ""); play(n, thing, 40000, 0, 5, 1); if (nlog) printf("%-34s shown at %.3f of white\n", n, value * exp2(mean_seen(4, 5))); } }
+ 	value = .2; for (covered = 1; covered < 3; covered++) { prepare = tap; play(covered == 1 ? "a dark hand before the chosen" : "a white hand before the chosen", thing, 40000, 0, 8, 1); if (nlog) printf("%-34s before %+.2f, behind it %+.2f, after %+.2f EV; state %d\n", T.name, mean_seen(3, 4), mean_seen(4.7, 5.4), mean_seen(7, 8), cam->prey.state); report(4); }
+ }
++/* ---- white balance ---- */
++enum { LAMP, D50, D75 }; static const float LIGHT[3][2] = { { .847f, .309f }, { .550f, .507f }, { .451f, .646f } }; static int from_, to_; static float cover, paint[3]; static gboolean fades, leaves, walks;
++static void lit(double t, At *a) { hand(t, a); if (walks && t > 3) a->dx += 900 * MIN(t - 3, 2); const float k = t < 3 ? 0 : fades ? MIN((t - 3) / 4, 1) : 1; a->rg = LIGHT[from_][0] * powf(LIGHT[to_][0] / LIGHT[from_][0], k); a->bg = LIGHT[from_][1] * powf(LIGHT[to_][1] / LIGHT[from_][1], k); if (cover > 0 && (leaves ? t < 3 : t > 3 && t < 9)) { a->sheet = 1; a->sr = paint[0]; a->sg = paint[1]; a->sb = paint[2]; a->sx0 = 0; a->sx1 = cover; a->sy0 = 0; a->sy1 = 1; } }
++static void show_white(void)
++{
++	if (!nlog) return; double most = 0, off = 0, end = 0, settled = 0; static double d[20000]; int m = 0; float a[3], b[3];
++	for (int i = 0; i < nlog; i++) { lab(&log_[i], b); if (log_[i].t > 2) { Row z = log_[i]; z.rg = log_[i - 1].rg; z.bg = log_[i - 1].bg; lab(&z, a); d[m] = de(a, b); /* by the same light: what the balance does */ most = MAX(most, d[m]); m++; } Row z = log_[i]; z.rg = z.trg; z.bg = z.tbg; float w[3]; lab(&z, w); const double e = de(b, w); if (log_[i].t > 3.1) { off = MAX(off, e); if (e > 2) settled = log_[i].t; end = e; } }
++	qsort(d, m, 8, cmp_); printf("%-34s dE00 between pictures: p95 %.2f most %.2f; from the right white: most %4.1f, over 2 until %.1f s, at the end %.1f; %.2f ms\n", T.name, d[(int) (.95 * (m - 1))], most, off, settled, end, cpu / ncpu); check(most < 2, "steps of colour"); if (cover > 0 && !leaves) check(off < 12, "a coloured thing took the room with it");
++}
++static void white_tests(void)
++{
++	static const struct { const char *n; int from, to; float cover, r, g, b; gboolean fades, leaves; int kind; gboolean walks; } k[] = { { "lamp", LAMP, LAMP }, { "daylight", D50, D50 }, { "lamp -> daylight", LAMP, D75 }, { "daylight -> lamp", D75, LAMP }, { "lamp -> daylight, slowly", LAMP, D75, .fades = 1 }, { "to another room", LAMP, D75, .walks = 1 },
++		{ "orange sheet, a third", D50, D50, .35, .6, .3, .1 }, { "orange sheet, two thirds", D50, D50, .65, .6, .3, .1 }, { "brown sheet, two thirds", D50, D50, .65, .45, .3, .19 }, { "blue sheet, two thirds", D50, D50, .65, .2, .3, .45 }, { "blue sheet by lamp", LAMP, LAMP, .65, .2, .3, .45 }, { "brown sheet goes away", D50, D50, .65, .45, .3, .19, 0, 1 }, { "brown sheet 4K", D50, D50, .65, .45, .3, .19, 0, 0, 2 } };
++	for (int i = 0; i < (int) G_N_ELEMENTS(k); i++) { from_ = k[i].from; to_ = k[i].to; cover = k[i].cover; paint[0] = k[i].r; paint[1] = k[i].g; paint[2] = k[i].b; fades = k[i].fades; leaves = k[i].leaves; walks = k[i].walks; sway = 1; play(k[i].n, lit, 60000, k[i].kind, 11, 1); show_white(); }
++}
+ int main(int n, char **v)
+ {
+ 	setvbuf(stdout, NULL, _IOLBF, 0);
+ 	g_setenv("G_MESSAGES_DEBUG", "", TRUE); const char *a = n > 1 ? v[1] : ""; only = n > 2 ? v[2] : NULL;
+-	if (!*a || !strcmp(a, "lamps")) flicker_tests(); if (!*a || !strcmp(a, "ae")) ae_tests(); if (!*a || !strcmp(a, "tap")) tap_tests(); puts(bad ? "BAD" : "ok"); return bad > 0;
++	if (!*a || !strcmp(a, "lamps")) flicker_tests(); if (!*a || !strcmp(a, "ae")) ae_tests(); if (!*a || !strcmp(a, "tap")) tap_tests(); if (!*a || !strcmp(a, "white")) white_tests(); puts(bad ? "BAD" : "ok"); return bad > 0;
+ }
+-- 
+2.50.1
+

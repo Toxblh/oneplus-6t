@@ -1,0 +1,218 @@
+From 73a3499a84015a0ea51e7be949ea00c5f25ace76 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 23:04:14 +0000
+Subject: [PATCH 45/49] Films: the brightness goes to a new light one way,
+ without swinging back; a chosen thing is shown neither dark nor washed out, a
+ hand before it changes nothing; test-light plays the sensor
+
+---
+ src/camera.c       |  21 ++++---
+ tools/test-light.c | 141 +++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 154 insertions(+), 8 deletions(-)
+ create mode 100644 tools/test-light.c
+
+diff --git a/src/camera.c b/src/camera.c
+index f56f105..8f8adc3 100644
+--- a/src/camera.c
++++ b/src/camera.c
+@@ -302,18 +302,18 @@ smear:	/* keep the smear near two pixels; lengthen only after half a second of c
+ /* Exposure, gain and lamps change every part of the picture by the same factor, a thing that comes in changes only its own part. The
+  * middle one of the parts' changes follows the first and not the second; the plain mean darkened everything around a sheet of paper. */
+ static int by_size(const void *a, const void *b) { const float x = *(const float *) a, y = *(const float *) b; return (x > y) - (x < y); }
+-static float exposure_track(PppCamera *c, float tile[TILES][2], float mean)
++static float exposure_track(PppCamera *c, float tile[TILES][2], float mean, gboolean back_to_it)
+ {
+ 	float r[TILES]; int n = 0; for (int i = 0; i < TILES; i++) { const float v = tile[i][1] ? tile[i][0] / tile[i][1] : 0, was = c->tile[i]; c->tile[i] = v; if (v > 1 && was > 1 && v < 200 && was < 200) r[n++] = v / was; }
+ 	if (c->track <= 0 || n < TILES / 5) return c->track = mean;
+-	qsort(r, n, sizeof *r, by_size); c->track *= r[n / 2]; return c->track += .04f * (mean - c->track);
++	qsort(r, n, sizeof *r, by_size); c->track *= r[n / 2]; if (!back_to_it) return c->track; const float back = 1 + .04f * (mean / c->track - 1); c->level *= back; /* no change of the light, so none for the eye */ return c->track *= back;
+ }
+ /* the brightness alone, for the pictures of fast films that nothing else looks at: under lamps each has its own */
+ static float glance(PppCamera *c, Buf *b)
+ {
+ 	const int k = c->m->eng->black; float tile[TILES][2] = { { 0 } }; double sum = 0; int n = 0;
+ 	for (int y = 48; y < c->h - 48; y += 48) { if (b->raw) unpack_rows(c, b, y, y + 1); const guint8 *row = b->map + (size_t) y * c->stride; for (int x = 49; x < c->w - 48; x += 16) { const int v = row[2 * x]; float *s = tile[y * 12 / c->h * 16 + x * 16 / c->w]; s[0] += v - k; s[1]++; if (v > k && v < 250) { sum += v - k; n++; } } }
+-	return exposure_track(c, tile, n ? MAX(sum / n, .3) : 1);
++	return exposure_track(c, tile, n ? MAX(sum / n, .3) : 1, FALSE); /* the view's level is older than this */
+ }
+ static void meter(PppCamera *c, Buf *b)
+ {
+@@ -323,10 +323,15 @@ static void meter(PppCamera *c, Buf *b)
+ 	int a = 0, q = 255, w = 255; while (q > c->m->eng->black + 2 && (a += hist[q]) < n / 100) q--; a = 0; while (w > c->m->eng->black + 2 && (a += hist[w]) < n * 3 / 100) w--;
+ 	/* Exposure and gain reach the sensor in different frames, lamps pulse: show every
+ 	 * frame at a slowly moving common brightness instead of its own. */
+-	double sum = 0; int cnt = 0; for (int i = c->m->eng->black + 1; i < 250; i++) { sum += (i - c->m->eng->black) * hist[i]; cnt += hist[i]; } b->mean = cnt ? MAX(sum / cnt, .3) : 1; b->mean = exposure_track(c, tile, b->mean);
+-	if (c->level <= 0) { c->level = b->mean; c->white = (w - c->m->eng->black) / 239.f; } c->level += (c->settle ? .04f : .12f) * (b->mean - c->level);
+-	if (!c->settle) c->white += .12f * ((w - c->m->eng->black) / 239.f * c->level / b->mean - c->white);
+-	if (c->settle || (c->want && (c->want->n || c->want->fixed)) || (c->locked && g_get_monotonic_time() > c->lock_at) || (c->tapped && c->prey.state == TRACK_HIDDEN)) return; /* nor by a hand in front of the thing */
++	double sum = 0; int cnt = 0; for (int i = c->m->eng->black + 1; i < 250; i++) { sum += (i - c->m->eng->black) * hist[i]; cnt += hist[i]; } b->mean = cnt ? MAX(sum / cnt, .3) : 1; b->mean = exposure_track(c, tile, b->mean, TRUE);
++	/* `level` only keeps the common brightness near this picture's: white goes with it, or the screen would swing past the new light and come
++	 * back. What the eye sees is white against level: to that the clip point is led, on film no faster than 3 stops a second when the
++	 * lights must come down and 1.2 when the shadows may come up. A hand before the chosen thing and a lock leave it alone. */
++	if (c->level <= 0) { c->level = b->mean; c->white = (w - c->m->eng->black) / 239.f; } { const float was = c->level; c->level = MAX(was + .12f * (b->mean - was), .4f * b->mean); c->white *= c->level / was; }
++	const gboolean kept = (c->locked && g_get_monotonic_time() > c->lock_at) || (c->tapped && c->prey.state == TRACK_HIDDEN);
++	float top = (w - c->m->eng->black) / 239.f; if (c->film && c->tapped && rn) { const float m = MAX(roi / rn - c->m->eng->black, .3f) / 239; top *= CLAMP(m / top / CLAMP(m / top, .2f, .55f), .4f, 2.5f); } /* the chosen thing is shown neither dark nor washed out */
++	if (!kept) { const float to = .12f * log2f(MAX(top * c->level / b->mean, 1e-4f) / MAX(c->white, 1e-4f)); c->white *= exp2f(c->rolling ? CLAMP(to, w >= 250 && !c->tapped ? 0 : -.04f, .1f) : to); }
++	if (kept || c->settle || (c->want && (c->want->n || c->want->fixed))) return;
+ 	/* a red or blue thing must not clip either */
+ 	for (int k = 0; k < 2; k++) { int z = 255; a = 0; while (z > q && (a += other[k][z]) < n / 100) z--; q = MAX(q, z); }
+ 	float f = q >= 250 ? .45f : .66f * 239 / MAX(q - c->m->eng->black, 1.5f);
+@@ -335,7 +340,7 @@ static void meter(PppCamera *c, Buf *b)
+ 	{ int z = 255; a = 0; while (z > q && (a += hist[z] + other[0][z] + other[1][z]) < n * 3 / 1000) z--; float top = z >= 250 ? .8f : .97f * 239 / MAX(z - c->m->eng->black, 1.5f), least = .22f * 239 / MAX(q - c->m->eng->black, 1.5f); f = MIN(f, MAX(top, least)); }
+ 	if (c->tapped && rn) { float m = MAX(roi / rn - c->m->eng->black, .5f), g = .36f * 239 / m; f = CLAMP(g, f * .4f, f * 2.5f); }
+ 	/* the total stays while brightness is right, but its split follows the hand */
+-	if (f > .88f && f < 1.14f) f = 1; if (c->rolling) f = CLAMP(f, .87f, 1.15f); /* on film the light changes without a jump */
++	if (f > .88f && f < 1.14f) f = 1; if (c->rolling) f = CLAMP(f, q >= 250 ? .7f : .87f, 1.15f); /* on film the light changes without a jump */
+ 	float us, gain, ev = CLAMP(c->tus * c->tgain * CLAMP(f, .2f, 6.f), 40.f, 960000.f); c->tev = ev; ppp_program(c, ev, c->tmax, &us, &gain);
+ 	if (fabsf(us / c->tus - 1) > .05f || fabsf(gain / c->tgain - 1) > .05f) ppp_expose(c, us, gain);
+ }
+diff --git a/tools/test-light.c b/tools/test-light.c
+new file mode 100644
+index 0000000..3db2d21
+--- /dev/null
++++ b/tools/test-light.c
+@@ -0,0 +1,141 @@
++/* Exposure, lamps and white balance of films against a made-up scene, through the real run(): test-light [lamps|ae|tap [part of a name]], LOG=1 for every picture. The driver, the clock
++ * and the encoder are played here: the scene comes as the packed RAW10 of the IMX519 with its noise and shading, row by row under pulsing
++ * lamps, and exposure reaches it two pictures after it was asked for. Limits are checked, the numbers printed.
++ * From the root:
++ * P="gio-2.0 epoxy libjpeg gstreamer-app-1.0 gstreamer-video-1.0"; gcc -O2 -w -std=gnu11 tools/test-light.c $(ls src/[a-z]*.c | grep -v camera.c) $(pkg-config --cflags --libs $P) -lm -lpthread -o /tmp/test-light */
++#include "../src/camera-private.h"
++#include <time.h>
++typedef struct { float dx, dy; /* the camera, sensor px */ float light, rg, bg; /* 1: white paper gives full scale at `need` us */ int sheet; float sr, sg, sb, sx0, sy0, sx1, sy1; /* a thing before it all, parts of the picture */ float lamp; /* depth of the pulses */ float hz; float tx, ty; int thing, hand; float tv; } At;
++static struct { const char *name; void (*at)(double t, At *a); float need; const Film *film; double secs, roll; int seed; } T;
++static gint64 now = 1000000; static double next_t, frame_s = 1 / 30.; static PppCamera *cam; static int nframe, vbl = 100, want_vbl = 100; static struct { int lines, code, dig, vb; } asked[4]; static int order[NBUF], nq;
++typedef struct { double t; float us, gain, k, seen, rg, bg, trg, tbg, band, dt, speed; int between, hz; } Row; static Row log_[20000]; static int nlog; static double cpu; static int ncpu;
++static float world[1024][1024][3], shade[3][660][1170]; static float gauss[65536];
++static double rnd(void) { return rand() / (RAND_MAX + 1.); }
++static void make_world(void)
++{
++	srand(5); for (int y = 0; y < 1024; y++) for (int x = 0; x < 1024; x++) for (int k = 0; k < 3; k++) world[y][x][k] = .35f;
++	for (int n = 0; n < 1400; n++) { const int w = 15 + rnd() * 110, h = 15 + rnd() * 110, x0 = rnd() * 1024, y0 = rnd() * 1024; const float l = .04f * powf(20, rnd()); float c[3] = { 1 + .06f * (rnd() - .5f), 1, 1 + .06f * (rnd() - .5f) }; if (rnd() < .3) { c[0] = .4f + 1.2f * rnd(); c[2] = .4f + 1.2f * rnd(); } for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) for (int k = 0; k < 3; k++) world[(y0 + y) & 1023][(x0 + x) & 1023][k] = l * c[k]; }
++	for (int y = 0; y < 1024; y++) for (int x = 0; x < 1024; x++) { const float f = 1 + .12f * (rnd() - .5f) + .08f * sinf(x / 3.f) * cosf(y / 4.f); for (int k = 0; k < 3; k++) world[y][x][k] *= f; }
++	for (int i = 0; i < 65536; i++) gauss[i] = sqrt(-2 * log(1 - rnd())) * cos(2 * G_PI * rnd());
++}
++/* mean of 1 + depth cos over an exposure of us around t */
++static double pulse(const At *a, double t, double us) { if (a->hz <= 0) return 1; double s = 0; for (int h = 1; h <= 2; h++) { const double x = G_PI * h * a->hz * us * 1e-6; s += (h == 1 ? 1 : .25) * sin(x) / x * cos(2 * G_PI * h * a->hz * t); } return 1 + a->lamp * s; }
++static float band_now, bandrms;
++static void render(PppCamera *c, guint8 *raw, double t0, float us, float gain)
++{
++	const PppEngine *e = c->m->eng; At a = { 0, 0, 1, .7f, .4f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }; float over[4]; e->black_sites(gain, over); T.at(t0, &a); const int W4 = c->rw / 4, H4 = c->rh / 4; static guint rs = 1; const float full = 4 * 239 * us * gain / T.need * a.light, nf = 16 * NOISE_FLOOR(c, gain), na = 4 * e->noise * gain; double b0 = 0, bb = 0;
++	for (int j = 0; j < H4; j++) {
++		const double p = pulse(&a, t0 + 4 * j * c->line_us * 1e-6 - us * .5e-6, us); b0 += p; bb += p * p; guint8 *q[4]; for (int k = 0; k < 4; k++) q[k] = raw + (size_t) (4 * j + k) * c->rstride;
++		const float wy = j + a.dy / 4 + 300; const int y = floorf(wy); const float fy = wy - y;
++		for (int i = 0; i < W4; i++) {
++			const float wx = i + a.dx / 4 + 300; const int x = floorf(wx); const float fx = wx - x, u = (float) i / W4, v = (float) j / H4; float r[3];
++			for (int k = 0; k < 3; k++) r[k] = (1 - fy) * ((1 - fx) * world[y & 1023][x & 1023][k] + fx * world[y & 1023][(x + 1) & 1023][k]) + fy * ((1 - fx) * world[(y + 1) & 1023][x & 1023][k] + fx * world[(y + 1) & 1023][(x + 1) & 1023][k]);
++			if (a.thing && fabsf(u - a.tx) < .13f && fabsf(v - a.ty) < .14f) { const int gx = (int) ((u - a.tx) * 160 + 40), gy = (int) ((v - a.ty) * 120 + 40); for (int k = 0; k < 3; k++) r[k] = a.tv * (.6f + .8f * (((gx * 7 + gy * 13 + gx * gy) % 11) / 11.f)); }
++			if (a.sheet && u >= a.sx0 && u < a.sx1 && v >= a.sy0 && v < a.sy1) { r[0] = a.sr; r[1] = a.sg; r[2] = a.sb; }
++			r[0] *= a.rg; r[2] *= a.bg; float dn[3], sd[3]; for (int k = 0; k < 3; k++) { dn[k] = full * p * r[k] / shade[k][j][i]; sd[k] = sqrtf(nf + na * dn[k]); }
++			for (int m = 0; m < 4; m++) { guint8 *z = q[m] + 5 * i; unsigned lo = 0; for (int n = 0; n < 4; n++) { const int k = (m & 1) + (n & 1); rs = rs * 1664525 + 1013904223; int d = e->black10 + over[(m & 1) * 2 + (n & 1)] + dn[k] + sd[k] * gauss[rs >> 16] + .5f; d = d < 0 ? 0 : d > 1023 ? 1023 : d; z[n] = d >> 2; lo |= (d & 3) << 2 * n; } z[4] = lo; }
++		}
++	}
++	b0 /= H4; band_now = b0; bandrms = sqrt(MAX(bb / H4 - b0 * b0, 0)) / b0;
++}
++static struct { float us, gain, mean, band; gint64 t; At a; } shot[NBUF];
++static struct timespec c0; static void (*prepare)(PppCamera *c); /* done a second after the start */
++static int sim_poll(struct pollfd *f, int n, int ms)
++{
++	struct timespec z; clock_gettime(CLOCK_MONOTONIC, &z); if (c0.tv_sec) { cpu += (z.tv_sec - c0.tv_sec) * 1e3 + (z.tv_nsec - c0.tv_nsec) / 1e6; ncpu++; }
++	if (next_t > T.secs) { g_atomic_int_set(&cam->quit, 1); return 0; }
++	if (prepare && next_t > 1) { prepare(cam); prepare = NULL; } cam->rolling = next_t >= T.roll; g_assert(nq > 0); const int i = order[0]; const typeof(asked[0]) s = asked[2]; PppCamera *c = cam;
++	const float us = s.lines * c->line_us, g = 1024.f / (1024 - s.code) * s.dig / 256; render(c, c->b[i].raw, next_t, us, g); shot[i].us = us; shot[i].gain = g; shot[i].mean = band_now; shot[i].band = bandrms; shot[i].a = (At) { 0, 0, 1, .7f, .4f }; T.at(next_t, &shot[i].a);
++	const double T1 = (c->rh + s.vb) * c->line_us * 1e-6; shot[i].t = 1000000 + (next_t + c->rh * c->line_us * 1e-6) * 1e6; now = shot[i].t + 500; frame_s = T1; next_t += T1; for (int k = 2; k > 0; k--) asked[k] = asked[k - 1]; nframe++;
++	clock_gettime(CLOCK_MONOTONIC, &c0); return 1;
++}
++static int sim_ioctl(int fd, unsigned long op, void *arg)
++{
++	if (op == VIDIOC_DQBUF) { struct v4l2_buffer *b = arg; b->index = order[0]; b->flags = 0; b->sequence = nframe; b->timestamp.tv_sec = shot[order[0]].t / 1000000; b->timestamp.tv_usec = shot[order[0]].t % 1000000; memmove(order, order + 1, --nq * sizeof *order); return 0; }
++	if (op == VIDIOC_QBUF) { order[nq++] = ((struct v4l2_buffer *) arg)->index; return 0; }
++	if (op == VIDIOC_S_CTRL) { struct v4l2_control *k = arg; if (k->id == V4L2_CID_VBLANK) asked[0].vb = k->value; return 0; }
++	if (op == VIDIOC_S_EXT_CTRLS) { struct v4l2_ext_control *x = ((struct v4l2_ext_controls *) arg)->controls; asked[0].lines = x[0].value; asked[0].code = x[1].value; asked[0].dig = x[2].value; return 0; }
++	errno = ENOTTY; return -1;
++}
++static gint64 sim_now(void) { return now; }
++static int sim_gettime(int id, struct timespec *t) { t->tv_sec = now / 1000000; t->tv_nsec = now % 1000000 * 1000; return 0; }
++static void sim_push(PppCamera *c, int id, gint64 t, float mean, gboolean between)
++{
++	const View *v = &c->view; if (!v->ok || nlog >= 20000) return; float k = 1 / MAX(v->white, .015f); if (mean > 0) k *= CLAMP(v->level / mean, .4f, 2.5f); Row *r = &log_[nlog++];
++	*r = (Row) { (t - 1000000) / 1e6, shot[id].us, shot[id].gain, k, log2f(k * shot[id].us * shot[id].gain * shot[id].mean / T.need * shot[id].a.light), v->rg, v->bg, shot[id].a.rg, shot[id].a.bg, shot[id].band, 0, c->speed, between };
++}
++#define poll sim_poll
++#define ioctl sim_ioctl
++#define clock_gettime sim_gettime
++#define g_get_monotonic_time sim_now
++#define ppp_film_push sim_push
++#include "../src/camera.c"
++#undef poll
++#undef ioctl
++#undef clock_gettime
++#undef g_get_monotonic_time
++#undef ppp_film_push
++static const char *only;
++static void play(const char *name, void (*at)(double, At *), float need, int kind, double secs, double roll)
++{
++	nlog = 0; if (only && !strstr(name, only)) return; T.name = name; T.at = at; T.need = need; T.film = &FILMS[kind]; T.secs = secs; T.roll = roll; now = 1000000; next_t = 0; nframe = nlog = nq = 0; cpu = ncpu = 0; memset(&c0, 0, sizeof c0); if (world[0][0][0] == 0) make_world();
++	PppCamera *c = cam = g_new0(PppCamera, 1); static Film f; f = FILMS[kind]; c->film = &f; c->m = &f.m; c->vfd = c->sfd = c->lfd = c->pfd = c->ifd = c->phfd = -1; g_mutex_init(&c->lock); g_mutex_init(&c->vlock); c->steadiness = 1; c->rg = .78f; c->bg = .4f; c->white = .5f; c->roix = c->roiy = .5f; c->rot = 1; c->zoom = 1; c->bin = 1; c->amax = 960; c->w = c->rw = f.m.w; c->h = c->rh = f.m.h; c->line_us = f.m.h > 2000 ? 6400 / 1032. : 5920 / 640.; c->stride = 2 * c->w; c->rstride = (c->w * 5 / 4 + 7) & ~7; c->nb = NBUF;
++	const PppEngine *e = c->m->eng; for (int k = 0; k < 3; k++) { const float *t = e->lens_table(k); for (int j = 0; j < c->rh / 4; j++) for (int i = 0; i < c->rw / 4; i++) { const float x = 16.f * i / (c->rw / 4), y = 16.f * j / (c->rh / 4); const int a = x, b = y; const float u = x - a, v = y - b, *q = t + 17 * b + a; shade[k][j][i] = (1 - v) * ((1 - u) * q[0] + u * q[1]) + v * ((1 - u) * q[17] + u * q[18]); } }
++	for (int i = 0; i < NBUF; i++) { c->b[i].fd = -1; c->b[i].raw = g_malloc0((size_t) c->rstride * c->rh); c->b[i].map = g_malloc0((size_t) c->stride * c->h); order[nq++] = i; }
++	c->tmax = 20000; c->tev = 120000; for (int k = 0; k < 4; k++) asked[k].vb = lrint(1e6 / f.fps / c->line_us) - c->rh; ppp_expose(c, 20000, 6); asked[1] = asked[2] = asked[0]; c->us = c->tus; c->gain = c->tgain; ppp_film_new(c); c->fstate = PPP_FOCUS_IDLE; run(c); prepare = NULL;
++	for (int i = 0; i < NBUF; i++) { g_free(c->b[i].raw); g_free(c->b[i].map); } g_free(c->quarter); if (g_getenv("LOG")) for (int i = 0; i < nlog; i++) printf("%7.3f us %6.0f gain %5.2f seen %+.3f wb %.3f %.3f band %.2f%% speed %.3f %s\n", log_[i].t, log_[i].us, log_[i].gain, log_[i].seen, log_[i].rg, log_[i].bg, log_[i].band * 100, log_[i].speed, log_[i].between ? "-" : "");
++}
++/* ---- colour ---- */
++static void lab(const Row *r, float o[3])
++{
++	float m[9], w[3], c[3], x[3]; cam->m->eng->color(r->rg, r->bg, m, w); c[0] = .4f * r->trg * w[0]; c[1] = .4f; c[2] = .4f * r->tbg * w[2]; float q[3]; for (int k = 0; k < 3; k++) q[k] = MAX(m[3 * k] * c[0] + m[3 * k + 1] * c[1] + m[3 * k + 2] * c[2], 0);
++	const float y = .2126f * q[0] + .7152f * q[1] + .0722f * q[2]; for (int k = 0; k < 3; k++) q[k] *= .4f / y; x[0] = (.4124f * q[0] + .3576f * q[1] + .1805f * q[2]) / .9505f; x[1] = .4f; x[2] = (.0193f * q[0] + .1192f * q[1] + .9505f * q[2]) / 1.089f; for (int k = 0; k < 3; k++) x[k] = cbrtf(x[k]); o[0] = 116 * x[1] - 16; o[1] = 500 * (x[0] - x[1]); o[2] = 200 * (x[1] - x[2]);
++}
++static double de(const float a[3], const float b[3]) /* CIEDE2000 for equal L */
++{
++	const double c1 = hypot(a[1], a[2]), c2 = hypot(b[1], b[2]), cm = pow((c1 + c2) / 2, 7), g = .5 * (1 - sqrt(cm / (cm + 6103515625.))), a1 = a[1] * (1 + g), a2 = b[1] * (1 + g), C1 = hypot(a1, a[2]), C2 = hypot(a2, b[2]), h1 = atan2(a[2], a1), h2 = atan2(b[2], a2); double dh = h2 - h1; if (dh > G_PI) dh -= 2 * G_PI; if (dh < -G_PI) dh += 2 * G_PI;
++	const double dH = 2 * sqrt(C1 * C2) * sin(dh / 2), dC = C2 - C1, C = (C1 + C2) / 2, h = h1 + dh / 2, D = G_PI / 180, Tt = 1 - .17 * cos(h - 30 * D) + .24 * cos(2 * h) + .32 * cos(3 * h + 6 * D) - .2 * cos(4 * h - 63 * D), sc = 1 + .045 * C, sh = 1 + .015 * C * Tt, z = (h / D < 0 ? h / D + 360 : h / D) - 275, rt = -sin(2 * 30 * D * exp(-z * z / 625)) * 2 * sqrt(pow(C, 7) / (pow(C, 7) + 6103515625.));
++	return sqrt(dC * dC / sc / sc + dH * dH / sh / sh + rt * dC * dH / sc / sh);
++}
++static int bad; static void check(gboolean ok, const char *what) { if (!ok) { bad++; printf("BAD: %s: %s\n", T.name, what); } }
++static float sway;
++static void hand(double t, At *a) { a->dx = sway * (9 * sin(t * 2.1) + 5 * sin(t * 5.3 + 1)); a->dy = sway * (8 * cos(t * 1.7) + 5 * sin(t * 4.4)); }
++static int cmp_(const void *a, const void *b) { const double x = *(const double *) a, y = *(const double *) b; return (x > y) - (x < y); }
++static double steps(double from, double to, double q) { static double d[20000]; int n = 0; for (int i = 1; i < nlog; i++) if (log_[i].t > from && log_[i].t < to) d[n++] = fabs(log_[i].seen - log_[i - 1].seen); if (!n) return -1; qsort(d, n, 8, cmp_); return d[(int) (q * (n - 1))]; }
++static float mains, depth; static void lamps_(double t, At *a) { hand(t, a); a->hz = mains; a->lamp = depth; }
++static void show_band(double from) { if (!nlog) return; double s = 0, w = 0; int n = 0; float us = 0; for (int i = 0; i < nlog; i++) if (log_[i].t > from) { s += log_[i].band; w = MAX(w, log_[i].band); n++; us = log_[i].us; } printf("%-34s need %6.0f: us %6.0f band rms %5.2f%% worst %5.2f%%  p95 step %.4f EV  %.2f ms\n", T.name, T.need, us, 100 * s / n, 100 * w, steps(from, 1e9, .95), cpu / ncpu); }
++static void flicker_tests(void)
++{
++	const struct { const char *n; float hz, d, sw; int kind; } k[] = { { "100 Hz, tripod", 100.1, .4, 0, 0 }, { "100 Hz, hand", 99.95, .4, 1, 0 }, { "120 Hz, tripod", 120.05, .4, 0, 0 }, { "120 Hz, hand", 119.96, .4, 1, 0 }, { "120 Hz 1080p60", 120, .4, 1, 1 }, { "120 Hz 4K30", 120, .4, 1, 2 }, { "no lamps, hand", 0, 0, 2, 0 } };
++	for (int i = 0; i < 7; i++) for (int b = 0; b < 3; b++) { mains = k[i].hz; depth = k[i].d; sway = k[i].sw; play(k[i].n, lamps_, (float[]) { 8000, 40000, 150000 }[b], k[i].kind, 7, 3); show_band(3.2); }
++}
++static float L0, L1; static void step_light(double t, At *a) { hand(t, a); a->light = t < 3 ? L0 : L1; }
++static void still(double t, At *a) { hand(t, a); }
++static void window_(double t, At *a) { hand(t, a); if (t > 3) { a->sheet = 1; a->sr = a->sg = a->sb = 6; a->sx0 = .6; a->sx1 = .9; a->sy0 = .2; a->sy1 = .8; } }
++static void pan(double t, At *a) { hand(t, a); if (t > 3) a->dx += 700 * MIN(t - 3, 3); }
++static void report(double from)
++{ /* settling and turning back */ if (!nlog) return;
++	const float e0 = log_[nlog - 1].seen; float lo = 1e9, hi = -1e9, first = 0; double settled = from; int turns = 0, dir = 0; float ext = 0; gboolean st = FALSE;
++	for (int i = 0; i < nlog; i++) if (log_[i].t >= from) { const float v = log_[i].seen; if (!st) { first = ext = v; st = TRUE; } lo = MIN(lo, v); hi = MAX(hi, v); if (fabsf(v - e0) > .1f) settled = log_[i].t; if (dir >= 0 && v > ext) { ext = v; if (!dir && v > first + .1f) dir = 1; } else if (dir <= 0 && v < ext) { ext = v; if (!dir && v < first - .1f) dir = -1; } else if (fabsf(v - ext) > .1f) { turns++; dir = v > ext ? 1 : -1; ext = v; } }
++	printf("%-34s seen %+.2f -> %+.2f, range %+.2f..%+.2f, settled %.2f s, turns %d, biggest step %.3f EV\n", T.name, first, e0, lo, hi, settled - from, turns, steps(from - .1, 1e9, 1)); check(!turns, "the brightness turns back"); }
++static void ae_tests(void)
++{
++	for (int b = 0; b < 4; b++) for (int s = 0; s < 2; s++) { sway = s * 1.5; play(s ? "still light, hand" : "still light, tripod", still, (float[]) { 6000, 40000, 150000, 700000 }[b], 0, 8, 2); if (nlog) printf("%-34s need %6.0f: p95 %.4f max %.4f EV\n", T.name, T.need, steps(3, 1e9, .95), steps(3, 1e9, 1)); if (nlog) check(steps(3, 1e9, .95) < .05, "unsteady"); }
++	sway = 1; const float q[][2] = { { 1, 4 }, { 4, 1 }, { 1, 16 }, { 16, 1 }, { 1, 1.4 }, { 1.4, 1 } }; for (int i = 0; i < 6; i++) { L0 = q[i][0]; L1 = q[i][1]; char n[40]; sprintf(n, "light x%.1f -> x%.1f", L0, L1); play(n, step_light, 100000, 0, 8, 1); report(3); }
++	play("window comes in", window_, 60000, 0, 8, 1); report(3); play("pan", pan, 60000, 0, 8, 1); report(3); if (nlog) printf("%-34s p95 %.4f max %.4f EV\n", T.name, steps(3, 6, .95), steps(3, 6, 1));
++	for (int k = 1; k < 3; k++) { L0 = 1; L1 = 4; play(k == 1 ? "1080p60, light x4" : "4K30, light x4", step_light, 60000, k, 6, 1); report(3); if (nlog) printf("%-34s p95 before the change %.4f EV\n", T.name, steps(1.5, 2.9, .95)); }
++}
++static float value; static int covered; static void thing(double t, At *a) { hand(t, a); a->thing = 1; a->tx = .45 + .02 * sin(t); a->ty = .5; a->tv = value; if (covered && t > 4 && t < 5.5) { a->sheet = 1; a->sr = a->sg = a->sb = covered == 1 ? .03 : 1.2; a->sx0 = .2; a->sx1 = .68; a->sy0 = .2; a->sy1 = 1; } }
++static void tap(PppCamera *c) { c->tapped = TRUE; c->aim = 1; c->tap_until = G_MAXINT64; c->roix = .45; c->roiy = .5; }
++static double mean_seen(double a, double b) { double s = 0; int n = 0; for (int i = 0; i < nlog; i++) if (log_[i].t >= a && log_[i].t < b) { s += log_[i].seen; n++; } return n ? s / n : 0; }
++static void tap_tests(void)
++{
++	for (int i = 0; i < 5; i++) { value = (float[]) { .02, .06, .3, 2, 6 }[i]; sway = 1; covered = 0; for (int k = 0; k < 2; k++) { if (k) prepare = tap; char n[60]; sprintf(n, "thing of %.2f%s", value, k ? ", chosen" : ""); play(n, thing, 40000, 0, 5, 1); if (nlog) printf("%-34s shown at %.3f of white\n", n, value * exp2(mean_seen(4, 5))); } }
++	value = .2; for (covered = 1; covered < 3; covered++) { prepare = tap; play(covered == 1 ? "a dark hand before the chosen" : "a white hand before the chosen", thing, 40000, 0, 8, 1); if (nlog) printf("%-34s before %+.2f, behind it %+.2f, after %+.2f EV; state %d\n", T.name, mean_seen(3, 4), mean_seen(4.7, 5.4), mean_seen(7, 8), cam->prey.state); report(4); }
++}
++int main(int n, char **v)
++{
++	setvbuf(stdout, NULL, _IOLBF, 0);
++	g_setenv("G_MESSAGES_DEBUG", "", TRUE); const char *a = n > 1 ? v[1] : ""; only = n > 2 ? v[2] : NULL;
++	if (!*a || !strcmp(a, "lamps")) flicker_tests(); if (!*a || !strcmp(a, "ae")) ae_tests(); if (!*a || !strcmp(a, "tap")) tap_tests(); puts(bad ? "BAD" : "ok"); return bad > 0;
++}
+-- 
+2.50.1
+

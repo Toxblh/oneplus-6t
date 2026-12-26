@@ -1,0 +1,216 @@
+From 6e20d84a7ae5a3e513a96b6f065101d89178d184 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 23:04:14 +0000
+Subject: [PATCH 46/49] Lamps of 60 Hz mains are told from those of 50 by the
+ stripes of the rows, exposures are whole pulses of either; a bright pulsing
+ lamp gets a whole pulse too
+
+---
+ src/camera-private.h |  1 +
+ src/camera.c         | 47 +++++++++++++++++++++++++++++++++++---------
+ tools/test-light.c   | 28 +++++++++++++++-----------
+ 3 files changed, 55 insertions(+), 21 deletions(-)
+
+diff --git a/src/camera-private.h b/src/camera-private.h
+index 22ee1d1..678e436 100644
+--- a/src/camera-private.h
++++ b/src/camera-private.h
+@@ -80,6 +80,7 @@ struct _PppCamera {
+ 	float roix, roiy; gboolean tapped; gint64 tap_until; gboolean locked; gint64 lock_at; /* focus and exposure stay as they are, from then on */ float seen[6]; /* the mapping of the picture on the screen, under vlock */ Track prey; int aim; /* films: the chosen thing, and what is to be done about it with the next picture: 1 take it up, 2 learn how it looks in focus */
+ 	int which, stuck; /* orders the lens did not take */ gint64 phased; /* the last use of a phase grid */ float goal, gvar; /* where the lens should be by all grids so far, and how sure: steps, steps squared; 0: not known */ int odd; float oddat; float cgain; int vain; /* searches by sharpness that found nothing */ PppFocus fstate; int fpos, fwait, fiter, foff; gint64 fstart; int ffrom, fmoves; PppFocus flast; float slope, plast; int poslast; int sweep; float swept[8], ftrack; int climb, cdir, cbpos, clow; float cref, cbest, cside, cprev; gint64 cswept; float pd, pdconf;
+ 	Shot *want;                                   /* tripod burst being collected */ int wskip; float saved_us, saved_gain;
++	int vb; float rowstep; /* how far the picture went down since the last, sensor px */ int hz; gboolean pulsing; /* the mains' pulses that exposures are made of, 120 or (0 too) 100 a second; bright lamps were seen to pulse */ struct { float p[800], us; int n, seen; gint64 t; double re[2], im[2], den[2], pow[2]; } lamp; /* see lamps() */
+ 	float tile[TILES], track, rgoal, bgoal;       /* parts of the last picture, its brightness as the exposure moves it; where the white balance is going */ float hpath[3], hmap[6]; float crop; /* part of the picture a steadied film shows, 0: all */ gboolean rolling; /* a film from RAW is being recorded */ /* path at the picture in the history */
+ 	float fcol[1024], frow[768]; guint16 prow[192], pcol[256]; gboolean pvalid; float speed; int calm; float tmax; float px, py, sx, sy, step; /* path of the picture and its smoothed copy, sensor px */   /* hand movement, sensor px per ms */
+ 	double fps; gint64 last; int rot;            /* quarter turns of the picture: 1 portrait, 0 and 2 landscape */ double zoom, ev;
+diff --git a/src/camera.c b/src/camera.c
+index 8f8adc3..3688f74 100644
+--- a/src/camera.c
++++ b/src/camera.c
+@@ -228,10 +228,13 @@ gint64 ppp_stamp(const struct v4l2_buffer *b)
+ 	const gint64 now = m.tv_sec * G_USEC_PER_SEC + m.tv_nsec / 1000, slept = s.tv_sec * G_USEC_PER_SEC + s.tv_nsec / 1000 - now; return t > now ? t - slept : t;
+ }
+ /* ---- exposure ---- */
++/* At exactly 30 pictures a second lamps on 60 Hz mains stand still in the picture and pass for something painted there: until the film
++ * begins the pictures come 2 % slower. */
++static int film_vb(const PppCamera *c) { return MAX((int) lrint((c->rolling || c->film->slow > 1 ? 1e6 : 1.02e6) / c->film->fps / c->line_us) - c->rh, c->m->margin); /* the driver knows its least */ }
+ void ppp_expose(PppCamera *c, float us, float gain)
+ {
+ 	int lines = CLAMP(lrint(us / c->line_us), 4, 65515), /* 0.717 s at most: what the driver takes */ vb = MAX(lines + c->m->margin - c->rh, c->video ? ppp_get_ctrl(c->sfd, V4L2_CID_VBLANK) * 0 + (c->m->front ? 24 : c->h > 2000 ? 120 : 44) : c->m->vblank_min), code;
+-	if (c->film) vb = MAX((int) lrint(1e6 / c->film->fps / c->line_us) - c->rh, c->m->margin); /* the driver knows its least */
++	if (c->film) vb = c->vb = film_vb(c);
+ 	/* Both sensor drivers start with a digital gain above one: 1024 (4 times) for IMX258, 512 (twice) for OV8858, the unit being
+ 	 * 256. That left the low bits of the 10 empty and cut the lights. `gain` still counts from there; now the analogue part does as
+ 	 * much of it as it can (up to 16) and the digital part only the rest. */
+@@ -244,16 +247,17 @@ void ppp_expose(PppCamera *c, float us, float gain)
+ 	ppp_set_ctrl(c->sfd, V4L2_CID_VBLANK, vb); if (ioctl(c->sfd, VIDIOC_S_EXT_CTRLS, &xs)) for (int i = 0; i < 3; i++) ppp_set_ctrl(c->sfd, x[i].id, x[i].value);
+ 	c->tus = lines * c->line_us; c->settle = 4; c->asked = g_get_monotonic_time();
+ }
+-/* Short times first for hand-held use; whole 10 ms steps avoid lamp flicker.
++#define PULSE(c) ((c)->hz == 120 ? 8333.f : 10000.f)
++/* Short times first for hand-held use; whole pulses of the lamps (10 ms, or 8.3) avoid flicker.
+  * tmax follows the measured hand movement. */
+ void ppp_program(PppCamera *c, float ev, float tmax, float *us, float *gain)
+ {
+-	const float least = PPP_LEAST_GAIN(c);
++	const float least = PPP_LEAST_GAIN(c), one = PULSE(c);
+ 	/* in daylight take more light at a lower gain, as long as the time stays short */
+-	if (ev < 10000) *us = MAX(MIN(ev / least, 100 * sqrtf(ev)), 40); else { *us = 10000; while (*us < tmax && ev / *us > 6) *us += 10000; if (ev / *us > 28 / PPP_EASE(c)) *us = MIN(ceilf(ev * PPP_EASE(c) / 28 / 10000) * 10000, 60000); }
++	if (ev < (c->pulsing ? .85f * one : one) /* a bright lamp: rather a little too light than striped */) *us = MAX(MIN(ev / least, 100 * sqrtf(ev)), 40); else { *us = one; while (*us < tmax * one / 10000 && ev / *us > 6) *us += one; if (ev / *us > 28 / PPP_EASE(c)) *us = MIN(ceilf(ev * PPP_EASE(c) / 28 / one) * one, 6 * one); }
+ 	/* Whole pulses of the lamps while they fit between two pictures. At 60 a second 1/62 s took more light in the dark, but stripes crept
+ 	 * over the picture and the past could not be used to clean it: that cost more than the light gave. */
+-	if (c->film) *us = MIN(*us, c->film->fps > 60 ? 940000.f / c->film->fps : c->film->fps > 30 ? 10000 : 30000);
++	if (c->film) *us = MIN(*us, c->film->fps > 60 ? 940000.f / c->film->fps : c->film->fps > 30 ? one : 3 * one);
+ 	*gain = CLAMP(ev / *us, least, 16);
+ }
+ float ppp_slide(const guint16 *a, const guint16 *b, int n, int R, int *sure)
+@@ -292,7 +296,7 @@ static void movement(PppCamera *c, const Buf *b, double ms)
+ 	for (int i = 0; i < 768; i++) { const guint8 *s = b->map + (size_t) (y0 + i * 2 + 1) * c->stride + x0 * 2; int u = 0; for (int x = 0; x < 256; x++) u += s[16 * x]; fr[i] = u; }
+ 	/* touch /tmp/ppp-rows to record row brightness of every frame (tools/flicker.py) */
+ 	static int probe = -2; if (probe == -2) probe = open("/tmp/ppp-rows", O_WRONLY | O_APPEND); if (probe >= 0) { float head[4] = { c->us, c->gain, c->settle, c->level / MAX(b->mean, .1f) }; gint64 at = c->last; if (write(probe, &at, 8) < 0 || write(probe, head, sizeof head) < 0 || write(probe, r, sizeof r) < 0) probe = -1; }
+-	if (c->pvalid && !c->settle && ms > 5 && ms < 200) { int p, q; float dx = ppp_slide(c->pcol, k, 256, 20, &p), dy = ppp_slide(c->prow, r, 192, 20, &q); if (p) dx = slide_fine(c->fcol, fc, 1024, dx * 4) / 4; else dx = 0; if (q) dy = slide_fine(c->frow, fr, 768, dy * 4) / 4; else dy = 0; float v = hypotf(dx, dy) * 8 / ms; c->px += dx * 8; c->py += dy * 8; if (c->tapped) { c->roix = CLAMP(c->roix + dx * 8 / c->w, .05f, .95f); c->roiy = CLAMP(c->roiy + dy * 8 / c->h, .05f, .95f); } /* the chosen spot rides along with the picture */ c->step = hypotf(dx, dy) * 8; if (p || q) c->speed += (v > c->speed ? .5f : .12f) * (v - c->speed); }
++	if (c->pvalid && !c->settle && ms > 5 && ms < 200) { int p, q; float dx = ppp_slide(c->pcol, k, 256, 20, &p), dy = ppp_slide(c->prow, r, 192, 20, &q); if (p) dx = slide_fine(c->fcol, fc, 1024, dx * 4) / 4; else dx = 0; if (q) dy = slide_fine(c->frow, fr, 768, dy * 4) / 4; else dy = 0; c->rowstep = dy * 8; float v = hypotf(dx, dy) * 8 / ms; c->px += dx * 8; c->py += dy * 8; if (c->tapped) { c->roix = CLAMP(c->roix + dx * 8 / c->w, .05f, .95f); c->roiy = CLAMP(c->roiy + dy * 8 / c->h, .05f, .95f); } /* the chosen spot rides along with the picture */ c->step = hypotf(dx, dy) * 8; if (p || q) c->speed += (v > c->speed ? .5f : .12f) * (v - c->speed); }
+ 	/* smoothed path for the zoomed viewfinder */
+ 	c->sx += .06f * (c->px - c->sx); c->sy += .06f * (c->py - c->sy);
+ 	memcpy(c->prow, r, sizeof r); memcpy(c->pcol, k, sizeof k); memcpy(c->fcol, fc, sizeof fc); memcpy(c->frow, fr, sizeof fr); c->pvalid = !c->settle;
+@@ -339,12 +343,37 @@ static void meter(PppCamera *c, Buf *b)
+ 	 * eight frames together still hold the shadows, tone mapping lifts them */
+ 	{ int z = 255; a = 0; while (z > q && (a += hist[z] + other[0][z] + other[1][z]) < n * 3 / 1000) z--; float top = z >= 250 ? .8f : .97f * 239 / MAX(z - c->m->eng->black, 1.5f), least = .22f * 239 / MAX(q - c->m->eng->black, 1.5f); f = MIN(f, MAX(top, least)); }
+ 	if (c->tapped && rn) { float m = MAX(roi / rn - c->m->eng->black, .5f), g = .36f * 239 / m; f = CLAMP(g, f * .4f, f * 2.5f); }
++	if (f < .75f && c->tus <= 1.01f * PULSE(c)) c->pulsing = FALSE; /* too bright for that */
+ 	/* the total stays while brightness is right, but its split follows the hand */
+ 	if (f > .88f && f < 1.14f) f = 1; if (c->rolling) f = CLAMP(f, q >= 250 ? .7f : .87f, 1.15f); /* on film the light changes without a jump */
+ 	float us, gain, ev = CLAMP(c->tus * c->tgain * CLAMP(f, .2f, 6.f), 40.f, 960000.f); c->tev = ev; ppp_program(c, ev, c->tmax, &us, &gain);
+ 	if (fabsf(us / c->tus - 1) > .05f || fabsf(gain / c->tgain - 1) > .05f) ppp_expose(c, us, gain);
+ }
+ 
++/* Which mains the lamps hang on. They light the rows of a picture in stripes 100 or 120 times a second. The change of the rows from one
++ * picture to the next, moved along with the camera, holds no scene, only stripes; at the right frequency those of a second all agree in
++ * phase by the clock, and nothing else does. Whole pulses hide the stripes of their own mains, never those of the other: what is seen then
++ * means the other grid, and with nothing to be seen the grid stays. */
++static int last_hz; /* another camera, the same room */
++static void lamps(PppCamera *c)
++{
++	typeof(c->lamp) *l = &c->lamp; float p[800], shift = 0; int n = 0, pitch = 4; const float us = c->us; if (c->settle || (c->film && c->film->slow > 1) || (c->want && c->want->fixed)) { l->n = 0; return; }
++	if (c->quarter) { const int w = c->m->eng->w / 4 & ~1; float d[2]; n = MIN(c->m->eng->h / 4 & ~1, 800); for (int j = 0; j < n; j++) { const guint16 *q = c->quarter + j * w; guint32 s = 0; for (int i = 0; i < w; i++) s += q[i]; p[j] = s / (4.f * w); } if (ppp_film_step(c, d)) shift = d[1] / 4; }
++	else if (c->pvalid) { n = 768; pitch = 2; for (int j = 0; j < n; j++) p[j] = c->frow[j] / 256; shift = c->rowstep / 2; } if (!n) return;
++	for (int j = 0; j < n; j++) p[j] = logf(MAX(p[j] - c->m->eng->black, .2f));
++	const double dt = (c->last - l->t) / 1e6; if (fabsf(us - l->us) > 1) { memset(l->re, 0, sizeof l->re * 4); l->seen = 0; }
++	if (l->n == n && fabsf(us - l->us) <= 1 && dt < .12 && fabsf(shift) < 40) {
++		float d[800], m = 0, all = 0; for (int j = 0; j < n; j++) { const float x = j - shift; const int i = CLAMP((int) floorf(x), 0, n - 2); const float w = sinf(G_PI * (j + .5f) / n); d[j] = p[j] - (l->p[i] + (x - i) * (l->p[i + 1] - l->p[i])); m += w * w * d[j]; all += w * w; } m /= all;
++		for (int k = 0; k < 2; k++) {
++			const double w = 2 * G_PI * (k ? 120 : 100); double re = 0, im = 0; const double gr = 1 - cos(w * dt), gi = sin(w * dt); /* what is left of a stripe after the difference */
++			const double t = c->last % G_USEC_PER_SEC / 1e6; for (int j = 0; j < n; j++) { const float h = sinf(G_PI * (j + .5f) / n), a = w * (t + j * pitch * c->line_us * 1e-6), v = h * h * (d[j] - m) * 2 / all; re += v * cosf(a); im -= v * sinf(a); }
++			l->re[k] = .95 * l->re[k] + re * gr + im * gi; l->im[k] = .95 * l->im[k] + im * gr - re * gi; l->den[k] = .95 * l->den[k] + gr * gr + gi * gi; l->pow[k] = .95 * l->pow[k] + re * re + im * im; }
++		int found = 0; float most = .5f; for (int k = 0; k < 2; k++) { const double z = l->re[k] * l->re[k] + l->im[k] * l->im[k], part = z / MAX(l->den[k] * l->pow[k], 1e-12); if (l->den[k] > .3 && part > most && sqrt(z) / l->den[k] > .004) { most = part; found = k ? 120 : 100; } }
++		static int tell = -1; if (tell < 0) tell = g_getenv("PPP_LAMPS") != NULL; if (tell) g_message("lamps: us %.0f, 100 Hz %.4f (%.2f), 120 Hz %.4f (%.2f)", us, hypot(l->re[0], l->im[0]) / MAX(l->den[0], 1e-6), (l->re[0] * l->re[0] + l->im[0] * l->im[0]) / MAX(l->den[0] * l->pow[0], 1e-12), hypot(l->re[1], l->im[1]) / MAX(l->den[1], 1e-6), (l->re[1] * l->re[1] + l->im[1] * l->im[1]) / MAX(l->den[1] * l->pow[1], 1e-12));
++		if (++l->seen > 15) { if (found && found != MAX(c->hz, 100)) { g_message("lamps: %d Hz", found); c->hz = last_hz = found; l->seen = 0; } if (us < .9f * PULSE(c)) c->pulsing = found > 0; }
++	}
++	memcpy(l->p, p, n * sizeof *p); l->n = n; l->us = us; l->t = c->last;
++}
+ /* ---- focus ---- */
+ /* the lens is at rest in the second frame after a short move and in the third after a long one (tools/af.c) */
+ gboolean ppp_lens(PppCamera *c, int pos)
+@@ -776,7 +805,7 @@ static gpointer run(gpointer p)
+ 		/* To the screen before focusing, which takes up to 20 ms: the picture used to wait for it, now less, now more. Metering
+ 		 * comes first, it is quick, and every picture must be shown by its own brightness or lamp flicker shows. */
+ 		if (c->film) ppp_film_path(c);
+-		g_mutex_lock(&c->lock); meter(c, q); movement(c, q, ms);
++		g_mutex_lock(&c->lock); meter(c, q); movement(c, q, ms); lamps(c); if (c->film && c->vb != film_vb(c)) ppp_set_ctrl(c->sfd, V4L2_CID_VBLANK, c->vb = film_vb(c)); /* the film has begun or ended */
+ 		g_mutex_lock(&c->vlock); c->view = (View) { TRUE, b.index, q->gain, q->mean, c->level, c->white, c->rg, c->bg, c->step, c->px, c->py, c->sx, c->sy, { c->px, c->py }, { 0 }, t }; if (c->film) ppp_film_view(c, &c->view); g_mutex_unlock(&c->vlock);
+ 		/* 4K at 60 a second leaves the GPU 2 ms a picture: the viewfinder shows 15 meanwhile */
+ 		if (!(c->rolling && c->film->fps > 30 && c->film->h > 1080) || c->seq - (guint) c->shown >= 4) g_atomic_int_set(&c->shown, c->seq); if (c->film && (c->film->slow == 1 || ppp_film_store(c, q->raw, t))) ppp_film_push(c, b.index, t, c->view.mean, FALSE);
+@@ -853,7 +882,7 @@ void ppp_camera_shoot(PppCamera *c, const char *path, int orient, PppMode mode,
+ 	if (mode != PPP_MODE_PHOTO) { /* night: more light, still short enough for hands; tripod: low gain, long times */
+ 		c->saved_us = c->tus; c->saved_gain = c->tgain; float ev = MAX(c->tus * c->tgain, MIN(c->tev, 1920000)), us, gain; /* the viewfinder may be at its limit: tev is what the scene asks for */
+ 		if (mode == PPP_MODE_TRIPOD) { us = CLAMP(ev / 1.5f, 40.f, 200000.f); s->target = 16; } else { /* about 2.5 px of smear: 120 ms when propped up, 30 ms in a shaky hand */ us = CLAMP(ev / 4, 40.f, CLAMP(2500 / MAX(c->speed, .001f), 30000, 120000)); s->target = ev / us > 7 ? 20 : 14; }
+-		if (us > 10000) us = floorf(us / 10000) * 10000;
++		if (us > PULSE(c)) us = floorf(us / PULSE(c)) * PULSE(c);
+ 		gain = CLAMP(ev / us, PPP_LEAST_GAIN(c), 16); ppp_expose(c, us, gain); s->fixed = TRUE; c->want = s; c->wskip = 2; /* the first frame after a change may still have the old gain: noisier, it passed for the sharpest and pushed the others out */ g_mutex_unlock(&c->lock); return;
+ 	}
+ 	/* newest frames first, as long as exposure is the same and the lens was at rest */
+@@ -1127,7 +1156,7 @@ PppCamera *ppp_camera_new(int which, gboolean video, GError **error)
+ 	c->line_us = !ioctl(c->sfd, VIDIOC_G_EXT_CTRLS, &xs) && x.value64 ? (c->rw + ppp_get_ctrl(c->sfd, V4L2_CID_HBLANK)) * 1e6 / x.value64 : 10.519;
+ 	/* The front sensor smears lone pixels together, at high gain nearly all. Photos do better without; video keeps it, the ISP has nothing as good. */
+ 	c->plain = c->m->front && !video && !g_getenv("PPP_FILTER") && !ppp_set_ctrl(c->sfd, PPP_PIXEL_FILTER, 0); if (c->m->front && !c->plain) ppp_set_ctrl(c->sfd, PPP_PIXEL_FILTER, 1); c->m->eng->plain(c->plain); if (c->plain) g_message("front: the sensor's pixel filter is off");
+-	c->tmax = 20000; c->tev = 120000; ppp_expose(c, 20000, 6); c->us = c->tus; c->gain = c->tgain; if (c->lfd >= 0) ppp_lens(c, last_focus[c->which]);
++	c->hz = last_hz; c->tmax = 20000; c->tev = 120000; ppp_expose(c, 20000, 6); c->us = c->tus; c->gain = c->tgain; if (c->lfd >= 0) ppp_lens(c, last_focus[c->which]);
+ 	if (video ? !ppp_video_start(c, error) : !stream(c, error)) { ppp_camera_free(c); return NULL; }
+ 	if (film) { ppp_film_new(c); if (c->ifd >= 0) { ppp_isp_start(c, c->ifd); c->ifd = -1; } if (c->phfd >= 0) { ppp_phase_start(c, c->phfd); c->phfd = -1; } } c->slope = PD_STEP; c->fstate = c->lfd >= 0 && (!video || film) ? PPP_FOCUS_SEEKING : PPP_FOCUS_IDLE; c->fwait = c->lfd >= 0 ? 8 : 0; c->thread = g_thread_new("camera", video ? ppp_video_run : run, c); return c;
+ }
+diff --git a/tools/test-light.c b/tools/test-light.c
+index 3db2d21..781f045 100644
+--- a/tools/test-light.c
++++ b/tools/test-light.c
+@@ -9,7 +9,7 @@ typedef struct { float dx, dy; /* the camera, sensor px */ float light, rg, bg;
+ static struct { const char *name; void (*at)(double t, At *a); float need; const Film *film; double secs, roll; int seed; } T;
+ static gint64 now = 1000000; static double next_t, frame_s = 1 / 30.; static PppCamera *cam; static int nframe, vbl = 100, want_vbl = 100; static struct { int lines, code, dig, vb; } asked[4]; static int order[NBUF], nq;
+ typedef struct { double t; float us, gain, k, seen, rg, bg, trg, tbg, band, dt, speed; int between, hz; } Row; static Row log_[20000]; static int nlog; static double cpu; static int ncpu;
+-static float world[1024][1024][3], shade[3][660][1170]; static float gauss[65536];
++static float world[1024][1024][3], shade[3][880][1170]; static float gauss[65536];
+ static double rnd(void) { return rand() / (RAND_MAX + 1.); }
+ static void make_world(void)
+ {
+@@ -40,11 +40,12 @@ static void render(PppCamera *c, guint8 *raw, double t0, float us, float gain)
+ }
+ static struct { float us, gain, mean, band; gint64 t; At a; } shot[NBUF];
+ static struct timespec c0; static void (*prepare)(PppCamera *c); /* done a second after the start */
++static void sim_push(PppCamera *c, int id, gint64 t, float mean, gboolean between);
+ static int sim_poll(struct pollfd *f, int n, int ms)
+ {
+ 	struct timespec z; clock_gettime(CLOCK_MONOTONIC, &z); if (c0.tv_sec) { cpu += (z.tv_sec - c0.tv_sec) * 1e3 + (z.tv_nsec - c0.tv_nsec) / 1e6; ncpu++; }
+-	if (next_t > T.secs) { g_atomic_int_set(&cam->quit, 1); return 0; }
+-	if (prepare && next_t > 1) { prepare(cam); prepare = NULL; } cam->rolling = next_t >= T.roll; g_assert(nq > 0); const int i = order[0]; const typeof(asked[0]) s = asked[2]; PppCamera *c = cam;
++	if (!T.film && cam->view.ok) sim_push(cam, cam->view.id, cam->view.ts, cam->view.mean, FALSE); if (next_t > T.secs) { g_atomic_int_set(&cam->quit, 1); return 0; }
++	if (prepare && next_t > 1) { prepare(cam); prepare = NULL; } cam->rolling = T.film && next_t >= T.roll; g_assert(nq > 0); const int i = order[0]; const typeof(asked[0]) s = asked[2]; PppCamera *c = cam;
+ 	const float us = s.lines * c->line_us, g = 1024.f / (1024 - s.code) * s.dig / 256; render(c, c->b[i].raw, next_t, us, g); shot[i].us = us; shot[i].gain = g; shot[i].mean = band_now; shot[i].band = bandrms; shot[i].a = (At) { 0, 0, 1, .7f, .4f }; T.at(next_t, &shot[i].a);
+ 	const double T1 = (c->rh + s.vb) * c->line_us * 1e-6; shot[i].t = 1000000 + (next_t + c->rh * c->line_us * 1e-6) * 1e6; now = shot[i].t + 500; frame_s = T1; next_t += T1; for (int k = 2; k > 0; k--) asked[k] = asked[k - 1]; nframe++;
+ 	clock_gettime(CLOCK_MONOTONIC, &c0); return 1;
+@@ -78,11 +79,11 @@ static void sim_push(PppCamera *c, int id, gint64 t, float mean, gboolean betwee
+ static const char *only;
+ static void play(const char *name, void (*at)(double, At *), float need, int kind, double secs, double roll)
+ {
+-	nlog = 0; if (only && !strstr(name, only)) return; T.name = name; T.at = at; T.need = need; T.film = &FILMS[kind]; T.secs = secs; T.roll = roll; now = 1000000; next_t = 0; nframe = nlog = nq = 0; cpu = ncpu = 0; memset(&c0, 0, sizeof c0); if (world[0][0][0] == 0) make_world();
+-	PppCamera *c = cam = g_new0(PppCamera, 1); static Film f; f = FILMS[kind]; c->film = &f; c->m = &f.m; c->vfd = c->sfd = c->lfd = c->pfd = c->ifd = c->phfd = -1; g_mutex_init(&c->lock); g_mutex_init(&c->vlock); c->steadiness = 1; c->rg = .78f; c->bg = .4f; c->white = .5f; c->roix = c->roiy = .5f; c->rot = 1; c->zoom = 1; c->bin = 1; c->amax = 960; c->w = c->rw = f.m.w; c->h = c->rh = f.m.h; c->line_us = f.m.h > 2000 ? 6400 / 1032. : 5920 / 640.; c->stride = 2 * c->w; c->rstride = (c->w * 5 / 4 + 7) & ~7; c->nb = NBUF;
++	nlog = 0; if (only && !strstr(name, only)) return; T.name = name; T.at = at; T.need = need; T.film = kind < 0 ? NULL : &FILMS[kind]; T.secs = secs; T.roll = roll; now = 1000000; next_t = 0; nframe = nlog = nq = 0; cpu = ncpu = 0; memset(&c0, 0, sizeof c0); if (world[0][0][0] == 0) make_world();
++	PppCamera *c = cam = g_new0(PppCamera, 1); static Film f; f = FILMS[MAX(kind, 0)]; if (kind < 0) f.m = OP6T[0]; else c->film = &f; c->m = &f.m; c->vfd = c->sfd = c->lfd = c->pfd = c->ifd = c->phfd = -1; g_mutex_init(&c->lock); g_mutex_init(&c->vlock); c->steadiness = 1; c->rg = .78f; c->bg = .4f; c->white = .5f; c->roix = c->roiy = .5f; c->rot = 1; c->zoom = 1; c->bin = 1; c->amax = 960; c->w = c->rw = f.m.w; c->h = c->rh = f.m.h; c->line_us = f.m.h > 3000 ? 12800 / 1400. : f.m.h > 2000 ? 6400 / 1032. : 5920 / 640.; c->stride = 2 * c->w; c->rstride = (c->w * 5 / 4 + 7) & ~7; c->nb = NBUF;
+ 	const PppEngine *e = c->m->eng; for (int k = 0; k < 3; k++) { const float *t = e->lens_table(k); for (int j = 0; j < c->rh / 4; j++) for (int i = 0; i < c->rw / 4; i++) { const float x = 16.f * i / (c->rw / 4), y = 16.f * j / (c->rh / 4); const int a = x, b = y; const float u = x - a, v = y - b, *q = t + 17 * b + a; shade[k][j][i] = (1 - v) * ((1 - u) * q[0] + u * q[1]) + v * ((1 - u) * q[17] + u * q[18]); } }
+ 	for (int i = 0; i < NBUF; i++) { c->b[i].fd = -1; c->b[i].raw = g_malloc0((size_t) c->rstride * c->rh); c->b[i].map = g_malloc0((size_t) c->stride * c->h); order[nq++] = i; }
+-	c->tmax = 20000; c->tev = 120000; for (int k = 0; k < 4; k++) asked[k].vb = lrint(1e6 / f.fps / c->line_us) - c->rh; ppp_expose(c, 20000, 6); asked[1] = asked[2] = asked[0]; c->us = c->tus; c->gain = c->tgain; ppp_film_new(c); c->fstate = PPP_FOCUS_IDLE; run(c); prepare = NULL;
++	c->tmax = 20000; c->tev = 120000; for (int k = 0; k < 4; k++) asked[k].vb = c->film ? lrint(1e6 / f.fps / c->line_us) - c->rh : c->m->vblank_min; ppp_expose(c, 20000, 6); asked[1] = asked[2] = asked[0]; c->us = c->tus; c->gain = c->tgain; if (c->film) ppp_film_new(c); c->fstate = PPP_FOCUS_IDLE; run(c); prepare = NULL;
+ 	for (int i = 0; i < NBUF; i++) { g_free(c->b[i].raw); g_free(c->b[i].map); } g_free(c->quarter); if (g_getenv("LOG")) for (int i = 0; i < nlog; i++) printf("%7.3f us %6.0f gain %5.2f seen %+.3f wb %.3f %.3f band %.2f%% speed %.3f %s\n", log_[i].t, log_[i].us, log_[i].gain, log_[i].seen, log_[i].rg, log_[i].bg, log_[i].band * 100, log_[i].speed, log_[i].between ? "-" : "");
+ }
+ /* ---- colour ---- */
+@@ -104,10 +105,13 @@ static int cmp_(const void *a, const void *b) { const double x = *(const double
+ static double steps(double from, double to, double q) { static double d[20000]; int n = 0; for (int i = 1; i < nlog; i++) if (log_[i].t > from && log_[i].t < to) d[n++] = fabs(log_[i].seen - log_[i - 1].seen); if (!n) return -1; qsort(d, n, 8, cmp_); return d[(int) (q * (n - 1))]; }
+ static float mains, depth; static void lamps_(double t, At *a) { hand(t, a); a->hz = mains; a->lamp = depth; }
+ static void show_band(double from) { if (!nlog) return; double s = 0, w = 0; int n = 0; float us = 0; for (int i = 0; i < nlog; i++) if (log_[i].t > from) { s += log_[i].band; w = MAX(w, log_[i].band); n++; us = log_[i].us; } printf("%-34s need %6.0f: us %6.0f band rms %5.2f%% worst %5.2f%%  p95 step %.4f EV  %.2f ms\n", T.name, T.need, us, 100 * s / n, 100 * w, steps(from, 1e9, .95), cpu / ncpu); }
++static void was_120(PppCamera *c) { c->hz = 120; }
+ static void flicker_tests(void)
+-{
+-	const struct { const char *n; float hz, d, sw; int kind; } k[] = { { "100 Hz, tripod", 100.1, .4, 0, 0 }, { "100 Hz, hand", 99.95, .4, 1, 0 }, { "120 Hz, tripod", 120.05, .4, 0, 0 }, { "120 Hz, hand", 119.96, .4, 1, 0 }, { "120 Hz 1080p60", 120, .4, 1, 1 }, { "120 Hz 4K30", 120, .4, 1, 2 }, { "no lamps, hand", 0, 0, 2, 0 } };
+-	for (int i = 0; i < 7; i++) for (int b = 0; b < 3; b++) { mains = k[i].hz; depth = k[i].d; sway = k[i].sw; play(k[i].n, lamps_, (float[]) { 8000, 40000, 150000 }[b], k[i].kind, 7, 3); show_band(3.2); }
++{ /* kind -1: photos */
++	const struct { const char *n; float hz, d, sw; int kind; float need; void (*first)(PppCamera *); } k[] = { { "100 Hz, hand", 99.95, .4, 1, 0, 40000 }, { "100 Hz, dim room", 100.1, .4, 1, 0, 150000 }, { "100 Hz after 120 Hz", 100, .4, 1, 0, 40000, was_120 }, { "100 Hz, bright", 100, .4, 1, 0, 7000 }, { "100 Hz, brighter", 100, .4, 1, 0, 5000 }, { "100 Hz, brightest", 100, .4, 1, 0, 2500 },
++		{ "120 Hz, tripod", 120.05, .4, 0, 0, 40000 }, { "120 Hz, hand", 119.96, .4, 1, 0, 40000 }, { "120 Hz, faint", 120, .1, 1, 0, 40000 }, { "120 Hz, shaky", 120, .4, 5, 0, 40000 }, { "120 Hz, dim room", 120, .4, 1, 0, 150000 }, { "120 Hz, bright", 120, .4, 1, 0, 6000 }, { "120 Hz 1080p60", 120, .4, 1, 1, 40000 }, { "120 Hz 4K30", 120, .4, 1, 2, 40000 }, { "120 Hz photo", 120, .4, 1, -1, 40000 },
++		{ "no lamps, hand", 0, 0, 2, 0, 40000 }, { "no lamps, shaky", 0, 0, 8, 0, 8000 }, { "no lamps, photo", 0, 0, 2, -1, 40000 }, { "no lamps, bright", 0, 0, 1, 0, 5000 } };
++	for (int i = 0; i < (int) G_N_ELEMENTS(k); i++) { mains = k[i].hz; depth = k[i].d; sway = k[i].sw; prepare = k[i].first; play(k[i].n, lamps_, k[i].need, k[i].kind, 6, 3); show_band(3.2); if (nlog && k[i].need > 5500) check(log_[nlog - 1].band < .005, "stripes"); if (nlog && !k[i].hz) check(PULSE(cam) == 10000, "lamps where there are none"); }
+ }
+ static float L0, L1; static void step_light(double t, At *a) { hand(t, a); a->light = t < 3 ? L0 : L1; }
+ static void still(double t, At *a) { hand(t, a); }
+@@ -121,9 +125,9 @@ static void report(double from)
+ static void ae_tests(void)
+ {
+ 	for (int b = 0; b < 4; b++) for (int s = 0; s < 2; s++) { sway = s * 1.5; play(s ? "still light, hand" : "still light, tripod", still, (float[]) { 6000, 40000, 150000, 700000 }[b], 0, 8, 2); if (nlog) printf("%-34s need %6.0f: p95 %.4f max %.4f EV\n", T.name, T.need, steps(3, 1e9, .95), steps(3, 1e9, 1)); if (nlog) check(steps(3, 1e9, .95) < .05, "unsteady"); }
+-	sway = 1; const float q[][2] = { { 1, 4 }, { 4, 1 }, { 1, 16 }, { 16, 1 }, { 1, 1.4 }, { 1.4, 1 } }; for (int i = 0; i < 6; i++) { L0 = q[i][0]; L1 = q[i][1]; char n[40]; sprintf(n, "light x%.1f -> x%.1f", L0, L1); play(n, step_light, 100000, 0, 8, 1); report(3); }
+-	play("window comes in", window_, 60000, 0, 8, 1); report(3); play("pan", pan, 60000, 0, 8, 1); report(3); if (nlog) printf("%-34s p95 %.4f max %.4f EV\n", T.name, steps(3, 6, .95), steps(3, 6, 1));
+-	for (int k = 1; k < 3; k++) { L0 = 1; L1 = 4; play(k == 1 ? "1080p60, light x4" : "4K30, light x4", step_light, 60000, k, 6, 1); report(3); if (nlog) printf("%-34s p95 before the change %.4f EV\n", T.name, steps(1.5, 2.9, .95)); }
++	sway = 1; const float q[][2] = { { 1, 4 }, { 4, 1 }, { 1, 16 }, { 16, 1 }, { 1, 1.4 }, { 1.4, 1 } }; for (int i = 0; i < 6; i++) { L0 = q[i][0]; L1 = q[i][1]; char n[40]; sprintf(n, "light x%.1f -> x%.1f", L0, L1); play(n, step_light, 100000, 0, 8, 1); report(3.07); }
++	play("window comes in", window_, 60000, 0, 8, 1); report(3.07); play("pan", pan, 60000, 0, 8, 1); report(3.07); if (nlog) printf("%-34s p95 %.4f max %.4f EV\n", T.name, steps(3, 6, .95), steps(3, 6, 1));
++	for (int k = 1; k < 3; k++) { L0 = 1; L1 = 4; play(k == 1 ? "1080p60, light x4" : "4K30, light x4", step_light, 60000, k, 6, 1); report(3.07); if (nlog) printf("%-34s p95 before the change %.4f EV\n", T.name, steps(1.5, 2.9, .95)); }
+ }
+ static float value; static int covered; static void thing(double t, At *a) { hand(t, a); a->thing = 1; a->tx = .45 + .02 * sin(t); a->ty = .5; a->tv = value; if (covered && t > 4 && t < 5.5) { a->sheet = 1; a->sr = a->sg = a->sb = covered == 1 ? .03 : 1.2; a->sx0 = .2; a->sx1 = .68; a->sy0 = .2; a->sy1 = 1; } }
+ static void tap(PppCamera *c) { c->tapped = TRUE; c->aim = 1; c->tap_until = G_MAXINT64; c->roix = .45; c->roiy = .5; }
+-- 
+2.50.1
+

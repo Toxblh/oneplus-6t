@@ -1,0 +1,88 @@
+From 861abe1aab31515e3caaa1d2db2939714c0f1a21 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 23:04:14 +0000
+Subject: [PATCH 49/49] 4K 60 in the dark: a smaller table of colours
+
+33 steps a side at 60 pictures of 4K a second took 16 ms of the GPU at gain 16, and up to a third of the pictures were lost; 25, and 21 in ten bits, take 8 and 9.
+---
+ src/camera.c      |  7 ++++++-
+ src/video.c       |  2 +-
+ tools/test-look.c | 31 +++++++++++++++++++++++++++++++
+ 3 files changed, 38 insertions(+), 2 deletions(-)
+ create mode 100644 tools/test-look.c
+
+diff --git a/src/camera.c b/src/camera.c
+index 799f703..d775ff6 100644
+--- a/src/camera.c
++++ b/src/camera.c
+@@ -1063,11 +1063,16 @@ static void hlg(const float o[3], float L, float e[3])
+ 	const float y = .2627f * d[0] + .678f * d[1] + .0593f * d[2], back = powf(MAX(y, 1e-6f), 1 / 1.2f - 1); /* the screen's own gamma, taken back */
+ 	for (int k = 0; k < 3; k++) { const float x = CLAMP(d[k] * back, 0, 1); e[k] = x <= 1 / 12.f ? sqrtf(3 * x) : .17883277f * logf(12 * x - .28466892f) + .55991073f; }
+ }
++#ifndef LOOK_STEPS
++#define LOOK_STEPS(c) ((c)->native && (c)->film && (c)->film->fps > 30 && (c)->film->h > 1080 ? ((c)->hlg ? 21 : 25) : 33)
++#endif
+ /* Colour matrix, tone curve, highlights and vibrance of the viewfinder, worked out once for a 33^3 table instead of for every
+  * pixel (8 ms a picture on the GPU). Steps of the fourth root of the light, up to 8 times display white. */
+ void ppp_look(PppCamera *c, const float m[9])
+ {
+-	enum { N = 33 }; glBindTexture(GL_TEXTURE_3D, c->tone); float far = 0; for (int i = 0; i < 9; i++) far = MAX(far, fabsf(m[i] - c->lookm[i])); if (c->looked && far < .004f) return;
++	/* Noise in the dark scatters neighbouring pixels all over the table, past the caches of the GPU: at 60 pictures of 4K a second 33 steps
++	 * took 16 ms a picture instead of 7, and 25 in ten bits. tools/test-look.c tells what fewer steps cost. */
++	const int N = LOOK_STEPS(c); glBindTexture(GL_TEXTURE_3D, c->tone); float far = 0; for (int i = 0; i < 9; i++) far = MAX(far, fabsf(m[i] - c->lookm[i])); if (c->looked && far < .004f) return;
+ 	guint8 (*t)[N][N][3] = g_malloc(N * N * N * 3); float (*th)[N][N][3] = c->hlg ? g_malloc(N * N * N * 12) : NULL; /* not static: a film is drawn at the same time */ float in[N]; for (int i = 0; i < N; i++) { float x = i / (N - 1.f); in[i] = 8 * x * x * x * x; }
+ 	for (int b = 0; b < N; b++) for (int g = 0; g < N; g++) for (int q = 0; q < N; q++) {
+ 		float o[3]; for (int k = 0; k < 3; k++) o[k] = MAX(m[3 * k] * in[q] + m[3 * k + 1] * in[g] + m[3 * k + 2] * in[b], 0);
+diff --git a/src/video.c b/src/video.c
+index e6f719a..d4dd6d5 100644
+--- a/src/video.c
++++ b/src/video.c
+@@ -339,7 +339,7 @@ const char *PPP_DEVELOP = "precision mediump float;out vec4 o;uniform vec2 noise
+ 	"if(!chroma){float g1=texture(cells,(u+vec2(-.5,.5))*.5*half1).g,g2=texture(cells,(u+vec2(.5,-.5))*.5*half1).b;"
+ 	"vec2 a=abs(mod(u-vec2(1.5,.5)+1.,2.)-1.),e=abs(mod(u-vec2(.5,1.5)+1.,2.)-1.);float w1=(1.-a.x)*(1.-a.y)+.02,w2=(1.-e.x)*(1.-e.y)+.02;g=(g1*w1+g2*w2)/(w1+w2);g+=crisp*(g-g0);}"
+ 	"vec3 c=max(vec3(g+(r-g0),g,g+(b-g0)),0.);"
+-	"c=texture(look,sqrt(sqrt(min(c*k*.125,1.)))*(32./33.)+.5/33.).rgb;float y=dot(c,vec3(.2126,.7152,.0722));"
++	"float n=float(textureSize(look,0).x);c=texture(look,sqrt(sqrt(min(c*k*.125,1.)))*((n-1.)/n)+.5/n).rgb;float y=dot(c,vec3(.2126,.7152,.0722));"
+ 	"\n#ifdef TEN\nhighp float yy=dot(c,vec3(.2627,.678,.0593));o=(chroma?vec4(512.+896.*(c.b-yy)/1.8814,512.+896.*(c.r-yy)/1.4746,0.,1.):vec4(64.+876.*yy,0.,0.,1.))*(64./65535.);return;\n#endif\n"
+ 	"\n#ifdef SCREEN\nfloat sg=max(g0*239.,1.),dy=dot(c,vec3(.299,.587,.114))*sqrt(noise.x*sg+noise.y)/sg*.6;o=vec4(c,clamp(dy*4.,0.,1.));return;\n#endif\n"
+ 	"o=chroma?vec4((128.+224.*(c.b-y)/1.8556)/255.,(128.+224.*(c.r-y)/1.5748)/255.,0.,1.):vec4((16.+219.*y)/255.,0.,0.,1.);}";
+diff --git a/tools/test-look.c b/tools/test-look.c
+new file mode 100644
+index 0000000..96769bf
+--- /dev/null
++++ b/tools/test-look.c
+@@ -0,0 +1,31 @@
++/* How far a smaller colour table is from the exact colours: test-look */
++#include "../src/camera-private.h"
++#include <stdio.h>
++#undef glBindTexture
++#undef glPixelStorei
++#undef glTexImage3D
++#undef glTexParameteri
++#define glBindTexture(...) ((void) 0)
++#define glPixelStorei(...) ((void) 0)
++#define glTexParameteri(...) ((void) 0)
++static float *kept; static int side;
++static void keep(int n, gboolean f, const void *p) { side = n; g_free(kept); kept = g_new(float, n * n * n * 3); for (int i = 0; i < n * n * n * 3; i++) kept[i] = f ? ((const float *) p)[i] * 255 : ((const guint8 *) p)[i]; }
++#define glTexImage3D(a, b, form, n, h, d, z, fmt, type, p) keep(n, (type) == GL_FLOAT, p)
++static int steps;
++#define LOOK_STEPS(c) steps
++#include "../src/camera.c"
++static void at(const float *t, int n, const float c[3], float o[3])
++{
++	int i[3]; float f[3]; for (int k = 0; k < 3; k++) { const float x = sqrtf(sqrtf(MIN(c[k] * .125f, 1))) * (n - 1); i[k] = MIN((int) x, n - 2); f[k] = x - i[k]; } memset(o, 0, 12);
++	for (int e = 0; e < 8; e++) { const float w = (e & 1 ? f[0] : 1 - f[0]) * (e & 2 ? f[1] : 1 - f[1]) * (e & 4 ? f[2] : 1 - f[2]); for (int k = 0; k < 3; k++) o[k] += w * t[(((i[2] + (e >> 2)) * n + i[1] + (e >> 1 & 1)) * n + i[0] + (e & 1)) * 3 + k]; }
++}
++static int up(const void *a, const void *b) { return (*(float *) a > *(float *) b) - (*(float *) a < *(float *) b); }
++int main(void)
++{
++	static const float m[9] = { 1.7f, -.5f, -.2f, -.3f, 1.6f, -.3f, 0, -.6f, 1.6f }; enum { K = 200000 }; static float d[K], g[K];
++	for (int hdr = 0; hdr < 2; hdr++) { float *t[4]; const char *N[] = { "129", "33", "25", "21" };
++		for (int j = 0; j < 4; j++) { steps = atoi(N[j]); PppCamera *c = g_new0(PppCamera, 1); c->hlg = hdr; ppp_look(c, m); t[j] = kept; kept = NULL; g_free(c); }
++		for (int j = 1; j < 4; j++) { srand(1); double sum = 0; for (int i = 0; i < K; i++) { const float y = exp2f(-9 + 11.f * rand() / RAND_MAX); float c[3], a[3], b[3]; for (int k = 0; k < 3; k++) c[k] = y * exp2f(1.6f * rand() / RAND_MAX - .8f); at(t[0], 129, c, a); at(t[j], atoi(N[j]), c, b); d[i] = 0; for (int k = 0; k < 3; k++) d[i] = MAX(d[i], fabsf(a[k] - b[k])); g[i] = fabsf(.2126f * (a[0] - b[0]) + .7152f * (a[1] - b[1]) + .0722f * (a[2] - b[2])); sum += d[i]; }
++			qsort(d, K, 4, up); qsort(g, K, 4, up); printf("%s %s: worst channel, levels of 255: mean %.2f p95 %.2f p99 %.2f; brightness p95 %.2f p99 %.2f\n", hdr ? "HLG" : "plain", N[j], sum / K, d[K * 95 / 100], d[K * 99 / 100], g[K * 95 / 100], g[K * 99 / 100]); }
++	}
++}
+-- 
+2.50.1
+
