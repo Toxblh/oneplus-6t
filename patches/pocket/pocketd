@@ -156,7 +156,7 @@ def ask_proximity():
 
 def near_events(s, uid, timeout):
     import see
-    return [dict(see.parse(p)).get(1) == 1 for u, mid, _, p in s.recv(timeout) or []
+    return [see.near(see.parse(p)) for u, mid, _, p in s.recv(timeout) or []
             if u == uid and mid == NEAR_EVENT]
 
 
