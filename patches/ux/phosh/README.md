@@ -1,4 +1,4 @@
-# phosh op6t10: подписи плиток, фонарик и камера на экране блокировки, кнопка питания
+# phosh op6t12: подписи плиток, фонарик и камера на экране блокировки, кнопка питания
 
 Четыре патча поверх `0.59.0-alt1.op6t6` (spec и патчи 10-15: `../../smooth/phosh`, `../../fingerprint/phosh`, `../../display/phosh`, `../../aod/phosh`).
 
@@ -36,7 +36,7 @@
 Пакеты лежат на телефоне в `~/ux-shell/rpm/RPMS`. Перезапуск закрывает открытые программы.
 
     cd ~/ux-shell/rpm/RPMS
-    sudo rpm -Uvh aarch64/{phosh,libphosh,phosh-devel}-0.59.0-alt1.op6t10.aarch64.rpm noarch/phosh-data-0.59.0-alt1.op6t10.noarch.rpm
+    sudo rpm -Uvh aarch64/{phosh,libphosh,phosh-devel}-0.59.0-alt1.op6t12.aarch64.rpm noarch/phosh-data-0.59.0-alt1.op6t12.noarch.rpm
     sudo systemctl restart phrog
 
 Откат: те же пакеты op6t6 из `~/op6t-k/next/display/rpm/RPMS` с `rpm -Uvh --oldpackage`, затем `systemctl restart phrog`.
@@ -55,3 +55,9 @@
     gsettings set mobi.phosh.shell favorites "['org.gnome.Calls.desktop', 'sm.puri.Chatty.desktop', 'chromium.desktop', 'ru.toxblh.CameraPPP.desktop']"
 
 Телефон, сообщения, браузер по умолчанию, камера. Контакты уходят в общий список: они есть внутри «Звонков». Откат: `gsettings reset mobi.phosh.shell favorites`.
+
+## Патч 20: пароль после включения
+
+`phosh-0.59-passcode-after-boot.patch`. Сеанс теперь начинается сразу под экраном блокировки (`../../fast-boot`), поэтому отпечаток предлагается только после первого
+ввода пароля в этом входе, как в Android. Отметка: `$XDG_RUNTIME_DIR/phosh-passcode-given`, исчезает с перезагрузкой. Заодно logind узнаёт, что экран заблокирован с самого
+запуска: раньше `LockedHint` оставался `no`. Проверено 26.12: после перезагрузки `LockedHint=yes`, значка отпечатка нет.

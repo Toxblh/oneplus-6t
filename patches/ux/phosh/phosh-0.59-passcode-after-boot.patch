@@ -1,0 +1,59 @@
+--- a/src/lockscreen.c	2026-12-26 19:50:28.377727516 +0000
++++ b/src/lockscreen.c	2026-12-26 19:50:28.405356279 +0000
+@@ -898,6 +898,14 @@
+ }
+ 
+ 
++/* Exists once the passcode was typed in this login: until then the fingerprint isn't enough */
++static char *
++fp_passcode_marker (void)
++{
++  return g_build_filename (g_get_user_runtime_dir (), "phosh-passcode-given", NULL);
++}
++
++
+ static void
+ on_auth_authenticate_ready (GObject *source_object, GAsyncResult *result, gpointer user_data)
+ {
+@@ -915,6 +923,9 @@
+   }
+ 
+   if (authenticated) {
++    g_autofree char *marker = fp_passcode_marker ();
++
++    g_file_set_contents (marker, "", 0, NULL);
+     g_signal_emit (self, signals[LOCKSCREEN_UNLOCK], 0);
+   } else {
+     /* give visual feedback on error */
+@@ -1390,6 +1401,7 @@
+ static void
+ phosh_lockscreen_constructed (GObject *object)
+ {
++  g_autofree char *marker = fp_passcode_marker ();
+   PhoshLockscreen *self = PHOSH_LOCKSCREEN (object);
+   PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
+   PhoshWallClock *wall_clock = phosh_wall_clock_get_default ();
+@@ -1499,7 +1511,10 @@
+   phosh_lockscreen_add_background (self);
+   setup_shortcuts (self);
+ 
+-  g_bus_get (G_BUS_TYPE_SYSTEM, NULL, on_fp_system_bus, g_object_ref (self));
++  /* The greeter has asked for the passcode already */
++  if (g_file_test (marker, G_FILE_TEST_EXISTS) ||
++      phosh_shell_started_by_display_manager (phosh_shell_get_default ()))
++    g_bus_get (G_BUS_TYPE_SYSTEM, NULL, on_fp_system_bus, g_object_ref (self));
+ }
+ 
+ static void
+--- a/src/screen-saver-manager.c	2026-12-26 19:57:28.425691615 +0000
++++ b/src/screen-saver-manager.c	2026-12-26 19:57:28.453118361 +0000
+@@ -806,6 +806,9 @@
+     "swapped-object-signal::lock", G_CALLBACK (on_logind_lock), self,
+     "swapped-object-signal::unlock", G_CALLBACK (on_logind_unlock), self,
+     NULL);
++
++  /* The shell locks at startup, before this proxy is there */
++  on_lockscreen_manager_locked_changed (self);
+ }
+ 
+ 

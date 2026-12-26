@@ -29,7 +29,7 @@
 
 Name: phosh
 Version: %ver_major.0
-Release: alt1.op6t10%beta
+Release: alt1.op6t12%beta
 
 Summary: A pure Wayland shell for mobile devices
 License: GPL-3.0-or-later
@@ -72,6 +72,7 @@ Patch16: %name-0.59-quick-setting-labels.patch
 Patch17: %name-0.59-lockscreen-shortcuts.patch
 Patch18: %name-0.59-power-button-gestures.patch
 Patch19: %name-0.59-camera-over-lockscreen.patch
+Patch20: %name-0.59-passcode-after-boot.patch
 
 %define gmobile_ver 0.1.0
 %define feedback_ver 0.7.0
@@ -223,6 +224,7 @@ mv libcall-ui-%callui_ver subprojects/libcall-ui
 %patch17 -p1 -b .shortcuts
 %patch18 -p1 -b .power
 %patch19 -p1 -b .lockcam
+%patch20 -p1 -b .passcode
 sed -i 's|\(User=\)1000|\1%dev_uid|' data/%name.service
 # full path to capsh
 sed -i 's|\(capsh\)|/sbin/\1|' data/%name.service
@@ -375,6 +377,9 @@ xvfb-run %__meson_test
 }
 
 %changelog
+* Sat Dec 26 2026 OnePlus 6T local build <root@localhost> 0.59.0-alt1.op6t12
+- lock screen: the fingerprint works only after the passcode was typed once in this login
+
 * Sat Dec 26 2026 OnePlus 6T local build <root@localhost> 0.59.0-alt1.op6t10
 - lock screen: the camera opens above it without unlocking (X-Phosh-Locked-Exec)
 - lock screen: the fingerprint sensor is off after 20 s of the always-on clock
