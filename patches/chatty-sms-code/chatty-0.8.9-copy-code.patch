@@ -1,0 +1,329 @@
+SMS: a "Copy 123456" button for confirmation codes in the notification
+
+- chatty_utils_find_code(): the 4-8 digits closest to a word like "code" that
+  aren't a sum, link, phone number, date or time. The rules follow code() in
+  rust/src/sms.rs of niti-caller, GPL-3.0-or-later (same as Chatty):
+  https://altlinux.space/cheetah/niti-caller, d37ceaacecde. Written anew with GRegex.
+- app.copy-code runs wl-copy as Wayland ignores clipboard changes of
+  programs without the focus.
+- phosh's lock screen hides buttons together with the text of the message, so
+  the code isn't shown there. The desktop file must not have an
+  X-Phosh-Lockscreen-Actions that matches app.copy-code.
+
+diff -urN a/po/ru.po b/po/ru.po
+--- a/po/ru.po	2026-02-28 12:23:37.000000000 +0000
++++ b/po/ru.po	2026-12-27 16:06:11.022437994 +0000
+@@ -560,6 +560,12 @@
+ msgid "Message Received"
+ msgstr "Получено сообщение"
+ 
++#. TRANSLATORS: %s is a confirmation code from an SMS, e.g. "Copy 123456"
++#: src/chatty-notification.c:238
++#, c-format
++msgid "Copy %s"
++msgstr "Скопировать %s"
++
+ #: src/chatty-notification.c:188
+ msgid "Audio File"
+ msgstr "Аудиофайл"
+diff -urN a/src/chatty-application.c b/src/chatty-application.c
+--- a/src/chatty-application.c	2026-02-28 12:23:37.000000000 +0000
++++ b/src/chatty-application.c	2026-12-27 16:06:11.020411681 +0000
+@@ -363,10 +363,33 @@
+   return 0;
+ }
+ 
++static void
++chatty_application_copy_code (GSimpleAction *action,
++                              GVariant      *parameter,
++                              gpointer       user_data)
++{
++  const char *code = g_variant_get_string (parameter, NULL);
++  g_autoptr(GSubprocess) wl_copy = NULL;
++  g_autoptr(GError) error = NULL;
++
++  /* The button is in the shell so none of our windows has the focus and Wayland
++   * compositors ignore gdk_clipboard_set_text (). wl-copy isn't bound to that. */
++  wl_copy = g_subprocess_new (G_SUBPROCESS_FLAGS_STDIN_PIPE, &error,
++                              "wl-copy", "--type", "text/plain", NULL);
++  if (wl_copy) {
++    g_subprocess_communicate_utf8_async (wl_copy, code, NULL, NULL, NULL);
++    return;
++  }
++
++  g_warning ("Failed to run wl-copy: %s", error->message);
++  gdk_clipboard_set_text (gdk_display_get_clipboard (gdk_display_get_default ()), code);
++}
++
+ static const GActionEntry app_entries[] = {
+   { "about", chatty_application_show_about },
+   { "help", chatty_application_show_help, },
+   { "open-chat", chatty_application_open_chat, "(ssi)" },
++  { "copy-code", chatty_application_copy_code, "s" },
+   { "show-window", chatty_application_show_window }
+ };
+ 
+diff -urN a/src/chatty-notification.c b/src/chatty-notification.c
+--- a/src/chatty-notification.c	2026-02-28 12:23:37.000000000 +0000
++++ b/src/chatty-notification.c	2026-12-27 16:15:28.420387409 +0000
+@@ -102,11 +102,24 @@
+ static void
+ chatty_notification_init (ChattyNotification *self)
+ {
++}
++
++/* Buttons can't be removed from a GNotification so every message gets a new one */
++static void
++chatty_notification_reset (ChattyNotification *self)
++{
++  g_clear_object (&self->notification);
+   self->notification = g_notification_new ("chatty");
+ 
+ #if GLIB_CHECK_VERSION(2,70,0)
+   g_notification_set_category (self->notification, "im.received");
+ #endif
++
++  if (self->chat)
++    g_notification_set_default_action_and_target (self->notification, "app.open-chat",
++                                                  "(ssi)", self->chat_name,
++                                                  chatty_item_get_username (CHATTY_ITEM (self->chat)),
++                                                  chatty_item_get_protocols (CHATTY_ITEM (self->chat)));
+ }
+ 
+ ChattyNotification *
+@@ -125,11 +138,6 @@
+                            G_CALLBACK (notification_chat_changed_cb),
+                            self, G_CONNECT_SWAPPED);
+ 
+-  g_notification_set_default_action_and_target (self->notification, "app.open-chat",
+-                                                "(ssi)", self->chat_name,
+-                                                chatty_item_get_username (CHATTY_ITEM (chat)),
+-                                                chatty_item_get_protocols (CHATTY_ITEM (chat)));
+-
+   return self;
+ }
+ 
+@@ -146,6 +154,8 @@
+   g_return_if_fail (CHATTY_IS_NOTIFICATION (self));
+   g_return_if_fail (CHATTY_IS_MESSAGE (message));
+ 
++  chatty_notification_reset (self);
++
+   if (name)
+     title = g_strdup_printf (_("New message from %s"), name);
+   else
+@@ -212,6 +222,19 @@
+     g_notification_set_body (self->notification, message_unread);
+   }
+ 
++  if (is_sms) {
++    g_autofree char *code = chatty_utils_find_code (chatty_message_get_text (message));
++
++    if (code) {
++      /* TRANSLATORS: %s is a confirmation code from an SMS, e.g. "Copy 123456" */
++      g_autofree char *label = g_strdup_printf (_("Copy %s"), code);
++
++      /* phosh's lock screen hides this together with the body. Don't add it to
++       * X-Phosh-Lockscreen-Actions in the desktop file: that would show both */
++      g_notification_add_button_with_target (self->notification, label, "app.copy-code", "s", code);
++    }
++  }
++
+   g_notification_set_title (self->notification, title);
+   g_notification_set_priority (self->notification, G_NOTIFICATION_PRIORITY_HIGH);
+ 
+diff -urN a/src/chatty-utils.c b/src/chatty-utils.c
+--- a/src/chatty-utils.c	2026-02-28 12:23:37.000000000 +0000
++++ b/src/chatty-utils.c	2026-12-27 16:06:11.017390070 +0000
+@@ -247,6 +247,111 @@
+   return g_string_free (str, FALSE);
+ }
+ 
++/* Everything with digits that isn't a code. PCRE skips what matches here and
++ * continues behind it, so a phone number isn't searched for a code either. */
++#define NOT_A_CODE                                                               \
++  "(?:"                                                                          \
++  "\\S*://\\S+|[\\w-]+(?:\\.[\\w-]+)*\\.\\p{L}{2,}/\\S*"      /* links */        \
++  "|\\+[0-9](?:[\\s()-]*[0-9]){9,14}"                         /* phones */       \
++  "|(?<!\\w)8(?:[\\s()-]*[0-9]){10}(?!\\w)"                                      \
++  "|(?:\\bтел\\.|\\bзвоните|\\bна номер|\\bcall)\\s*(?:по\\s+)?[0-9]+"           \
++  "|[0-9]{4}(?:\\s[0-9]{4}){3}"                               /* cards */        \
++  "|\\b(?:карт|сч[её]т|заказ|договор|card|ending|account|order)\\w*"             \
++    "(?:\\s+in)?[\\s№#*•]*[0-9]+"                                                \
++  "|(?:[$€£₽№]|\\b(?:rub|eur|usd))\\s*[0-9][0-9.,]*"          /* sums */         \
++  "|(?:[0-9]{1,3}(?:\\s[0-9]{3})+|[0-9]+)(?:[.,][0-9]{1,2})?"                    \
++    "\\s*(?:[$€£₽%]|(?:руб|rub|eur|usd|балл|бонус)|(?:р|г|год|года)\\b)"         \
++  "|[0-9]{1,4}(?:([./-])[0-9]{1,2}\\g{-1}[0-9]{2,4}|:[0-9]{2})(?!\\w)" /* dates */ \
++  "|\\b(?:янв|фев|мар|апр|ма[йя]|июн|июл|авг|сен|окт|ноя|дек)\\w*\\s+20[0-9]{2}" \
++  ")(*SKIP)(*FAIL)"
++
++#define CODE                                                                     \
++  "(?<![\\w+*•/=]|[0-9][.,:-])"                                                  \
++  "((?<![0-9]\\s)[0-9]{3}[\\s-][0-9]{3}(?![\\s-]?[0-9])|[0-9]{4,8})"             \
++  "(?!\\w|/|[.,:-][0-9]|\\.(?-i:\\p{Ll}))"
++
++#define CODE_WORD \
++  "\\b(?:код(?!екс)|kod\\b|парол|parol|пин\\b|пин-|pin\\b|otp\\b|(?:pass|auth)?code|password|verif|codice)\\w*"
++
++/**
++ * chatty_utils_find_code:
++ * @message: (nullable): The plain text of a message
++ *
++ * Find the confirmation code in a message: the 4 to 8 digits next to a word
++ * like "code" that aren't a sum, a phone number, a date or part of a link.
++ *
++ * Returns: (transfer full) (nullable): The digits of the code
++ */
++char *
++chatty_utils_find_code (const char *message)
++{
++  static GRegex *word_regex, *code_regex;
++  g_autoptr(GArray) words = NULL;
++  g_autoptr(GMatchInfo) word = NULL;
++  g_autoptr(GMatchInfo) code = NULL;
++  g_autofree char *best = NULL;
++  glong best_distance = 80; /* Further away has nothing to do with the word */
++  int start, end;
++
++  if (!message || !g_utf8_validate (message, -1, NULL))
++    return NULL;
++
++  if (g_once_init_enter_pointer (&word_regex)) {
++    code_regex = g_regex_new (NOT_A_CODE "|" CODE, G_REGEX_CASELESS | G_REGEX_OPTIMIZE, 0, NULL);
++    g_once_init_leave_pointer (&word_regex,
++                               g_regex_new (CODE_WORD, G_REGEX_CASELESS | G_REGEX_OPTIMIZE, 0, NULL));
++  }
++  g_return_val_if_fail (code_regex && word_regex, NULL);
++
++  words = g_array_new (FALSE, FALSE, sizeof (int));
++  g_regex_match (word_regex, message, 0, &word);
++  for (; g_match_info_matches (word); g_match_info_next (word, NULL)) {
++    g_match_info_fetch_pos (word, 0, &start, &end);
++    g_array_append_val (words, start);
++    g_array_append_val (words, end);
++  }
++
++  if (!words->len)
++    return NULL;
++
++  g_regex_match (code_regex, message, 0, &code);
++  for (; g_match_info_matches (code); g_match_info_next (code, NULL)) {
++    g_match_info_fetch_pos (code, 0, &start, &end);
++
++    for (guint i = 0; i < words->len; i += 2) {
++      int word_start = g_array_index (words, int, i), word_end = g_array_index (words, int, i + 1);
++      int from = MIN (end, word_end), to = MAX (start, word_start);
++      glong distance = g_utf8_pointer_to_offset (message + from, message + to);
++
++      /* Another sentence only counts if there's nothing better */
++      for (int j = from; j < to; j++) {
++        if (strchr (".!?\n", message[j])) {
++          distance += 40;
++          break;
++        }
++      }
++
++      if (distance < best_distance) {
++        best_distance = distance;
++        g_free (best);
++        best = g_match_info_fetch (code, 0);
++      }
++    }
++  }
++
++  if (!best)
++    return NULL;
++
++  /* "123-456" and "123 456" are typed without the separator */
++  if (!g_ascii_isdigit (best[3])) {
++    const char *second = g_utf8_next_char (best + 3);
++
++    return g_strdup_printf ("%.3s%s", best, second);
++  }
++
++  return g_steal_pointer (&best);
++}
++
+ char *
+ chatty_utils_vcard_get_contact_title (GFile* vcard)
+ {
+diff -urN a/src/chatty-utils.h b/src/chatty-utils.h
+--- a/src/chatty-utils.h	2026-02-28 12:23:37.000000000 +0000
++++ b/src/chatty-utils.h	2026-12-27 16:06:11.017001764 +0000
+@@ -23,6 +23,7 @@
+                              char       **end);
+ char *chatty_utils_strip_utm_from_url (const char *url_to_parse);
+ char *chatty_utils_strip_utm_from_message (const char *message);
++char *chatty_utils_find_code (const char *message);
+ char *chatty_utils_vcard_get_contact_title (GFile* vcard);
+ char *chatty_utils_vcal_get_event_title (GFile* vcal);
+ char *chatty_utils_check_phonenumber (const char *phone_number,
+diff -urN a/tests/utils.c b/tests/utils.c
+--- a/tests/utils.c	2026-02-28 12:23:37.000000000 +0000
++++ b/tests/utils.c	2026-12-27 16:06:11.023674762 +0000
+@@ -423,6 +423,57 @@
+   }
+ }
+ 
++static void
++test_message_find_code (void)
++{
++  /* All of these are made up */
++  const char *array[][2] = {
++    { "Код: 123456", "123456" },
++    { "Код:123456.Никому его не сообщайте", "123456" },
++    { "4821 — код для входа. Никому его не сообщайте.", "4821" },
++    { "Your code is 123-456", "123456" },
++    { "Код 123\u00a0456 действует 5 минут", "123456" },
++    { "G-482913 is your verification code", "482913" },
++    { "<#> 55012 is your Example code. FA+9qCX9VSu", "55012" },
++    { "Списание 1500 руб. Код: 7719", "7719" },
++    { "Спишем 15 000р. в Магазин 24. Код подтверждения 90417", "90417" },
++    { "Перевод 15000. Код подтверждения операции: 7719", "7719" },
++    { "Пароль 88120455. Не сообщайте, звоните 88005550190", "88120455" },
++    { "Вход 27.12.2026 в 18:30 с карты *4412, код 603318", "603318" },
++    { "Код для оплаты заказа 12345: 7719", "7719" },
++    { "Код подтверждения телефона: 482913", "482913" },
++    { "Vash kod: 4410. example.com/r/99812", "4410" },
++    { "Никому не говорите код! 204060\n\n@example.com #204060", "204060" },
++    { "Your PIN is 0042, valid until 2026-12-31", "0042" },
++    { "Одноразовый пароль для входа в личный кабинет: 12345678", "12345678" },
++    /* No code */
++    { NULL, NULL },
++    { "", NULL },
++    { "Покупка 1500 руб. Баланс 23800,50 р.", NULL },
++    { "Встречаемся в 1830 у входа", NULL },
++    { "Код домофона спроси у +79165550123", NULL },
++    { "Код домофона спроси, 8 (916) 555-01-23", NULL },
++    { "Код в письме, ссылка example.com/t/81234", NULL },
++    { "Не сообщайте код. https://example.com/?code=81234", NULL },
++    { "Код действует до 12.05.2026", NULL },
++    { "Никому не говорите код из SMS! Карта 4412, остаток 10 500 ₽", NULL },
++    { "Не сообщайте пароль. Звоните 0611 или 8-800-555-01-90", NULL },
++    { "Код 123456789012", NULL },
++    { "Код 123 456 789", NULL },
++    { "Кодекс 2026 года", NULL },
++    { "Shipping 12345 today", NULL },
++    { "\xff code 1234", NULL },
++  };
++
++  for (guint i = 0; i < G_N_ELEMENTS (array); i++) {
++    g_autofree char *code = chatty_utils_find_code (array[i][0]);
++
++    if (g_strcmp0 (code, array[i][1]))
++      g_test_message ("In '%s'", array[i][0]);
++    g_assert_cmpstr (code, ==, array[i][1]);
++  }
++}
++
+ int
+ main (int   argc,
+       char *argv[])
+@@ -436,6 +487,7 @@
+   g_test_add_func ("/utils/jabber_id_strip", test_utils_jabber_id_strip);
+   g_test_add_func ("/message-text/strip_utmstrip_utm_from_url", test_message_strip_utm_from_url);
+   g_test_add_func ("/message-text/strip_utmstrip_utm_from_message", test_message_strip_utm_from_message);
++  g_test_add_func ("/message-text/find_code", test_message_find_code);
+   g_test_add_func ("/utils/find_contact_name", test_vcard_find_vcard_contact_name);
+   g_test_add_func ("/utils/find_calendar_event_name", test_vcal_find_vcal_event_name);
+ 

@@ -26,7 +26,7 @@
 
 Name: phoc
 Version: %ver_major.0
-Release: alt1.op6t1%beta
+Release: alt1.op6t2%beta
 
 Summary: Display compositor designed for mobile devices
 License: GPL-3.0-or-later
@@ -45,6 +45,7 @@ Source: %name-%version%beta.tar
 Source3: gvdb-%gvdb_ver.tar
 Patch1: phoc-0.59.0-keymap-after-keyboard-removal.patch
 Patch2: phoc-0.59.0-edge-gestures.patch
+Patch3: phoc-0.59.0-edge-gesture-palm.patch
 
 %define glib_ver 2.74
 %define gmobile_ver 0.1.0
@@ -114,6 +115,7 @@ popd}
 mv gvdb-%gvdb_ver subprojects/gvdb
 %patch1 -p1
 %patch2 -p1
+%patch3 -p1
 
 %build
 %add_optflags -Wno-error=switch
@@ -161,6 +163,9 @@ WLR_RENDERER=pixman xvfb-run %__meson_test
 %endif
 
 %changelog
+* Sun Dec 27 2026 OnePlus 6T <op6t@localhost> 0.59.0-alt1.op6t2
+- a hand resting on the screen no longer blocks the back gesture
+
 * Sat Dec 26 2026 OnePlus 6T <op6t@localhost> 0.59.0-alt1.op6t1
 - back gesture from the left and right edge, switch applications by swiping on the home bar
 - keep a current keyboard when one goes away (Chromium crashed without keymap)

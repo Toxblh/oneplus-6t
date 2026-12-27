@@ -1,0 +1,250 @@
+diff -urN -x subprojects a/src/edge-gesture.c b/src/edge-gesture.c
+--- a/src/edge-gesture.c	2026-12-27 15:59:01.044514806 +0000
++++ b/src/edge-gesture.c	2026-12-27 15:59:01.077082425 +0000
+@@ -16,6 +16,7 @@
+ #include "layer-surface.h"
+ #include "output.h"
+ #include "server.h"
++#include "touch-point.h"
+ #include "utils.h"
+ #include "view.h"
+ 
+@@ -34,6 +35,7 @@
+ #define SWITCH_COMMIT     48
+ #define SWITCH_MAX_MS     800
+ #define LONG_PRESS_MS     400  /* Resting longer is a long press or text selection */
++#define PALM_MS           350  /* A touch resting longer is the hand holding the phone */
+ #define INDICATOR_SIZE    40
+ 
+ /**
+@@ -288,6 +290,53 @@
+ }
+ 
+ 
++static GHashTable *
++get_touch_points (PhocEdgeGesture *self)
++{
++  return phoc_cursor_get_touch_points (self->seat->cursor);
++}
++
++
++static gboolean
++is_palm (PhocTouchPoint *point, uint32_t time)
++{
++  return time - point->rest_time > PALM_MS;
++}
++
++
++static gboolean
++only_palms_besides (PhocEdgeGesture *self, int touch_id, uint32_t time)
++{
++  GHashTableIter iter;
++  PhocTouchPoint *point;
++
++  g_hash_table_iter_init (&iter, get_touch_points (self));
++  while (g_hash_table_iter_next (&iter, NULL, (gpointer *)&point)) {
++    if (point->touch_id != touch_id && !is_palm (point, time))
++      return FALSE;
++  }
++
++  return TRUE;
++}
++
++
++/* Several moving fingers: that's a pinch or the like. */
++static void
++abort_gesture (PhocEdgeGesture *self)
++{
++  if (!self->active) {
++    reset (self);
++    return;
++  }
++
++  /* Stay active so the canceled touch point isn't picked up again */
++  self->armed = FALSE;
++  if (self->indicator)
++    phoc_bling_unmap (PHOC_BLING (self->indicator));
++  self->kind = GESTURE_NONE;
++}
++
++
+ static gboolean
+ osk_is_visible (PhocOutput *output)
+ {
+@@ -445,21 +494,19 @@
+   struct wlr_box box;
+   double sx, sy;
+   int width;
++  PhocTouchPoint *point = g_hash_table_lookup (get_touch_points (self), GINT_TO_POINTER (touch_id));
+ 
+-  /* A second finger: that's a pinch or the like. */
+-  if (self->kind != GESTURE_NONE) {
+-    /* Stay active so the canceled touch point isn't picked up again */
+-    self->armed = FALSE;
+-    if (self->indicator)
+-      phoc_bling_unmap (PHOC_BLING (self->indicator));
+-    if (!self->active)
+-      reset (self);
+-    else
+-      self->kind = GESTURE_NONE;
+-    return;
+-  }
++  g_return_if_fail (point);
++  point->rest_lx = lx;
++  point->rest_ly = ly;
++  point->rest_time = time;
++
++  /* Forget the touch we wait for: it either makes this a pinch or is itself
++   * a palm at the edge in which case the new one can still be a swipe */
++  if (self->kind != GESTURE_NONE)
++    abort_gesture (self);
+ 
+-  if (self->active || g_hash_table_size (phoc_cursor_get_touch_points (self->seat->cursor)) != 1)
++  if (self->active || !only_palms_besides (self, touch_id, time))
+     return;
+ 
+   /* Unfolded shell, lock screen, … have the focus */
+@@ -474,6 +521,7 @@
+   layer_surface = phoc_desktop_layer_surface_at (desktop, lx, ly, NULL, NULL);
+   if (layer_surface) {
+     if (g_strcmp0 (phoc_layer_surface_get_namespace (layer_surface), "phosh home") == 0 &&
++        g_hash_table_size (get_touch_points (self)) == 1 &&
+         g_settings_get_boolean (self->settings, "switch-gesture"))
+       self->kind = GESTURE_SWITCH;
+     return;
+@@ -514,11 +562,27 @@
+ phoc_edge_gesture_update (PhocEdgeGesture *self, int touch_id, double lx, double ly, uint32_t time)
+ {
+   struct wlr_seat *wlr_seat = self->seat->seat;
++  PhocTouchPoint *point = g_hash_table_lookup (get_touch_points (self), GINT_TO_POINTER (touch_id));
+   gboolean armed;
+   double dx, dy;
+ 
+-  if (self->kind == GESTURE_NONE || self->touch_id != touch_id)
++  g_return_val_if_fail (point, FALSE);
++  /* Palms wobble */
++  if (hypot (lx - point->rest_lx, ly - point->rest_ly) > SLOP) {
++    point->rest_lx = lx;
++    point->rest_ly = ly;
++    point->rest_time = time;
++  }
++
++  if (self->kind == GESTURE_NONE)
++    return FALSE;
++
++  if (self->touch_id != touch_id) {
++    /* Not a palm after all */
++    if (!is_palm (point, time))
++      abort_gesture (self);
+     return FALSE;
++  }
+ 
+   self->off_x = lx - self->start_x;
+   self->off_y = ly - self->start_y;
+diff -urN -x subprojects a/src/touch-point.h b/src/touch-point.h
+--- a/src/touch-point.h	2026-12-27 15:59:01.043514790 +0000
++++ b/src/touch-point.h	2026-12-27 15:59:01.075662632 +0000
+@@ -17,6 +17,11 @@
+ 
+   double lx;
+   double ly;
++
++  /* Where and since when the finger rests, see edge-gesture.c */
++  double   rest_lx;
++  double   rest_ly;
++  uint32_t rest_time;
+ } PhocTouchPoint;
+ 
+ GType           phoc_touch_point_get_type (void);
+diff -urN -x subprojects a/tests/test-edge-gesture.c b/tests/test-edge-gesture.c
+--- a/tests/test-edge-gesture.c	2026-12-27 15:59:01.048514870 +0000
++++ b/tests/test-edge-gesture.c	2026-12-27 16:04:34.089651960 +0000
+@@ -299,6 +299,88 @@
+   do_touch (UP, 0, 0, 0, 10);
+   assert_input (&input, 0, 2, 0);
+ 
++  /* A resting hand isn't a second finger, even when it wobbles */
++  do_touch (DOWN, 1, 700, 500, 10);
++  do_touch (MOTION, 1, 706, 503, 200);
++  do_touch (MOTION, 1, 700, 500, 200);
++  swipe (3, 300, 150, 310, 150);
++  assert_input (&input, 1, 0, 1);
++  /* The canceled hand is still there: goes back again, a tap is still a tap */
++  swipe (WIDTH - 3, 300, WIDTH - 150, 290, 150);
++  assert_input (&input, 1, 0, 1);
++  swipe (3, 300, 5, 301, 50);
++  assert_input (&input, 0, 1, 0);
++  do_touch (UP, 1, 0, 0, 10);
++  assert_input (&input, 0, 0, 0);
++
++  /* Same when the hand is at the edge itself */
++  do_touch (DOWN, 1, WIDTH - 3, 500, 10);
++  do_touch (MOTION, 1, WIDTH - 5, 500, 400);
++  swipe (WIDTH - 3, 200, WIDTH - 150, 200, 150);
++  assert_input (&input, 1, 0, 1);
++  /* …and when it wobbles or gets lifted during the swipe */
++  do_touch (DOWN, 0, 3, 300, 10);
++  do_touch (MOTION, 1, WIDTH - 8, 505, 10);
++  do_touch (MOTION, 0, 100, 300, 20);
++  do_touch (MOTION, 0, 150, 300, 20);
++  do_touch (UP, 1, 0, 0, 10);
++  do_touch (UP, 0, 0, 0, 10);
++  assert_input (&input, 1, 0, 1);
++
++  /* Two hands resting */
++  do_touch (DOWN, 1, 700, 500, 10);
++  do_touch (DOWN, 2, 200, 500, 10);
++  do_touch (MOTION, 2, 201, 500, 400);
++  swipe (3, 300, 150, 310, 150);
++  assert_input (&input, 1, 0, 1);
++  do_touch (UP, 1, 0, 0, 10);
++  do_touch (UP, 2, 0, 0, 10);
++  assert_input (&input, 0, 0, 0);
++
++  /* A finger that didn't rest long enough */
++  do_touch (DOWN, 1, 700, 500, 10);
++  do_touch (MOTION, 1, 701, 500, 200);
++  swipe (3, 300, 150, 310, 100);
++  do_touch (UP, 1, 0, 0, 10);
++  assert_input (&input, 0, 2, 0);
++
++  /* A finger that rested but just scrolled */
++  do_touch (DOWN, 1, 700, 500, 10);
++  do_touch (MOTION, 1, 700, 501, 600);
++  do_touch (MOTION, 1, 700, 400, 50);
++  swipe (3, 300, 150, 310, 150);
++  do_touch (UP, 1, 0, 0, 10);
++  assert_input (&input, 0, 2, 0);
++
++  /* Pinch from the edge */
++  do_touch (DOWN, 0, 3, 300, 10);
++  do_touch (DOWN, 1, 400, 300, 10);
++  for (int i = 1; i <= 10; i++) {
++    do_touch (MOTION, 0, 3 + i * 15, 300, 10);
++    do_touch (MOTION, 1, 400 - i * 15, 300, 5);
++  }
++  do_touch (UP, 0, 0, 0, 10);
++  do_touch (UP, 1, 0, 0, 10);
++  assert_input (&input, 0, 2, 0);
++
++  /* Pinch that starts with one finger resting: maybe canceled but never goes back */
++  do_touch (DOWN, 1, 400, 300, 10);
++  do_touch (MOTION, 1, 401, 300, 500);
++  do_touch (DOWN, 0, 3, 300, 10);
++  for (int i = 1; i <= 10; i++) {
++    do_touch (MOTION, 0, 3 + i * 15, 300, 10);
++    do_touch (MOTION, 1, 400 - i * 15, 300, 5);
++  }
++  do_touch (UP, 0, 0, 0, 10);
++  do_touch (UP, 1, 0, 0, 10);
++  wl_display_roundtrip (globals->display);
++  g_assert_cmpint (input.n_keys, ==, 0);
++  input.n_up = input.n_cancel = 0;
++
++  /* Nothing sticks */
++  swipe (3, 300, 150, 310, 150);
++  assert_input (&input, 1, 0, 1);
++
+   /* GTK applications */
+   gtk_surface = gtk_shell1_get_gtk_surface (globals->gtk_shell1, xs->wl_surface);
+   wl_display_roundtrip (globals->display);
