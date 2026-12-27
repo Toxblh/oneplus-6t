@@ -1,0 +1,14 @@
+Films turned by newer gtk4paintablesink are not turned twice
+
+--- a/src/viewer.c
++++ b/src/viewer.c
+@@ -567,7 +567,8 @@
+ 		break;
+ 	case GST_MESSAGE_TAG: {
+ 		GstTagList *tl = NULL; char *o = NULL; gst_message_parse_tag(m, &tl);
+-		if (gst_tag_list_get_string(tl, "image-orientation", &o)) { v->vrot = !strcmp(o, "rotate-90") ? 90 : !strcmp(o, "rotate-180") ? 180 : !strcmp(o, "rotate-270") ? 270 : 0; g_free(o); video_size(v); }
++		/* newer gtk4paintablesink turns the picture itself: twice would be on its side again */
++		if (!g_object_class_find_property(G_OBJECT_GET_CLASS(v->vpaint), "orientation") && gst_tag_list_get_string(tl, "image-orientation", &o)) { v->vrot = !strcmp(o, "rotate-90") ? 90 : !strcmp(o, "rotate-180") ? 180 : !strcmp(o, "rotate-270") ? 270 : 0; g_free(o); video_size(v); }
+ 		gst_tag_list_unref(tl);
+ 	} break;
+ 	default: return G_SOURCE_CONTINUE;
