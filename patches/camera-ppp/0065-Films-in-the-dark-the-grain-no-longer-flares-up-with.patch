@@ -1,0 +1,77 @@
+From 796360d20a7b3428d84fab206bc59ff179ea429f Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sun, 27 Dec 2026 22:55:22 +0000
+Subject: [PATCH] Films in the dark: the grain no longer flares up with every
+ key picture, no noisy beginning
+
+---
+ src/video.c | 18 +++++++++++-------
+ 1 file changed, 11 insertions(+), 7 deletions(-)
+
+diff --git a/src/video.c b/src/video.c
+index d3a2f62..b8e9fcf 100644
+--- a/src/video.c
++++ b/src/video.c
+@@ -243,7 +243,7 @@ static void enc_free(Encoder *e)
+ static gboolean enc_queue_coded(Encoder *e, int i) { struct v4l2_plane p = { .length = e->clen[i] }; struct v4l2_buffer b = { .index = i, .type = CAPTURE, .memory = V4L2_MEMORY_MMAP, .length = 1, .m.planes = &p }; return ioctl(e->fd, VIDIOC_QBUF, &b) == 0; }
+ /* the driver makes only the first picture an IDR, and a film without them cannot be wound: ask for one every 30 pictures */
+ static int enc_queue(Encoder *e, struct v4l2_buffer *b) { if (e->fed++ % (e->lead ? GROUP : e->group ? e->group : 30) == 0) ppp_set_ctrl(e->fd, V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, 1); return ioctl(e->fd, VIDIOC_QBUF, b); }
+-static Encoder *enc_new(int w, int h, int fps, int bitrate, int nf, gboolean ten)
++static Encoder *enc_new(int w, int h, int fps, int bitrate, int nf, gboolean ten, gboolean dark)
+ {
+ 	Encoder *e = g_new0(Encoder, 1); e->nf = nf; g_queue_init(&e->out); e->fd = -1; e->rate = 30; e->slow = 1; for (int i = 0; i < NF; i++) e->dma[i] = -1; const char *step = "open";
+ 	if ((e->fd = enc_open()) < 0) goto bad; e->ten = ten;
+@@ -254,7 +254,9 @@ static Encoder *enc_new(int w, int h, int fps, int bitrate, int nf, gboolean ten
+ 	if (strstr((char *) cap.driver, "venus")) { /* rows come in groups of 32, and without the cut-out the film has 1088 of them */
+ 		struct v4l2_selection cut = { .type = V4L2_BUF_TYPE_VIDEO_OUTPUT, .target = V4L2_SEL_TGT_CROP, .r = { 0, 0, w, h } }; step = "cut-out"; if (ioctl(e->fd, VIDIOC_S_SELECTION, &cut)) goto bad; e->chroma = e->stride * ((h + 31) & ~31); }
+ 	struct v4l2_streamparm sp = { .type = OUT }; sp.parm.output.timeperframe = (struct v4l2_fract) { 1, fps }; ioctl(e->fd, VIDIOC_S_PARM, &sp);
+-	ppp_set_ctrl(e->fd, V4L2_CID_MPEG_VIDEO_BITRATE, bitrate); ppp_set_ctrl(e->fd, V4L2_CID_MPEG_VIDEO_GOP_SIZE, 300); if (HEVC(w, h, ten)) ppp_set_ctrl(e->fd, V4L2_CID_MPEG_VIDEO_HEVC_LEVEL, V4L2_MPEG_VIDEO_HEVC_LEVEL_5_1); /* main tier: up to 40 Mbit/s */ else ppp_set_ctrl(e->fd, V4L2_CID_MPEG_VIDEO_H264_LEVEL, w * h * fps > 63000000 ? V4L2_MPEG_VIDEO_H264_LEVEL_5_1 : V4L2_MPEG_VIDEO_H264_LEVEL_4_0); ppp_set_ctrl(e->fd, V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, 1);
++	ppp_set_ctrl(e->fd, V4L2_CID_MPEG_VIDEO_BITRATE, bitrate); ppp_set_ctrl(e->fd, V4L2_CID_MPEG_VIDEO_GOP_SIZE, 300);
++	/* Left alone it writes each key picture with all its noise and smooths the ones after it: in the dark the grain flared up three times a second, 2.2 against .5 */
++	if (dark) ppp_set_ctrl(e->fd, HEVC(w, h, ten) ? V4L2_CID_MPEG_VIDEO_HEVC_MIN_QP : V4L2_CID_MPEG_VIDEO_H264_MIN_QP, h > 1080 ? 28 : 22); /* with 28 there 1080p had 5 KB a picture and no texture */ if (HEVC(w, h, ten)) ppp_set_ctrl(e->fd, V4L2_CID_MPEG_VIDEO_HEVC_LEVEL, V4L2_MPEG_VIDEO_HEVC_LEVEL_5_1); /* main tier: up to 40 Mbit/s */ else ppp_set_ctrl(e->fd, V4L2_CID_MPEG_VIDEO_H264_LEVEL, w * h * fps > 63000000 ? V4L2_MPEG_VIDEO_H264_LEVEL_5_1 : V4L2_MPEG_VIDEO_H264_LEVEL_4_0); ppp_set_ctrl(e->fd, V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, 1);
+ 	struct v4l2_requestbuffers q = { .count = nf, .type = OUT, .memory = V4L2_MEMORY_MMAP }; step = "raw buffers"; if (ioctl(e->fd, VIDIOC_REQBUFS, &q) || q.count < nf) goto bad;
+ 	for (int i = 0; i < nf; i++) { struct v4l2_exportbuffer x = { .type = OUT, .index = i, .flags = O_RDWR | O_CLOEXEC }; if (ioctl(e->fd, VIDIOC_EXPBUF, &x)) goto bad; e->dma[i] = x.fd; }
+ 	q = (struct v4l2_requestbuffers) { .count = NC, .type = CAPTURE, .memory = V4L2_MEMORY_MMAP }; step = "coded buffers"; if (ioctl(e->fd, VIDIOC_REQBUFS, &q) || q.count < NC) goto bad;
+@@ -486,7 +488,7 @@ static gboolean enc_give(Encoder *r, int o, GstClockTime at)
+ 	if (enc_queue(r, &b)) return FALSE; r->busy[o] = TRUE; r->inside++; return TRUE;
+ }
+ /* for live.c */
+-Encoder *ppp_enc_new(int w, int h, int fps, int bitrate, int buffers, int group, void (*take)(GstBuffer *, gpointer), gpointer data) { Encoder *e = enc_new(w, h, fps, bitrate, buffers, FALSE); if (e) { e->group = group; e->take = take; e->taker = data; e->rate = fps; } return e; }
++Encoder *ppp_enc_new(int w, int h, int fps, int bitrate, int buffers, int group, void (*take)(GstBuffer *, gpointer), gpointer data) { Encoder *e = enc_new(w, h, fps, bitrate, buffers, FALSE, FALSE); if (e) { e->group = group; e->take = take; e->taker = data; e->rate = fps; } return e; }
+ void ppp_enc_free(Encoder *e) { enc_free(e); }
+ int ppp_enc_plane(const Encoder *e, int i, int *stride, int *chroma) { *stride = e->stride; *chroma = e->chroma; return e->dma[i]; }
+ int ppp_enc_room(Encoder *e) { enc_drain(e, NULL, 0); for (int i = 0; i < e->nf; i++) if (!e->busy[i]) return i; return -1; }
+@@ -588,7 +590,7 @@ static gpointer film_raw(gpointer p)
+ 	Slowed slow = { 0 }; if (py && f->slow > 1 && !slowed_new(&slow, vs, w, h)) py = 0;
+ 	PppCamera *aside_of = py && c->mate ? ppp_duo_shadow(c->mate, v->orient) : NULL; /* the other camera in the corner */
+ 	Mean mean = { 0 }; if (py && f->mean > 1 && !mean_new(&mean, vs, w, h)) py = 0;
+-	Late late = { 0 }; gint64 beat = 0; for (;;) {
++	Late late = { 0 }; gint64 beat = 0; int fresh = 0; for (;;) {
+ 		RawJob *j = late.drawn ? g_async_queue_try_pop(s2.out) : NULL; if (!j) { late_give(v, &late); j = f->slow > 1 ? slowed_next(&slow, c, s2.out) : g_async_queue_pop(s2.out); }
+ 		if (slow.s) { slowed_draw(&slow, c, g, j, &(Out) { vao, cells, cfb, pc, py, pic, pfb, w, h, cw, ch, nf, fb, r }); if (j->last) { g_free(j); break; } g_atomic_int_inc(&v->read); g_free(j); continue; }
+ 		if (j->last) { late_give(v, &late); g_free(j); break; } v->gain = j->view.gain;
+@@ -596,7 +598,9 @@ static gpointer film_raw(gpointer p)
+ 		int o = nf; const View *q = &j->view;
+ 		r = pair[side]; if (pair[1]) enc_drain(pair[!side], GST_APP_SRC(v->src), 0);
+ 		if (ready) for (int k = 0; k < 3; k++) { enc_drain(r, GST_APP_SRC(v->src), k ? 20 : 0); for (o = 0; o < nf && r->busy[o]; o++); if (o < nf) break; }
+-		gint64 t0 = g_get_monotonic_time(); GstClockTime base = gst_element_get_base_time(v->pipe), now = (GstClockTime) j->ts * 1000; if (!base || now <= base) { if (j->from) ppp_ipe_done(g->ipe, j->from); if (j->raw) g_atomic_int_inc(&v->read); g_free(j); continue; }
++		gint64 t0 = g_get_monotonic_time(); GstClockTime base = gst_element_get_base_time(v->pipe), now = (GstClockTime) j->ts * 1000;
++		/* the IPE cleans by its past pictures and has none at first: in the dark a film began with a quarter of a second of noise */
++		if (!base || now <= base || (j->from && !v->frames && !late.drawn && j->view.gain > 3 && fresh++ < 14)) { if (j->from) ppp_ipe_done(g->ipe, j->from); if (j->raw) g_atomic_int_inc(&v->read); g_free(j); continue; }
+ 		if (ready && j->raw && o == nf) for (int k = 0; k < 50 && o == nf; k++) { enc_drain(r, GST_APP_SRC(v->src), 40); for (o = 0; o < nf && r->busy[o]; o++); } /* in memory nothing hurries */
+ 		glActiveTexture(GL_TEXTURE0); if (j->raw) ppp_upload(g, j->raw);
+ 		/* the IPE's picture is ready; the ISP's in good light goes straight to the encoder, else through the viewfinder's cleaning, for which 4K has no time */
+@@ -688,8 +692,8 @@ gboolean ppp_camera_record(PppCamera *c, const char *path, int orient, GError **
+ 	/* drawn the right way up. Not 4K: read across its rows a picture takes the GPU 4 ms more and holds up the IPE; there it stays a note in the file, as with other phones */
+ 	if (f && f->h <= 1080) { v->orient = orient; if (orient == 6 || orient == 8) { w = f->h; h = f->w; } orient = 1; }
+ 	/* without the ISP's ten bits HDR is developed from RAW, 4K only: Full HD is cleaned by the GPU there, in eight */
+-	const gboolean ten = f && ppp_film_hdr(f) && !c->mate /* the corner is drawn in eight bits */ && (f->h > 1080 || ppp_isp_ten(c)), two = f && f->w * f->h > 1920 * 1080 && f->fps > 30; Encoder *enc = enc_new(w, h, two ? f->fps / 2 : f ? f->fps : 30, two ? f->bitrate / 2 : f ? f->bitrate : 17000000, two ? NF : FEW, ten);
+-	if (enc && two) { enc->mate = enc_new(w, h, f->fps / 2, f->bitrate / 2, NF, ten); if (enc->mate) enc->lead = enc->mate->lead = enc; }
++	const gboolean ten = f && ppp_film_hdr(f) && !c->mate /* the corner is drawn in eight bits */ && (f->h > 1080 || ppp_isp_ten(c)), two = f && f->w * f->h > 1920 * 1080 && f->fps > 30; Encoder *enc = enc_new(w, h, two ? f->fps / 2 : f ? f->fps : 30, two ? f->bitrate / 2 : f ? f->bitrate : 17000000, two ? NF : FEW, ten, c->gain > 3);
++	if (enc && two) { enc->mate = enc_new(w, h, f->fps / 2, f->bitrate / 2, NF, ten, c->gain > 3); if (enc->mate) enc->lead = enc->mate->lead = enc; }
+ 	if (!enc) { g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "Аппаратный кодер видео недоступен"); return FALSE; }
+ 	/* EXIF orientation -> container rotation */
+ 	const char *turn = orient == 6 ? "rotate-90" : orient == 3 ? "rotate-180" : orient == 8 ? "rotate-270" : "rotate-0";
+-- 
+2.50.1
+
