@@ -1,0 +1,1 @@
+obj-m += lrme.o lrme-node.o
