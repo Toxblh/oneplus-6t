@@ -1,0 +1,379 @@
+From 00f1f929004e86646ce193f8ffd1c916253fae15 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sun, 27 Dec 2026 22:33:36 +0000
+Subject: [PATCH] Films in the dark: past pictures used again, no jump of the
+ light on a turn, no green or violet shadows
+
+---
+ src/camera-private.h |  4 ++--
+ src/camera.c         | 23 +++++++++++++-------
+ src/ipe.c            |  5 +++--
+ src/isp.c            | 43 +++++++++++++++++++------------------
+ src/steady.c         | 25 ++++++++++++++++++----
+ tools/test-dim.c     |  2 +-
+ tools/test-turn.c    | 51 ++++++++++++++++++++++++++++++++++++++++++++
+ 7 files changed, 115 insertions(+), 38 deletions(-)
+ create mode 100644 tools/test-turn.c
+
+diff --git a/src/camera-private.h b/src/camera-private.h
+index 97b2a3c..07769ed 100644
+--- a/src/camera-private.h
++++ b/src/camera-private.h
+@@ -76,7 +76,7 @@ struct _PppCamera {
+ 	float astro_m[9];        /* the colour matrix an astro shot was started with */
+ 	Live *live; gboolean live_on; /* see live.c */ PppCamera *mate; Duo *duo; gboolean aside; /* another camera in the corner of films, see duo.c; this one is such */ View view; GMutex vlock; gint shown; double progress; char *said;
+ 	Isp *isp; guint iprog, ivao, itex[24][2], stex[24][2] /* the small ones */; EGLImage iimg[24][2], simg[24][2]; int ifd, ifd2 /* the second ISP, for the right half */, ihits; gboolean dual; /* films by the hardware ISP, see isp.c */ Phase *phase; int phfd; /* the sensor's phase statistics, see phase.c */
+-	Ipe *ipe; gboolean halves; /* two exposures in one picture */ guint locally; float *ground, share, veil; struct { float key[4], real[66], tint[34][2]; gboolean hdr; } dim; /* what noise does to the dark: isp.c */ /* the light around each place, for the local tone: isp.c */ int from; /* films: the picture is this one of the IPE's, 0: the ISP's own; see ipe.c */
++	Ipe *ipe; gboolean halves; /* two exposures in one picture */ guint locally; float *ground, share, veil; struct { float key[4], real[66], tint[34][2]; gboolean hdr;  float pale[2]; } dim; /* what noise does to the dark: isp.c */ /* the light around each place, for the local tone: isp.c */ int from; /* films: the picture is this one of the IPE's, 0: the ISP's own; see ipe.c */
+ 	guint16 *quarter; /* films: sums of four greens, a quarter of the picture, made while unpacking */
+ 	const Film *film; gboolean native; int turn; /* EXIF turn put into the picture itself, native only */  /* CAMSS: the RAW pipeline showing and filming 16:9; the picture as the sensor lies, for the encoder */
+ 	SecondCam *two; gboolean second; /* this is the second one: few buffers, nothing unpacked; see second.c */
+@@ -87,7 +87,7 @@ struct _PppCamera {
+ 	/* everything below is guarded by lock */
+ 	int held[NBUF], nheld; guint fast; int nfrozen; guint seq; char *failure;
+ 	float us, gain, tus, tgain, tev; int settle; gint64 asked;       /* exposure now, and frames until it is on the sensor, counted from the time it was asked for */
+-	float mean, level;                            /* brightness of the newest frame, and its slow average */ float rg, bg, white;                          /* light estimate, 97th percentile for display */
++	float mean, level;                            /* brightness of the newest frame, and its slow average */ float rg, bg, white, rest;                    /* light estimate, 97th percentile for display; at 60 a second half of its way is for the picture between */
+ 	struct { gboolean on; float map[2][48 * 64], lift[161]; } shade; float shadows; /* the light in the shadows, as the photo will have it (engine's lift_map), under vlock; the wish for more or less of it, stops */
+ 	float roix, roiy; gboolean tapped; gint64 tap_until; gboolean locked; gint64 lock_at; /* focus and exposure stay as they are, from then on */ float seen[6]; /* the mapping of the picture on the screen, under vlock */ float faced; /* a face is followed: its width, 0-1 of the picture; roix and roiy are its middle. 0: none. A tapped thing goes before it */ float fspeed; /* photos: how fast it goes across the picture, sensor px per ms */ float fcap; /* and the longest exposure that allows, us */ struct Faces *faces; Track prey; int aim; /* films: the chosen thing, and what is to be done about it with the next picture: 1 take it up, 2 learn how it looks in focus */
+ 	int which, stuck; gboolean told; /* its place once more, with the first pictures */ /* orders the lens did not take */ gint64 phased; /* the last use of a phase grid */ float goal, gvar; /* where the lens should be by all grids so far, and how sure: steps, steps squared; 0: not known */ Aim spot; gboolean middle; int proved, pfrom; /* 1, -1: they lie */ float ptest, psharp; /* the grids say the same from two places of the lens; the first of them and what it said */ int ffore; gint64 fsent; /* the last order: from where, and when */ float cgain; int vain; /* searches by sharpness that found nothing */ PppFocus fstate; int fpos, fwait, fiter, foff; gboolean thing; float tx, ty, tplace, tsharp; Look look; int tseen; /* something near about the middle that the lens keeps to, camera.c near_thing() */ int fine, fine0, fbest, fturn, fpics, bias; gboolean fdone; float fsum, ftop, fsaid; int fheld; /* what the grids say at the place found, by so many of them */ double fzoom; /* fine(): the last steps by sharpness, and what they gave */ int lsaid; /* the place of the lens last told */ int srest; gint64 fstart; int ffrom, fmoves; PppFocus flast; float slope, plast; int poslast; int sweep; float swept[8], ftrack; int climb, cdir, cbpos, clow; float cref, cbest, cside, cprev; gint64 cswept; float pd, pdconf;
+diff --git a/src/camera.c b/src/camera.c
+index ca90f3e..af8a559 100644
+--- a/src/camera.c
++++ b/src/camera.c
+@@ -375,8 +375,12 @@ static float exposure_track(PppCamera *c, float tile[TILES][2], float mean, gint
+ 	 * in the dark, and the film showed what was missing as a step. */
+ 	const gboolean landed = !c->jumped && ppp_taken(c, t, c->jump_at); if (landed) c->jumped = TRUE;
+ 	float r[TILES]; int n = 0; for (int i = 0; i < TILES; i++) { const float v = tile[i][1] ? tile[i][0] / tile[i][1] : 0, was = c->tile[i]; c->tile[i] = v; if (v > 1 && was > 1 && v < 200 && was < 200) r[n++] = v / was; }
+-	const gboolean dark = c->film && mean < 4; if (c->track <= 0 || (n < TILES / 5 && !dark)) return c->track = mean;
+-	if (landed && (c->isp || n < TILES / 5)) c->track *= c->jump; else if (n >= TILES / 5) { qsort(r, n, sizeof *r, by_size); c->track *= r[n / 2]; } if (!back_to_it) return c->track; const float back = 1 + .04f * (mean / c->track - 1); c->level *= back; /* no change of the light, so none for the eye */ return c->track *= back;
++	const gboolean dark = c->film && mean < 4, few = n < TILES / 5; if (c->track <= 0 || (few && !dark && !(c->film && c->isp))) return c->track = mean;
++	/* Of whole pulses lamps do not flicker, and with the ISP a new exposure is known: what is left is the camera's turning to the dark or the light, and
++	 * that is for `white`, at its pace. With few parts to go by (a dark room with lamps in it) the mean was taken as it is, a new exposure and all, but
++	 * burnt lamps do not follow the exposure: the whole film jumped by half a stop with each. */
++	const gboolean steady = c->film && c->isp && c->us > .95f * PULSE(c);
++	if (landed && (c->isp || few)) c->track *= c->jump; else if (!few && !steady) { qsort(r, n, sizeof *r, by_size); c->track *= r[n / 2]; } if (!back_to_it) return c->track; const float back = few && !dark ? mean / c->track : 1 + .04f * (mean / c->track - 1); c->level *= back; /* no change of the light, so none for the eye */ return c->track *= back;
+ }
+ /* the brightness alone, for the pictures of fast films that nothing else looks at: under lamps each has its own */
+ static float glance(PppCamera *c, Buf *b, gint64 t)
+@@ -415,15 +419,18 @@ static void meter(PppCamera *c, Buf *b)
+ 	 * frame at a slowly moving common brightness instead of its own. */
+ 	double sum = 0; int cnt = 0; for (int i = c->m->eng->black + 1; i < 250; i++) { sum += (i - c->m->eng->black) * whole[i]; cnt += whole[i]; } b->mean = cnt ? MAX(sum / cnt, .3) : 1; b->mean = exposure_track(c, tile, b->mean, c->last, TRUE);
+ 	/* `level` only keeps the common brightness near this picture's: white goes with it, or the screen would swing past the new light and come
+-	 * back. What the eye sees is white against level: to that the clip point is led, on film no faster than 3 stops a second when the
++	 * back. What the eye sees is white against level: to that the clip point is led, on film no faster than 5 stops a second when the
+ 	 * lights must come down and 1.2 when the shadows may come up. A hand before the chosen thing and a lock leave it alone. */
+-	if (c->level <= 0) { c->level = b->mean; c->white = (w - c->m->eng->black) / 239.f; } { const float was = c->level; c->level = MAX(was + .12f * (b->mean - was), .4f * b->mean); c->white *= c->level / was; }
++	if (c->level <= 0) { c->level = b->mean; c->white = (w - c->m->eng->black) / 239.f; } { const float was = c->level; c->level = c->film ? b->mean /* two new exposures one after another went over the 2.5 times that are made up for (wanted): a jump */ : MAX(was + .12f * (b->mean - was), .4f * b->mean); c->white *= c->level / was; }
+ 	if (shaded) shade(c, green, b->gain);
+ 	if (c->aids & PPP_AID_BARS) ppp_bars(c, whole);
+ 	const gboolean kept = (c->locked && g_get_monotonic_time() > c->lock_at) || (c->tapped && c->prey.state == TRACK_HIDDEN);
+ 	float top = (w - c->m->eng->black) / 239.f; if (c->film && chosen && rn) { const float m = MAX(roi / rn - c->m->eng->black, .3f) / 239; top *= CLAMP(m / top / CLAMP(m / top, .2f, .55f), .4f, 2.5f); } /* the chosen thing is shown neither dark nor washed out */
+-	if (!kept) { const float to = .12f * log2f(MAX(top * c->level / b->mean, 1e-4f) / MAX(c->white, 1e-4f)); c->white *= exp2f(c->rolling ? CLAMP(to, w >= 250 && !chosen ? 0 : -.04f, .1f) : to); }
+-	if (ALL_BY_HAND(c)) { c->level = b->mean; c->white = HAND_WHITE; } /* darker is to be darker */
++	/* A dark place stays one: from 40 ms of light at gain 1 on white comes up only .6 of the way that is missing (in stops), the whole of it made day of night, and grey
++	 * of the noise (an iPhone beside it left the lights of a dim corridor at L 66, here they were 93). Whoever touches a dark thing wants to see it. */
++	if (c->film && !c->tapped) top *= MIN(powf(MAX(.5f / MAX(top, 1e-3f), 1), .2f * CLAMP(log2f(c->tus * c->tgain / 40000), 0, 2)), 2.2f);
++	if (!kept) { const float to = .12f * log2f(MAX(top * c->level / b->mean, 1e-4f) / MAX(c->white, 1e-4f)); float go = c->rolling ? CLAMP(to, w >= 250 && !chosen ? 0 : -.04f, .17f) : to; if (c->rolling && c->film->fps > 30 && c->film->slow == 1) c->rest = go *= .5f; c->white *= exp2f(go); }
++	if (ALL_BY_HAND(c)) { c->level = b->mean; c->white = HAND_WHITE; c->rest = 0; } /* darker is to be darker */
+ 	if ((kept && !c->man.fresh) || c->settle || (c->want && (c->want->n || c->want->fixed))) return;
+ 	/* a red or blue thing must not clip either */
+ 	for (int k = 0; k < 2; k++) { int z = 255; a = 0; while (z > q && (a += other[k][z]) < n / 100) z--; q = MAX(q, z); }
+@@ -434,7 +441,7 @@ static void meter(PppCamera *c, Buf *b)
+ 	if (chosen && rn) { float m = MAX(roi / rn - c->m->eng->black, .5f), g = .36f * 239 / m; f = CLAMP(g, f * .4f, f * 2.5f); }
+ 	if (f < .75f && c->tus <= 1.01f * PULSE(c)) c->pulsing = FALSE; /* too bright for that */
+ 	/* the total stays while brightness is right, but its split follows the hand */
+-	if (f > .88f && f < 1.14f) f = 1; if (c->rolling) f = c->isp ? CLAMP(f, q >= 250 ? .5f : .75f, 1.35f) /* nothing of it is seen there: ppp_isp_follow */ : CLAMP(f, q >= 250 ? .7f : .87f, 1.15f); /* on film the light changes without a jump */
++	if (f > .88f && f < 1.14f) f = 1; if (c->rolling) f = c->isp ? CLAMP(f, q >= 250 ? .6f : .75f, 1.2f) /* nothing of it is seen there: ppp_isp_follow; if the two are a picture apart, not much */ : CLAMP(f, q >= 250 ? .7f : .87f, 1.15f); /* on film the light changes without a jump */
+ 	static float swing = -1; if (swing < 0) { const char *k = g_getenv("PPP_SWING"); swing = k ? atof(k) : 0; } if (swing > 0 && c->rolling) { static int turn; f = ++turn / 6 & 1 ? 1 / swing : swing; } /* a test: the light taken goes up and down, the film must not show it */
+ 	if (kept) f = 1;
+ 	float us, gain, ev = CLAMP(c->tus * c->tgain * CLAMP(f, .2f, 6.f), 40.f, 960000.f); c->tev = ev; ppp_program(c, ev, c->tmax, &us, &gain); const gboolean set = c->man.fresh; c->man.fresh = FALSE;
+@@ -1070,7 +1077,7 @@ static gpointer run(gpointer p)
+ 		if (!c->film && b.sequence & 1 && g_atomic_int_get(&blurring)) { g_mutex_lock(&c->lock); const gboolean idle = !c->want && !c->settle; g_mutex_unlock(&c->lock); if (idle) { ppp_queue(c, b.index); continue; } }
+ 		/* fast films: the viewfinder, metering and focus live on 30 pictures a second, the rest go to the film alone */
+ 		if (c->film && ++c->fast % MAX(c->film->fps / 30, 1)) {
+-			g_mutex_lock(&c->lock); zoom_step(c, ppp_stamp(&b), 1e3 / c->film->fps); if (c->rolling && c->film->fps <= 60) { const float m = glance(c, q, ppp_stamp(&b)); ppp_film_push(c, b.index, ppp_stamp(&b), m, TRUE); } else if (c->rolling && c->film->slow > 1) {
++			g_mutex_lock(&c->lock); zoom_step(c, ppp_stamp(&b), 1e3 / c->film->fps); if (c->rolling && c->film->fps <= 60) { const float m = glance(c, q, ppp_stamp(&b)); if (c->rest) { c->white *= exp2f(c->rest); g_mutex_lock(&c->vlock); c->view.white *= exp2f(c->rest); g_mutex_unlock(&c->vlock); c->rest = 0; } ppp_film_push(c, b.index, ppp_stamp(&b), m, TRUE); } else if (c->rolling && c->film->slow > 1) {
+ 				/* lamps flicker from picture to picture here; looked at in the copy, the driver's memory is slow */
+ 				Buf z = { .map = q->map }; if ((z.raw = (guint8 *) ppp_film_store(c, q->raw, ppp_stamp(&b)))) { const float m = glance(c, &z, ppp_stamp(&b)); ppp_film_push(c, b.index, ppp_stamp(&b), m, TRUE); } } else ppp_film_push(c, b.index, ppp_stamp(&b), c->view.mean, TRUE); c->held[c->nheld++] = b.index;
+ 			if (c->film->slow > 1) ppp_queue(c, c->held[--c->nheld]); /* copied: at 480 a second the driver needs every buffer */
+diff --git a/src/ipe.c b/src/ipe.c
+index c5f5b5d..3c2f07f 100644
+--- a/src/ipe.c
++++ b/src/ipe.c
+@@ -92,8 +92,9 @@ int ppp_ipe_give(Ipe *p, const View *v, float z)
+ 		const float d[3] = { v->path[0] - p->path[0], v->path[1] - p->path[1], v->path[2] - p->path[2] }; memcpy(n, map, sizeof n); ppp_sway(n, d, -1, c->m->eng); back(was, p->last); after(past, was, n);
+ 		const double s = MIN((double) p->w / p->ow, (double) p->h / p->oh); warp(t, past, s * p->ow, s * p->oh, p->w, p->h, p->ow, p->oh); for (int b = 1; b < 9; b++) memcpy(t + 8 * b, t, 32); }
+ 	/* What the hardware is less sure stands still gets less of the past than the recipe says, and in a turn all of it does: a near thing goes
+-	 * faster than the picture as a whole, and drew a comb of its edges over the wall behind it. Nine shares for light and nine for colour, the last: still */
+-	const float far = hypotf(v->path[0] - p->path[0], v->path[1] - p->path[1]), turn = CLAMP((far - 4) / 12, 0, 1); for (int b = 0; b < 18; b++) blend[b] = lrintf(blend[b] * (1 - .3f * turn) * powf(.7f - .3f * turn, 8 - b % 9));
++	 * faster than the picture as a whole, and drew a comb of its edges over the wall behind it. In the dark the noise itself looks like motion, nothing of the past
++	 * was left and all the noise stayed: from gain 4 to 16 most of the recipe's share comes back. Nine shares for light and nine for colour, the last: still */
++	const float far = hypotf(v->path[0] - p->path[0], v->path[1] - p->path[1]), turn = CLAMP((far - 4) / 12, 0, 1), dark = CLAMP(log2f(MAX(v->gain, 1)) / 2 - 1, 0, 1); for (int b = 0; b < 18; b++) blend[b] = lrintf(blend[b] * (1 - .3f * turn * (1 - .6f * dark)) * powf(.7f - .3f * turn + (.25f + .1f * turn) * dark, 8 - b % 9));
+ 	memcpy(p->last, map, sizeof map); memcpy(p->path, v->path, sizeof p->path); struct ipe_recipe_load l = { (guintptr) r, p->kind[k].len }; const gboolean ok = ioctl(p->fd, VIDIOC_IPE_RECIPE, &l) == 0; memcpy(blend, keep, sizeof keep); if (!ok) goto bad;
+ 	struct v4l2_buffer a = { .type = SRC, .index = i, .memory = V4L2_MEMORY_DMABUF, .m.fd = fd, .bytesused = p->w * p->h * 3 / 2 << ppp_isp_ten(p->flat) }, b = { .type = DST, .index = o, .memory = V4L2_MEMORY_MMAP };
+ 	if (ioctl(p->fd, VIDIOC_QBUF, &a) || ioctl(p->fd, VIDIOC_QBUF, &b)) goto bad; memcpy(p->map[o], map, sizeof map); p->src = i; p->in++; return 1;
+diff --git a/src/isp.c b/src/isp.c
+index 889a328..e2501ce 100644
+--- a/src/isp.c
++++ b/src/isp.c
+@@ -15,11 +15,12 @@
+ struct camss_isp_load { __u64 regs, dmi; __u32 regs_len, dmi_len; };   /* camss-video.h */
+ #define VIDIOC_CAMSS_ISP_LOAD _IOW('V', BASE_VIDIOC_PRIVATE, struct camss_isp_load)
+ #define BOTH_LESS 4 /* the ratio of the two: light of 1 comes out of the HDR module as that of the long one, a quarter */
++typedef struct { gint64 at; float k, gain, rg, bg; } Mark;   /* what was set when */
+ struct Isp {
+ 	gboolean ten; /* P010 for HDR: the tone is that of HLG, for the screen it is bent back */ int fd, half /* the second IFE, which makes the right half; -1: one makes all */, w, h, stride, dma[NI]; guint8 *map[NI]; gsize size, tail; /* the statistics lie behind the picture: camss-vfe-17x.c */ GThread *thread; GMutex lock; gint quit;
+ 	int small /* the same picture smaller, eighths of its size, for the screen; 0: none */; gsize at /* where it lies in the buffer */; GMutex setting; const Model *mo; int in_w, in_h;
+ 	struct { int i; gint64 ts; } held[NI]; int nheld;
+-	struct { gint64 at; float k; } mark[MARKS]; guint nmark;   /* which brightness was set when */
++	Mark mark[MARKS]; guint nmark;
+ 	float k, rg, bg, gain, top; int bank; double rows_us, period, line_us; int spent, loads, again;
+ 	guint32 (*both)[2]; int nboth; /* two exposures in one picture, see both_load */
+ 	guint32 regs[512][2]; int nr; GByteArray *dmi; float o[16385];
+@@ -69,7 +70,7 @@ static gboolean settings(Isp *p, const Model *mo, int in_w, int in_h, float k, f
+ 			for (int i = 0; i < na + nh + nr; i++) put(p, s[i].off, s[i].val); put(p, IFE_STATS_CFG, ife_stats_cfg_val(&(struct ife_stats_cfg) { .bhist_chan = IFE_BHIST_GR, .bhist_uniform = 1, .rs_en = 1, .rs_shift = rs.shift })); }
+ 		struct camss_isp_load l = { (guintptr) p->regs, (guintptr) p->dmi->data, p->nr * 8, p->dmi->len }; if (ioctl(f ? p->half : p->fd, VIDIOC_CAMSS_ISP_LOAD, &l)) return FALSE; }
+ 	const gint64 at = g_get_monotonic_time(); /* only now does the driver have them: 0.7 ms on the way made some a picture late */
+-	p->k = k; p->rg = rg; p->bg = bg; p->gain = gain; g_mutex_lock(&p->lock); p->mark[p->nmark % MARKS].at = at; p->mark[p->nmark++ % MARKS].k = k; g_mutex_unlock(&p->lock); return TRUE;
++	p->k = k; p->rg = rg; p->bg = bg; p->gain = gain; g_mutex_lock(&p->lock); p->mark[p->nmark++ % MARKS] = (Mark) { at, k, gain, rg, bg }; g_mutex_unlock(&p->lock); return TRUE;
+ }
+ /* how much of the noise deviation models hold in this mode: 2328x1746 has a tenth of the variance, the sensor blurs there (neighbours correlate at .47) */
+ #define CALMER(c) ((c)->m->eng->w < 4000 ? .1f : 1) /* summed by the sensor before it is read: less noise */
+@@ -85,15 +86,15 @@ static float root(float x) /* x to 1/1.8, 0..1 */
+ 	static float t[514]; static gsize once; if (g_once_init_enter(&once)) { for (int i = 0; i < 514; i++) t[i] = powf(i * i / (512.f * 512), 1 / 1.8f); g_once_init_leave(&once, 1); }
+ 	const float u = sqrtf(CLAMP(x, 0, 1)) * 512; const int i = u; return t[i] + (u - i) * (t[i + 1] - t[i]);
+ }
+-static void tints(PppCamera *c, float k, float real[66], float o[34][2])
++static void tints(PppCamera *c, const Mark *s /* of this very picture: the film is a dozen behind the camera, and with the gain of a later one the shadows turned black, then green */, float real[66], float o[34][2])
+ {
+-	const Isp *p = c->isp; typeof(c->dim) *t = &c->dim; const float key[4] = { k, p->gain, p->rg, p->bg };
++	const Isp *p = c->isp; typeof(c->dim) *t = &c->dim; const float k = s->k, key[4] = { k, s->gain, s->rg, s->bg };
+ 	if (t->hdr != p->ten || fabsf(t->key[0] / key[0] - 1) + fabsf(t->key[1] / key[1] - 1) + fabsf(t->key[2] - key[2]) + fabsf(t->key[3] - key[3]) > .01f) { /* not for every picture */
+ 		memcpy(t->key, key, sizeof key); t->hdr = p->ten; const gint64 t0 = g_get_monotonic_time();
+ 		static const float Z[8] = { -1.579f, -.913f, -.503f, -.162f, .162f, .503f, .913f, 1.579f }; /* a normal deviate in eight equal parts */
+-		const PppEngine *e = c->m->eng; const float a = UNEVEN(c) * e->noise * p->gain, f = UNEVEN(c) * NOISE_FLOOR(c, p->gain); float m[9], wb[3], part[289][3]; e->color(p->rg, p->bg, m, wb); ppp_lens_part(c->m, part);
++		const PppEngine *e = c->m->eng; const float a = UNEVEN(c) * e->noise * s->gain, f = UNEVEN(c) * NOISE_FLOOR(c, s->gain); float m[9], wb[3], part[289][3]; e->color(s->rg, s->bg, m, wb); ppp_lens_part(c->m, part);
+ 		for (int w = 0; w < 2; w++) {
+-			const float *l = part[w ? 0 : 144]; float was[3] = { 0 }, wx = 0, clean[33] = { 0 }, seen[33] = { 0 }, wc = 0; int q = 0, qc = 0, qs = 0;
++			const float *l = part[w ? 0 : 144]; t->pale[w] = root(o_at(p, 2.5f * sqrtf(NOISE_FLOOR(c, s->gain)) * l[1] * k / 239)); /* light under the noise has no colour, as in the films from RAW: what was left there was violet */ float was[3] = { 0 }, wx = 0, clean[33] = { 0 }, seen[33] = { 0 }, wc = 0; int q = 0, qc = 0, qs = 0;
+ 			for (int j = 0; j <= 64; j++) {
+ 				const float x = j ? exp2f(-8 + j / 4.f) : 0 /* grey behind the lens, 8 bits */, yc = root(o_at(p, x * k / 239)); float now[3] = { 0 }; float u[3], sg[3]; for (int n = 0; n < 3; n++) { u[n] = x / (wb[n] * l[n]); sg[n] = sqrtf((a * u[n] + f) * (w && e->w >= 4000 ? 1.5f : 1)); }
+ 				for (int z = 0; z < 8; z++) { float s[3], v[3], g[3]; for (int n = 0; n < 3; n++) s[n] = wb[n] * l[n] * MAX(u[n] + sg[n] * Z[z], 0); for (int n = 0; n < 3; n++) v[n] = MAX(m[3 * n] * s[0] + m[3 * n + 1] * s[1] + m[3 * n + 2] * s[2], 0) * k / 239;
+@@ -106,7 +107,7 @@ static void tints(PppCamera *c, float k, float real[66], float o[34][2])
+ 			}
+ 			for (int j = 0; j < 33; j++) t->real[33 * w + j] = clean[j] > 0 ? MIN(seen[j] / clean[j], 1.25f) : 1;
+ 		}
+-		g_debug("ISP: k %.1f gain %.1f white %.3f %.3f, noise in %.2f ms", k, p->gain, p->rg, p->bg, (g_get_monotonic_time() - t0) / 1e3);
++		g_debug("ISP: k %.1f gain %.1f white %.3f %.3f, noise in %.2f ms", k, s->gain, s->rg, s->bg, (g_get_monotonic_time() - t0) / 1e3);
+ 	}
+ 	memcpy(real, t->real, sizeof t->real); memcpy(o, t->tint, sizeof t->tint);
+ }
+@@ -185,11 +186,11 @@ void ppp_isp_follow(PppCamera *c, const View *v)
+ 	g_mutex_lock(&p->setting); const gboolean set = settings(p, c->m, c->rw, c->rh, k, v->rg, v->bg, c->tgain); g_mutex_unlock(&p->setting); if (!set) g_debug("ISP: settings refused: %s", g_strerror(errno)); else if (us) c->jump_at = p->mark[(p->nmark - 1) % MARKS].at; /* one moment for both, or near the edge they were counted for different pictures */ p->spent += g_get_monotonic_time() - t0; p->loads++;
+ }
+ /* the picture of the same exposure as a RAW one, and the brightness it was made with */
+-static int same(Isp *p, gint64 ts, double period, float *k)
++static int same(Isp *p, gint64 ts, double period, Mark *m)
+ {
+ 	int i = -1; gint64 best = period / 2; g_mutex_lock(&p->lock); for (int j = 0; j < p->nheld; j++) if (ABS(p->held[j].ts - ts) < best) { best = ABS(p->held[j].ts - ts); i = p->held[j].i; }
+ 	/* settings wait for row 20 of a picture and hold from the next one on */
+-	const gint64 from = ts - p->rows_us - p->period + 20 * p->line_us; *k = 0; for (guint n = p->nmark; n-- > 0 && n + MARKS >= p->nmark;) { *k = p->mark[n % MARKS].k; if (p->mark[n % MARKS].at < from) break; }
++	const gint64 from = ts - p->rows_us - p->period + 20 * p->line_us; *m = (Mark) { 0 }; for (guint n = p->nmark; n-- > 0 && n + MARKS >= p->nmark;) { *m = p->mark[n % MARKS]; if (m->at < from) break; }
+ 	g_mutex_unlock(&p->lock); return i;
+ }
+ /* ---- local tone ----
+@@ -220,16 +221,16 @@ static float local_ground(const float raw[GW * GH], float o[GW * GH], float *dar
+ 	for (int n = 0; n < 6; n++) { const int step = n & 1 ? GW : 1; memcpy(t, o, sizeof t); for (int y = 0; y < GH; y++) for (int x = 0; x < GW; x++) { const int at = n & 1 ? y : x, m = n & 1 ? GH : GW; float s = 0; for (int d = -3; d <= 3; d++) s += t[y * GW + x + (CLAMP(at + d, 0, m - 1) - at) * step]; o[y * GW + x] = s / 7; } }
+ 	*dark = exp2f(lo2 / 4.f - 12); const float spread = (hi - lo) / 4.f, u = CLAMP((spread - 3) / 3, 0, 1); return .45f * u * u * (3 - 2 * u);
+ }
+-static float local_share(PppCamera *c, int b, float k, float want)
++static float local_share(PppCamera *c, int b, const Mark *s, float want)
+ {
+-	const Isp *p = c->isp; static int on = -1; if (on < 0) on = !g_getenv("PPP_LOCAL") || atoi(g_getenv("PPP_LOCAL")); if (!p->tail) return 0;
+-	const PppEngine *e = c->m->eng; const float full = (e->w / 64 & ~1) * (e->h / 48 & ~1) / 4, dg = early(p, k), a = CALMER(c) * e->noise * p->gain, f = CALMER(c) * NOISE_FLOOR(c, p->gain); float m[9], wb[3], part[289][3], raw[GW * GH], now[GW * GH], dark; e->color(p->rg, p->bg, m, wb); ppp_lens_part(c->m, part); Uncut un; uncut_table(&un, a, f);
+-	for (int i = 0; i < GW * GH; i++) { const struct ife_bg_cell *s = cell(p, b, i); const float *l = part[i / 64 * 16 / 48 * 17 + i % 64 * 16 / 64]; float v[4]; for (int q = 0; q < 4; q++) { const float ln = l[(const int []) { 0, 2, 1, 1 }[q]] * dg; v[q] = MAX(uncut(&un, (s->sum[q] + MAX(full - s->cnt[q], 0) * 16383) / full / 64 / ln), 0) * 64 * ln / 16383; } raw[i] = log2f(MAX((.2126f * wb[0] * v[0] + .7152f * wb[1] * .5f * (v[2] + v[3]) + .0722f * wb[2] * v[1]) * k / dg * want, 1 / 1024.f)); }
++	const Isp *p = c->isp; const float k = s->k; static int on = -1; if (on < 0) on = !g_getenv("PPP_LOCAL") || atoi(g_getenv("PPP_LOCAL")); if (!p->tail) return 0;
++	const PppEngine *e = c->m->eng; const float full = (e->w / 64 & ~1) * (e->h / 48 & ~1) / 4, dg = early(p, k), a = CALMER(c) * e->noise * s->gain, f = CALMER(c) * NOISE_FLOOR(c, s->gain); float m[9], wb[3], part[289][3], raw[GW * GH], now[GW * GH], dark; e->color(s->rg, s->bg, m, wb); ppp_lens_part(c->m, part); Uncut un; uncut_table(&un, a, f);
++	for (int i = 0; i < GW * GH; i++) { const struct ife_bg_cell *q4 = cell(p, b, i); const float *l = part[i / 64 * 16 / 48 * 17 + i % 64 * 16 / 64]; float v[4]; for (int q = 0; q < 4; q++) { const float ln = l[(const int []) { 0, 2, 1, 1 }[q]] * dg; v[q] = MAX(uncut(&un, (q4->sum[q] + MAX(full - q4->cnt[q], 0) * 16383) / full / 64 / ln), 0) * 64 * ln / 16383; } raw[i] = log2f(MAX((.2126f * wb[0] * v[0] + .7152f * wb[1] * .5f * (v[2] + v[3]) + .0722f * wb[2] * v[1]) * k / dg * want, 1 / 1024.f)); }
+ 	const float share = local_ground(raw, now, &dark); const gboolean fresh = !c->ground; if (fresh) c->ground = g_new0(float, GW * GH + 1); c->veil += (fresh ? 1 : .06f) * (MIN(VEIL * dark, .06f) - c->veil); for (int i = 0; i < GW * GH; i++) c->ground[i] += (fresh ? 1 : .12f) * (now[i] - c->ground[i]); c->ground[GW * GH] += (fresh ? 1 : .06f) * (share - c->ground[GW * GH]); /* no flicker */
+ 	if (!on || !p->ten || c->hlg) return 0; glActiveTexture(GL_TEXTURE2); if (!c->locally) { glGenTextures(1, &c->locally); glBindTexture(GL_TEXTURE_2D, c->locally); glTexStorage2D(GL_TEXTURE_2D, 1, GL_R16F, GW, GH); for (int i = 0; i < 4; i++) glTexParameteri(GL_TEXTURE_2D, (GLenum[]) { GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER, GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T }[i], i < 2 ? GL_LINEAR : GL_CLAMP_TO_EDGE); }
+ 	glBindTexture(GL_TEXTURE_2D, c->locally); glPixelStorei(GL_UNPACK_ALIGNMENT, 4); glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, GW, GH, GL_RED, GL_FLOAT, c->ground); return c->ground[GW * GH];
+ }
+-static const char *IFS = "#version 310 es\nprecision highp float;out vec4 o;uniform sampler2D ty,tuv;uniform mat3x2 map;uniform vec2 full,size;uniform float bend[66],grain[17];uniform vec2 tint[34];uniform int part;uniform bool exact,hlg;uniform sampler2D ground;uniform mat3x2 place;uniform float share,light[66],tone[33];"
++static const char *IFS = "#version 310 es\nprecision highp float;out vec4 o;uniform sampler2D ty,tuv;uniform mat3x2 map;uniform vec2 full,size;uniform float bend[66],grain[17];uniform vec2 tint[34],pale;uniform int part;uniform bool exact,hlg;uniform sampler2D ground;uniform mat3x2 place;uniform float share,light[66],tone[33];"
+ 	/* a cubic of five fetches: cut, turned and scaled by nearly one a linear one would blur now more, now less */
+ 	"float Y(vec2 u){vec2 s=u*size,t=floor(s-.5)+.5,f=s-t,a=f*(-.5+f*(1.-.5*f)),b=1.+f*f*(-2.5+1.5*f),c=f*(.5+f*(2.-1.5*f)),d=f*f*(-.5+.5*f),m=b+c;vec2 p0=(t-1.)/size,p3=(t+2.)/size,p1=(t+c/m)/size;"
+ 	"vec4 w=vec4(m.x*a.y,a.x*m.y,d.x*m.y,m.x*d.y);float k=m.x*m.y;return(texture(ty,vec2(p1.x,p0.y)).r*w.x+texture(ty,vec2(p0.x,p1.y)).r*w.y+texture(ty,p1).r*k+texture(ty,vec2(p3.x,p1.y)).r*w.z+texture(ty,vec2(p1.x,p3.y)).r*w.w)/(w.x+w.y+w.z+w.w+k);}"
+@@ -237,7 +238,7 @@ static const char *IFS = "#version 310 es\nprecision highp float;out vec4 o;unif
+ 	"float rim(vec2 u){vec2 a=2.*u-1.;return min(.5*dot(a,a),1.);}" /* 0 in the middle, 1 in a corner */
+ 	"vec2 C(vec2 u,float y){vec2 c=(texture(tuv,u).rg-code.z)*code.w;"
+ 	/* the colour that noise cut off at black has got */
+-	"float r=rim(u),t=clamp(y,0.,1.)*16.;int i=min(int(t),15);t-=float(i);return c-mix(mix(tint[i],tint[i+1],t),mix(tint[i+17],tint[i+18],t),r);}"
++	"float r=rim(u),t=clamp(y,0.,1.)*16.;int i=min(int(t),15);t-=float(i);return(c-mix(mix(tint[i],tint[i+1],t),mix(tint[i+17],tint[i+18],t),r))*smoothstep(0.,max(mix(pale.x,pale.y,r),1e-3),y);}"
+ 	"void main(){vec2 q=gl_FragCoord.xy/full;if(part==2)q.y=1.-q.y;vec2 u=clamp(map*vec3(q,1.),0.,1.);"
+ 	"float y=((part==1||exact?texture(ty,u).r:Y(u))-code.x)*code.y,yy=y,x=clamp(y,0.,1.)*32.;int j=min(int(x),31);float r=rim(u);x=mix(mix(bend[j],bend[j+1],x-float(j)),mix(bend[j+33],bend[j+34],x-float(j)),r);"
+ 	"if(share>0.){float f=clamp(yy,0.,1.)*32.,l=mix(mix(light[j],light[j+1],f-float(j)),mix(light[j+33],light[j+34],f-float(j)),r),d=l-texture(ground,clamp(place*vec3(q,1.),0.,1.)).r;d=l-1.2*tanh(d/1.2);l=clamp(l+share*(max(d,0.)*-.75+min(-2.-min(d,-2.),3.))+10.,0.,13.)*(32./13.);j=min(int(l),31);x=mix(tone[j],tone[j+1],l-float(j));}"
+@@ -249,14 +250,14 @@ static const char *IFS = "#version 310 es\nprecision highp float;out vec4 o;unif
+ 	"vec2 c=C(u,yy)*1.16*up;" /* as vivid as ppp_look, fitted over all colours */
+ 	"o=part==1?vec4((128.+224.*c)/255.,0.,1.):vec4(y+1.5748*c.y,y-.1873*c.x-.4681*c.y,y+1.8556*c.x,0.);if(part==2){float g=clamp(y,0.,1.)*16.;int n=min(int(g),15);o.a=clamp(mix(grain[n],grain[n+1],g-float(n))*4.,0.,1.);}}";
+ /* the ISP's picture of the same exposure as a RAW one: buffer and its memory, how much it was brightened; -1: none */
+-int ppp_isp_buffer(PppCamera *c, gint64 ts, int *fd, float *bright) { Isp *p = c->isp; const int i = same(p, ts, 5e6 / c->film->fps, bright) /* a missing one: its neighbour, uncleaned between the others is a flash */; if (i >= 0) *fd = p->dma[i]; return i; }
++int ppp_isp_buffer(PppCamera *c, gint64 ts, int *fd, float *bright) { Isp *p = c->isp; Mark m; const int i = same(p, ts, 5e6 / c->film->fps, &m) /* a missing one: its neighbour, uncleaned between the others is a flash */; *bright = m.k; if (i >= 0) *fd = p->dma[i]; return i; }
+ void ppp_isp_size(const PppCamera *c, int *w, int *h, int *stride) { *w = c->isp->w; *h = c->isp->h; *stride = c->isp->stride; }
+ /* What estimate_light finds in RAW, from the ISP's own sums over every pixel: 64x48 cells of r, g, b, lens not corrected. The ISP sums after the black
+  * level, the common gain and the lens, before the white balance. It cuts the noise off at black, which makes dark cells brighter and paler: undone. */
+ gboolean ppp_isp_light(PppCamera *c, gint64 ts, float cells[48 * 64][3])
+ {
+-	Isp *p = c->isp; float k, off[4], part[289][3]; const int b = p && p->tail ? same(p, ts, 1e6 / c->film->fps, &k) : -1; if (b < 0 || k <= 0) return FALSE;
+-	const PppEngine *e = c->m->eng; const int full = (e->w / 64 & ~1) * (e->h / 48 & ~1) / 4; const float dg = early(p, k), a = CALMER(c) * e->noise * c->gain, f = CALMER(c) * NOISE_FLOOR(c, c->gain); e->black_sites(c->gain, off); ppp_lens_part(c->m, part); Uncut un; uncut_table(&un, a, f);
++	Isp *p = c->isp; Mark m; float off[4], part[289][3]; const int b = p && p->tail ? same(p, ts, 1e6 / c->film->fps, &m) : -1; const float k = b < 0 ? 0 : m.k; if (k <= 0) return FALSE;
++	const PppEngine *e = c->m->eng; const int full = (e->w / 64 & ~1) * (e->h / 48 & ~1) / 4; const float dg = early(p, k), a = CALMER(c) * e->noise * m.gain, f = CALMER(c) * NOISE_FLOOR(c, m.gain); e->black_sites(m.gain, off); ppp_lens_part(c->m, part); Uncut un; uncut_table(&un, a, f);
+ 	static const int from[3][2] = { { 0, 0 }, { 2, 3 }, { 1, 1 } }; const float black[3] = { e->black10 + off[0], e->black10 + .5f * (off[1] + off[2]), e->black10 + off[3] };
+ 	for (int j = 0; j < 48 * 64; j++) {
+ 		const struct ife_bg_cell *s = cell(p, b, j);
+@@ -269,7 +270,7 @@ gboolean ppp_isp_light(PppCamera *c, gint64 ts, float cells[48 * 64][3])
+ /* part 0 luma, 1 chroma for the encoder, 2 the screen, upside down and with the noise to expect in alpha, into the framebuffer that is bound. FALSE: no such picture, the RAW one must do */
+ gboolean ppp_isp_draw(PppCamera *c, const View *v, float z, double ev, int w, int h, int part)
+ {
+-	Isp *p = c->isp; float k, map[6]; const int i = p && v->ok ? same(p, v->ts, 5e6 / c->film->fps, &k) : -1; /* one that is missing: its neighbour, RAW drawn by the GPU between the others is a flash in the dark */ if (i < 0 || k <= 0) return FALSE;
++	Isp *p = c->isp; Mark s; float map[6]; const int i = p && v->ok ? same(p, v->ts, 5e6 / c->film->fps, &s) : -1; const float k = i < 0 ? 0 : s.k; /* one that is missing: its neighbour, RAW drawn by the GPU between the others is a flash in the dark */ if (i < 0 || k <= 0) return FALSE;
+ 	if (!c->iprog) { GError *e = NULL; if (!(c->iprog = ppp_program_gl("#version 310 es\nvoid main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.-1.,0,1);}", IFS, &e))) { g_warning("%s", e->message); g_clear_error(&e); return FALSE; } glGenVertexArrays(1, &c->ivao); }
+ 	glActiveTexture(GL_TEXTURE0); EGLDisplay d = eglGetCurrentDisplay(); if (!c->from && !c->itex[i][1] && (!ppp_plane(d, p->dma[i], p->ten ? 0x20363152 : 0x20203852, p->w, p->h, p->stride, 0, &c->itex[i][0], &c->iimg[i][0]) || !ppp_plane(d, p->dma[i], p->ten ? 0x32335247 : 0x38385247, p->w / 2, p->h / 2, p->stride, p->stride * p->h, &c->itex[i][1], &c->iimg[i][1]))) return FALSE;
+ 	ppp_mapping(c, z, 0, 0, map); ppp_sway(map, v->sway, 1, c->m->eng); const guint g = c->iprog; float place[6]; memcpy(place, map, sizeof map); guint tex[2] = { c->itex[i][0], c->itex[i][1] }; if (c->from) { float m[6]; memcpy(m, map, sizeof m); ppp_ipe_picture(c, m, tex, map); } else ppp_lean(map, v->lean, c->m->eng);
+@@ -280,10 +281,10 @@ gboolean ppp_isp_draw(PppCamera *c, const View *v, float z, double ev, int w, in
+ 	glUniform1i(glGetUniformLocation(g, "ty"), 0); glUniform1i(glGetUniformLocation(g, "tuv"), 1); glUniform1i(glGetUniformLocation(g, "part"), part); glUniformMatrix3x2fv(glGetUniformLocation(g, "map"), 1, GL_FALSE, map); glUniform2f(glGetUniformLocation(g, "full"), w, h); glUniform2f(glGetUniformLocation(g, "size"), p->w, p->h); glUniform1i(glGetUniformLocation(g, "exact"), c->from > 0 || quick); glUniform1i(glGetUniformLocation(g, "hlg"), c->hlg);
+ 	if (p->ten) glUniform4f(glGetUniformLocation(g, "code"), 4096 / 65535.f, 65535 / 56064.f, 32768 / 65535.f, 65535 / 57344.f); else glUniform4f(glGetUniformLocation(g, "code"), 16 / 255.f, 255 / 219.f, 128 / 255.f, 255 / 224.f);
+ 	/* what the curve would have made of the brightness wanted now, for every one it gave */
+-	const float want = CLAMP(wanted(v, ev) / k, .3f, 3), share = part != 1 || !c->ground ? c->share = local_share(c, i, k, want) : c->share; float bend[66] = { 0 }, light[66], tone[33], real[66], tint[34][2]; tints(c, k, real, tint); light[0] = light[33] = -12; for (int j = 1; j <= 32; j++) { float lo = -12, hi = p->ten ? 3 : 1; for (int n = 0; n < 12; n++) { const float mid = .5f * (lo + hi); if (curve(p, exp2f(mid)) < j / 32.f) lo = mid; else hi = mid; } for (int w = 0; w < 66; w += 33) { const float l = exp2f(hi) * real[w + j] * want, x = MAX(l - c->veil, .15f * l) / (1 - c->veil); light[w + j] = MAX(log2f(x), -12); bend[w + j] = c->hlg ? glow(x) : shown(x); } } glUniform1fv(glGetUniformLocation(g, "bend"), 66, bend);
++	const float want = CLAMP(wanted(v, ev) / k, .3f, 3), share = part != 1 || !c->ground ? c->share = local_share(c, i, &s, want) : c->share; float bend[66] = { 0 }, light[66], tone[33], real[66], tint[34][2]; tints(c, &s, real, tint); light[0] = light[33] = -12; for (int j = 1; j <= 32; j++) { float lo = -12, hi = p->ten ? 3 : 1; for (int n = 0; n < 12; n++) { const float mid = .5f * (lo + hi); if (curve(p, exp2f(mid)) < j / 32.f) lo = mid; else hi = mid; } for (int w = 0; w < 66; w += 33) { const float l = exp2f(hi) * real[w + j] * want, x = MAX(l - c->veil, .15f * l) / (1 - c->veil); light[w + j] = MAX(log2f(x), -12); bend[w + j] = c->hlg ? glow(x) : shown(x); } } glUniform1fv(glGetUniformLocation(g, "bend"), 66, bend);
+ 	glUniform1f(glGetUniformLocation(g, "share"), share); if (share > 0) { for (int j = 0; j <= 32; j++) tone[j] = shown(exp2f(-10 + j * 13 / 32.f)); glUniform1fv(glGetUniformLocation(g, "light"), 66, light); glUniform1fv(glGetUniformLocation(g, "tone"), 33, tone); glUniformMatrix3x2fv(glGetUniformLocation(g, "place"), 1, GL_FALSE, place); }
+ 	glUniform1i(glGetUniformLocation(g, "ground"), 2); glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, c->locally); glActiveTexture(GL_TEXTURE0);
+-	glUniform2fv(glGetUniformLocation(g, "tint"), 34, tint[0]);
++	glUniform2fv(glGetUniformLocation(g, "tint"), 34, tint[0]); glUniform2fv(glGetUniformLocation(g, "pale"), 1, c->dim.pale);
+ 	if (part == 2) { /* noise after the curve, by brightness; the measure of PPP_DEVELOP */
+ 		float n[17] = { 0 }, was = 0, wasn = 0; const float gain = v->gain, a = c->m->eng->noise * gain, f = NOISE_FLOOR(c, gain), kk = wanted(v, ev); for (int j = 0, q = 0; j <= 64 && q <= 16; j++) { const float sg = exp2f(-3 + j * 11 / 64.f), s = shown(sg / 239 * kk), dy = s * sqrtf(a * MAX(sg, 1) + f) / MAX(sg, 1) * .6f; for (; q <= 16 && (s * 16 >= q || j == 64); q++) n[q] = s > was ? wasn + (dy - wasn) * CLAMP((q / 16.f - was) / (s - was), 0, 1) : dy; was = s; wasn = dy; }
+ 		glUniform1fv(glGetUniformLocation(g, "grain"), 17, n); }
+diff --git a/src/steady.c b/src/steady.c
+index e997b3e..07723ca 100644
+--- a/src/steady.c
++++ b/src/steady.c
+@@ -22,16 +22,33 @@ static int block(const guint8 *a, const guint8 *b, int stride, int n) /* n: 16 o
+ static int block(const guint8 *a, const guint8 *b, int stride, int n) { int s = 0; for (int y = 0; y < n; y++, a += stride, b += stride) for (int x = 0; x < n; x++) s += ABS(a[x] - b[x]); return s; }
+ #endif
+ static float top3(int l, int m, int r) { int d = l - 2 * m + r; return d > 0 ? CLAMP(.5f * (l - r) / d, -.5f, .5f) : 0; }
++/* In the dark no block stands out of the noise by itself, and a film without the way of the camera is one without its past pictures: all its noise
++ * stays. All blocks together have a hundredth of it. Shift alone; believed when no other place comes near, in any direction: one edge has a whole line
++ * of them. A picture of noise alone is much the same at any place, and then any will do for the past. all: sums of n blocks by shift, round pu, pv */
++static int together(const guint8 *p4, const guint8 *q4, int W4, int H4, int W8, int H8, int pu, int pv, const long all[225], int n, float d[3])
++{
++	enum { GX = 9, GY = 6, R = 7, S = 16 }; if (n < 20) return FALSE; int b = 0; for (int i = 1; i < 225; i++) if (all[i] < all[b]) b = i;
++	const int bu = b % 15 - R, bv = b / 15 - R;
++	const float near = all[b] * (1 + 4 / sqrtf(n * S * S)), much = 1.25f * all[b]; gboolean plain = TRUE, alone = TRUE;
++	for (int i = 0; i < 225; i++) { plain &= all[i] < much; alone &= all[i] >= near || MAX(abs(i % 15 - R - bu), abs(i / 15 - R - bv)) <= 3; } /* the coarser what is seen, the wider and the less it matters */
++	if (!alone || abs(bu) == R || abs(bv) == R) return plain; /* d stays the guess; what is there is under a thirtieth of the noise of a pixel: drawn twice it is not seen */
++	long c[5][5] = { { 0 } }; int u4 = 0, v4 = 0; for (int gy = 0; gy < GY; gy++) for (int gx = 0; gx < GX; gx++) {
++		const int x = 2 * ((W8 - S) * (gx * 2 + 1) / (GX * 2)), y = 2 * ((H8 - S) * (gy * 2 + 1) / (GY * 2)), u = x + 2 * (pu + bu), t = y + 2 * (pv + bv); if (u < 2 || t < 2 || u + 34 > W4 || t + 34 > H4) continue;
++		for (int dv = -2; dv <= 2; dv++) for (int du = -2; du <= 2; du++) c[dv + 2][du + 2] += block(p4 + y * W4 + x, q4 + (t + dv) * W4 + u + du, W4, 32); }
++	for (int v = -1; v <= 1; v++) for (int u = -1; u <= 1; u++) if (c[v + 2][u + 2] < c[v4 + 2][u4 + 2]) { u4 = u; v4 = v; }
++	const long *m = &c[v4 + 2][u4 + 2]; d[0] = 4 * (2 * (pu + bu) + u4 + top3(m[-1], m[0], m[1])); d[1] = 4 * (2 * (pv + bv) + v4 + top3(m[-5], m[0], m[5])); d[2] = 0; return TRUE;
++}
+ /* returns whether it was measured; otherwise d is only a guess */
+ int steady_motion(const guint8 *p4, const guint8 *p8, const guint8 *q4, const guint8 *q8, int W4, int H4, const float vel[3], float d[3])
+ {
+ 	const int W8 = W4 / 2, H8 = H4 / 2; d[0] = d[1] = d[2] = 0;
+-	enum { GX = 9, GY = 6, R = 7, S = 16 }; struct { float x, y, dx, dy, w; } g[GX * GY]; int k = 0; const int pu = lrintf(vel[0] / 8), pv = lrintf(vel[1] / 8);
++	enum { GX = 9, GY = 6, R = 7, S = 16 }; struct { float x, y, dx, dy, w; } g[GX * GY]; int k = 0; const int pu = lrintf(vel[0] / 8), pv = lrintf(vel[1] / 8); long all[225] = { 0 }; int nall = 0;
+ 	for (int gy = 0; gy < GY; gy++) for (int gx = 0; gx < GX; gx++) {
+-		int x = (W8 - S) * (gx * 2 + 1) / (GX * 2), z = (H8 - S) * (gy * 2 + 1) / (GY * 2), best = 1 << 30, bu = 0, bv = 0; const guint8 *p = p8 + z * W8 + x; long sum = 0; int cnt = 0;
+-		for (int dv = -R; dv <= R; dv++) for (int du = -R; du <= R; du++) { int u = x + pu + du, t = z + pv + dv; if (u < 0 || t < 0 || u + S > W8 || t + S > H8) continue; int e = block(p, q8 + t * W8 + u, W8, S); sum += e; cnt++; if (e < best) { best = e; bu = pu + du; bv = pv + dv; } }
++		int x = (W8 - S) * (gx * 2 + 1) / (GX * 2), z = (H8 - S) * (gy * 2 + 1) / (GY * 2), best = 1 << 30, bu = 0, bv = 0, one[225]; const guint8 *p = p8 + z * W8 + x; long sum = 0; int cnt = 0;
++		for (int dv = -R; dv <= R; dv++) for (int du = -R; du <= R; du++) { int u = x + pu + du, t = z + pv + dv; if (u < 0 || t < 0 || u + S > W8 || t + S > H8) continue; int e = one[(dv + R) * 15 + du + R] = block(p, q8 + t * W8 + u, W8, S); sum += e; cnt++; if (e < best) { best = e; bu = pu + du; bv = pv + dv; } }
+ 		/* A pattern that repeats, or a change of the light, can pass for a movement, and the search would then follow it for good: a camera at rest is always looked at too. */
+ 		if (abs(pu) > R || abs(pv) > R) for (int v = -2; v <= 2; v++) for (int u = -2; u <= 2; u++) { if (x + u < 0 || z + v < 0 || x + u + S > W8 || z + v + S > H8) continue; int e = block(p, q8 + (z + v) * W8 + x + u, W8, S); if (e < best) { best = e; bu = u; bv = v; } }
++		if (cnt == 225) { nall++; for (int i = 0; i < 225; i++) all[i] += one[i]; }
+ 		if (cnt < 60 || best * 1.8f > (float) sum / cnt) continue; /* flat, or nothing like it */
+ 		int x4 = 2 * x, y4 = 2 * z, c9[5][5], b4 = 1 << 30, u4 = 0, v4 = 0; p = p4 + y4 * W4 + x4; gboolean ok = TRUE;
+ 		for (int dv = -2; dv <= 2 && ok; dv++) for (int du = -2; du <= 2; du++) { int u = x4 + 2 * bu + du, t = y4 + 2 * bv + dv; if (u < 0 || t < 0 || u + 32 > W4 || t + 32 > H4) { ok = FALSE; break; } int e = block(p, q4 + t * W4 + u, W4, 32); c9[dv + 2][du + 2] = e; if (ABS(du) < 2 && ABS(dv) < 2 && e < b4) { b4 = e; u4 = du; v4 = dv; } }
+@@ -50,7 +67,7 @@ out:;
+ 		return TRUE;
+ 	}
+ 	for (int a = 0; a < 3; a++) d[a] = vel[a] * .7f; /* nothing to hold on to: coast */
+-	return FALSE;
++	return together(p4, q4, W4, H4, W8, H8, pu, pv, all, nall, d);
+ }
+ 
+ /* Film position for frame n from the path around it, up to frame `last`: the value at n of the line that lies best among the weighted ones, not their
+diff --git a/tools/test-dim.c b/tools/test-dim.c
+index a65ac84..c208e3e 100644
+--- a/tools/test-dim.c
++++ b/tools/test-dim.c
+@@ -12,7 +12,7 @@ int main(void)
+ 	}
+ 	/* the picture's tables: at gain 1 the light is what the curve says and grey has no colour */
+ 	Model m = { .eng = &ppp_imx519_4k }; const Film film = { .fps = 60 }; Isp isp = { .rg = .65f, .bg = .32f, .top = 1 }; for (int i = 0; i <= 16384; i++) isp.o[i] = i / 16384.f; PppCamera *c = g_new0(PppCamera, 1); c->m = &m; c->film = &film; c->isp = &isp;
+-	for (int g = 0; g < 2; g++) { float real[66], tint[34][2], light = 0, colour = 0; isp.gain = gains[g]; tints(c, g ? 20 : 1, real, tint); for (int j = 2; j < 33; j++) light = MAX(light, fabsf(real[j] - 1)); for (int j = 1; j < 16; j++) colour = MAX(colour, MAX(fabsf(tint[j][0]), fabsf(tint[j][1])));
++	for (int g = 0; g < 2; g++) { float real[66], tint[34][2], light = 0, colour = 0; isp.gain = gains[g]; { const Mark s = { 0, g ? 20 : 1, gains[g], .65f, .32f }; tints(c, &s, real, tint); } for (int j = 2; j < 33; j++) light = MAX(light, fabsf(real[j] - 1)); for (int j = 1; j < 16; j++) colour = MAX(colour, MAX(fabsf(tint[j][0]), fabsf(tint[j][1])));
+ 		printf("gain %2.0f: light changed by %.3f, colour by %.4f at most in the middle\n", gains[g], light, colour); bad += g ? light < .2f : light > .1f || colour > .01f; }
+ 	return bad ? puts("BAD"), 1 : puts("ok"), 0;
+ }
+diff --git a/tools/test-turn.c b/tools/test-turn.c
+new file mode 100644
+index 0000000..c0a3247
+--- /dev/null
++++ b/tools/test-turn.c
+@@ -0,0 +1,51 @@
++/* Films in 4K 60 turned from a bright wall to the dark and back, the camera's metering and the ISP's settings run against a made scene, the clock and
++ * the devices played: the film's brightness must go without a jump, and every picture be drawn with the gain it was taken with.
++ * P="gio-2.0 epoxy egl libjpeg gstreamer-app-1.0 gstreamer-video-1.0"; gcc -O2 -w -std=gnu11 -Isrc tools/test-turn.c $(ls src/[a-z]*.c | grep -v -e /isp.c -e /camera.c) $(pkg-config --cflags --libs $P) -lm -lpthread -o /tmp/test-turn
++ * test-turn [-v] */
++#include "../src/camera-private.h"
++#include <sys/ioctl.h>
++static gint64 now; static int no_ioctl(int f, unsigned long q, ...) { return 0; }
++#define g_get_monotonic_time() now
++#define g_usleep(u) (now += (u))
++#define ioctl no_ioctl
++#define table isp_table
++#define shown isp_shown
++#include "../src/isp.c"
++#undef table
++#undef shown
++#include "../src/camera.c"
++static float hash(int x, int y) { unsigned h = x * 374761393u + y * 668265263u; h = (h ^ h >> 13) * 1274126177u; return (h ^ h >> 16) / 4294967296.f; }
++/* light of the place in 8-bit units at 10 ms and gain 1 */
++static int kind; static float where; /* 0 the bright side .. 1 the dark one */
++static float light(float u, float v) { const float s = u + where; /* s < 1 bright wall, > 1 dark */ if (s < 1) return 40 * (.7f + .3f * v); const int cx = s * 60, cy = v * 34; if (kind == 1 && hash(cx, cy) < .06f) return 400 * hash(cy, cx); return kind == 2 ? .02f + .08f * hash(cx / 4, cy / 4) : .3f + .5f * hash(cx / 4, cy / 4); }
++static int turn(int how, gboolean tell)
++{
++	kind = how; float worst = 0, before = 0; int other = 0; static Model m; m.eng = &ppp_imx519_4k60; m.camss = TRUE; m.margin = 32; static Film f; f.fps = 60; f.h = 2160; f.w = 3840; f.slow = 1; PppCamera *c = g_new0(PppCamera, 1); c->m = &m; c->film = &f; c->rolling = TRUE; g_mutex_init(&c->lock); g_mutex_init(&c->vlock);
++	c->w = 4096; c->h = 2304; c->rw = 4640; c->rh = 2320; c->stride = 8192; c->line_us = 6.8f; c->zoom = 1; c->roix = c->roiy = .5f; c->sfd = -1; c->amax = 960; c->vb = 130; c->tmax = 10000; c->rg = .7f; c->bg = .4f; c->hz = 100; now = 5000000;
++	Isp *p = c->isp = g_new0(Isp, 1); p->w = 4096; p->h = 2304; p->half = -1; p->fd = -1; p->dmi = g_byte_array_new(); g_mutex_init(&p->lock); g_mutex_init(&p->setting); p->mo = &m; p->in_w = 4640; p->in_h = 2320; p->rows_us = c->rh * c->line_us; p->line_us = c->line_us; p->period = 16667;
++	c->tus = 10000; c->tgain = 1; ppp_expose(c, 10000, 4); c->us = c->tus; c->gain = c->tgain;
++	struct { gint64 at; float ev, gain; } ex[4096]; int ne = 0; ex[ne].at = 0; ex[ne].ev = c->tus * c->tgain; ex[ne++].gain = c->tgain; settings(p, &m, c->rw, c->rh, 6, c->rg, c->bg, c->tgain); p->mark[0].at = 0;
++	Buf b = { 0 }; b.map = g_malloc0(8192 * 2306); b.whole = TRUE; GRand *r = g_rand_new_with_seed(1); enum { LAG = 14 }; struct { View v; gint64 t; float ev, gain; } past[LAG + 1] = { 0 };
++	for (int i = 0; i < 600; i++) {
++		const float s = i / 60.f; where = s < 2 ? 0 : s < 2.4f ? (s - 2) / .4f : s < 6 ? 1 : s < 6.4f ? 1 - (s - 6) / .4f : 0; const gint64 t = 6000000 + i * 16667ll; now = MAX(now, t + 1500);
++		int e = ne - 1; while (e > 0 && !ppp_taken(c, t, ex[e].at)) e--; const float ev = ex[e].ev, g = ex[e].gain;
++		for (int y = 48; y < c->h - 48; y += 48) for (int k = 0; k < 2; k++) for (int x = 48; x < c->w; x += 16) for (int q = 0; q < 2; q++) { const float l = light((float) x / c->w, (float) y / c->h) * ev / 10000 * (k == q ? 1 : k ? .4f : .6f); /* k == q here means green is at x odd in the first row */
++			const float u = l * ((k == 0 && q == 1) || (k == 1 && q == 0) ? 1 : k ? .4f : .6f) / (k == q ? 1 : k ? .4f : .6f), z = sqrtf(-2 * logf(1 - g_rand_double(r))) * cosf(6.2832f * g_rand_double(r)); const float d = CLAMP(16 + u + z * sqrtf(1.8f * (.027f * g * u + .03f + .0024f * g * g)), 0, 255); b.map[(size_t) (y + k) * 8192 + 2 * (x + q)] = d; }
++		View v; g_mutex_lock(&c->lock);
++		if (i & 1) { const float mm = glance(c, &b, t);
++			if (c->rest) { c->white *= exp2f(c->rest); c->view.white *= exp2f(c->rest); c->rest = 0; }
++			v = c->view; v.mean = mm; g_mutex_unlock(&c->lock); }
++		else { c->last = t; if (c->settle && t > c->asked && --c->settle == 0) { c->us = c->tus; c->gain = c->tgain; } b.us = c->us; b.gain = c->gain; c->seq++; meter(c, &b); c->view = (View) { TRUE, 0, b.gain, b.mean, c->level, c->white, c->rg, c->bg }; v = c->view; v.ts = t; g_mutex_unlock(&c->lock);
++			const float evw = c->tus * c->tgain; ppp_isp_follow(c, &v); if (c->tus * c->tgain != evw) { ex[ne].at = c->jump_at; ex[ne].ev = c->tus * c->tgain; ex[ne++].gain = c->tgain; } }
++		v.ts = t; memmove(past, past + 1, LAG * sizeof *past); past[LAG].v = v; past[LAG].t = t; past[LAG].ev = ev; past[LAG].gain = g; if (i < LAG) continue;
++		const View *o = &past[0].v; const float w = wanted(o, 0), pev = past[0].ev; float k = 0, mgain = 0;
++		{ Mark a; same(p, o->ts, 83333, &a); k = a.k; mgain = a.gain; }
++		/* what the ISP really had */
++		float real[66], tint[34][2]; const float want = CLAMP(w / k, .3f, 3);
++		{ Mark a; same(p, o->ts, 83333, &a); tints(c, &a, real, tint); }
++		const float D = pev / 10000 * k * want / 239; if (tell) printf("%.3f gain %.1f, drawn as %.1f, k %.2f, white %.3f, light %.4f\n", (past[0].t - 6000000) / 1e6, past[0].gain, mgain, k, o->white, D);
++		if (i > 72 + LAG) { worst = MAX(worst, fabsf(log2f(D / before))); other += fabsf(past[0].gain / mgain - 1) > .05f; } before = D;
++	}
++	const gboolean ok = worst < .15f && !other; printf("%s: the largest step %.0f %% of the light, %d pictures drawn with another gain%s\n", (const char *[]) { "dim room", "lamps in the dark", "dark room" }[how], 100 * (exp2f(worst) - 1), other, ok ? "" : "  WRONG"); return !ok;
++}
++int main(int argc, char **argv) { int bad = 0; for (int i = 0; i < 3; i++) bad += turn(i, argc > 1); return bad ? puts("BAD"), 1 : puts("ok"), 0; }
+-- 
+2.50.1
+
