@@ -9,6 +9,7 @@ your phone; this script runs a few of its functions in an emulator. Do not publi
   ipe_recipe.py --lib camera.qcom.so --tuning com.qti.tuned.semco_imx519.bin --gain 4 \\
                 --anr --tf --asf --ica -o full.bin
   ipe_recipe.py --set-ica full.bin 1 0 8  0 1 0  0 0 1     # a new matrix, no library needed
+  ipe_recipe.py --set-gamma full.bin curve.txt              # other curves, no library needed
   ipe_recipe.py --test
 
 Needs python3-unicorn and python3-pyelftools (not for --set-ica).
@@ -20,8 +21,8 @@ MAGIC, VERSION, HEADER = 0x52455049, 1, 40
 CFGIO, IQ = 0x4b8, 0xa04
 NV12, P010, TP10 = 20, 19, 18
 # enum ipe_prog_set, program types of the firmware
-POSTLTM, ANR, TF, ICA1, ICA2 = 1, 2, 6, 10, 11
-T_ICA1, T_ICA2, T_ASF_LUT, T_ANR, T_TF, T_GENERIC = 9, 10, 14, 18, 19, 20
+PRELTM, POSTLTM, ANR, TF, ICA1, ICA2 = 0, 1, 2, 6, 10, 11
+T_ICA1, T_ICA2, T_GAMMA, T_ASF_LUT, T_ANR, T_TF, T_GENERIC = 9, 10, 12, 14, 18, 19, 20
 
 u32 = lambda b, o=0: struct.unpack_from('<I', b, o)[0]
 fbits = lambda x: struct.unpack('<I', struct.pack('<f', x))[0]
@@ -72,6 +73,85 @@ def set_ica(rec, mats):
         s, _, off, _ = struct.unpack_from('<4I', rec, progs + 16 * i)
         if s == ICA1: o = u32(rec, off + 4); rec[o:o + 288] = ica_table(mats, *struct.unpack_from('<2I', rec, cfg + 4), *struct.unpack_from('<2I', rec, cfg + 8 * 0x54 + 4))
     return bytes(rec)
+
+
+# --------------------------------------------------------------------------- tone after the cleaning
+
+# The cleaned picture becomes RGB, each colour goes through a curve of its own, and it becomes Y, Cb, Cr again (BT.709).
+# The RGB is 64..940 like the luma it comes from: at 0..1023 noise near black would be cut off, and black get brighter.
+# And it is pale, PALE of the colour: a curve of red, green and blue is meant to be one of light, but changes strong colours in
+# their own way; the paler they are when they pass, the less. The way back makes them as strong again.
+# With weights the chroma suppression follows: colour times a weight by the luma that came out, LIFT times stronger before it, as
+# it can only take away. [P] what CS does with chroma below its lower threshold was read out of the tuning, not seen on the phone.
+PALE, LIFT = 1 / 4, 1.5
+CST = ((1, -.1873, -.4681), (1, 1.8556, 0), (1, 0, 1.5748))        # G, B, R of Y, Cb, Cr
+CE = (54, 183, 19, 131, -59, 131, -23)      # /256: Y of R, G, B; Cb = a((B-G) + b(R-G)), Cr = c((R-G) + d(B-G))
+KNEES = [0, 64] + [round(64 + 876 * (i / 12) ** 1.7) for i in range(1, 13)] + [980, 1023]      # luma of the weights
+
+def cst_regs():
+    o = []
+    for row in CST:
+        c = [round(1024 * v * (PALE * 876 / 896 if i else 1)) & 0x1fff for i, v in enumerate(row)]
+        o += [c[0] | c[1] << 16, c[2], 512 if len(o) else 0, 1023 << 16]     # offset of what comes in: one number a row, for Y, Cb and Cr
+    return o
+
+
+def ce_regs(lift=1):
+    r, g, b, a, db, c, dr = (round(v * (lift / PALE if i in (3, 5) else 1)) & 0xfff for i, v in enumerate(CE))
+    return [r | g << 16, b, a | a << 16, db | db << 16, c | c << 16, dr | dr << 16, 512, 512]
+
+
+def gamma_table(curve):
+    """256 words for a curve given at equal steps from black (16 of 255) to white (235): value | what the next one has more << 10.
+    Below black and above white it goes on by 1:1"""
+    n = len(curve) - 1; v = []
+    for i in range(257):
+        x = (4 * i - 64) / 876; q = min(int(max(x, 0) * n), n - 1); f = min(max(x, 0), 1) * n - q
+        v.append(min(max(math.floor(64.5 + 876 * (curve[q] + f * (curve[q + 1] - curve[q]) + min(x, 0) + max(x - 1, 0))), 0), 1024 if i == 256 else 1023))
+    return words(*[a | (min(max(b - a, -512), 511) & 1023) << 10 for a, b in zip(v, v[1:])])
+
+
+def cs_regs(weight):
+    """42 words from 0x6668: colour times weight, given at equal steps of luma from black to white, 0..LIFT"""
+    n = len(weight) - 1; w = []
+    for y in KNEES: x = min(max((y - 64) / 876, 0), 1) * n; q = min(int(x), n - 1); w.append(min(max(round(1024 / LIFT * (weight[q] + (x - q) * (weight[q + 1] - weight[q]))), 0), 1024))
+    pair = lambda v: [a | b << 16 for a, b in zip(v[::2], v[1::2])]
+    # all chroma is below the lower threshold, 511 of 512; the last two registers: no more digits for the inverses
+    return pair(KNEES) + pair(w) + pair([511] * 16) + pair([4095] * 16) + pair([-(-16384 // (b - a)) if b - a > 4 else 4095 for a, b in zip(KNEES, KNEES[1:])] + [0]) + [0, 0]
+
+
+def gamma_curves(path):
+    """lines "output", "R G B" or "R G B weight", 0..1, for inputs (weight: results) at equal steps from black to white -> R, G, B
+    and maybe weight; no file: nothing changes. R, G and B are the pale ones: 1/4 of what they differ from luma"""
+    if not path: return [[0, 1]] * 3
+    t = [[float(x) for x in l.split('#')[0].split()] for l in open(path)]; t = [l * 3 if len(l) == 1 else l for l in t if l]
+    assert len(t) > 1 and all(len(l) == len(t[0]) in (3, 4) and all(-.1 <= x <= 1.5 for x in l) for l in t), 'two lines or more, of 1, 3 or 4 numbers 0..1'
+    return [list(c) for c in zip(*t)]
+
+
+def set_gamma(rec, curves):
+    """replace the curves of a recipe made with --gamma"""
+    rec = bytearray(rec); o = gamma_at(rec); assert o, 'the recipe was made without --gamma'
+    for a, c in zip(o, (1, 2, 0)): rec[a:a + 1024] = gamma_table(curves[c])
+    at = cs_at(rec); assert bool(at) == (len(curves) == 4), 'made with weights and set without, or the other way round'
+    if at: rec[at:at + 168] = words(*cs_regs(curves[3]))
+    return bytes(rec)
+
+
+def cs_at(rec):
+    """where the 42 words of the weights lie, None: the recipe has none"""
+    progs, n = struct.unpack_from('<2I', rec, 32)
+    for i in range(n):
+        o = u32(rec, progs + 16 * i + 8)
+        if u32(rec, o) == (3 << 24 | 42) and u32(rec, o + 4) == 0x6668: return o + 8
+
+
+def gamma_at(rec):
+    """where the tables of G, B and R lie, None: the recipe has none"""
+    progs, n = struct.unpack_from('<2I', rec, 32)
+    for i in range(n):
+        _, ty, off, _ = struct.unpack_from('<4I', rec, progs + 16 * i)
+        if ty == T_GAMMA: return [u32(rec, off + 12 * k + 4) for k in range(3)]
 
 
 # --------------------------------------------------------------------------- factory tuning file
@@ -196,13 +276,23 @@ class Lib:
         """a tuning structure as the calculation functions expect it"""
         o = s.alloc(0x7000); s.wr(o + section, 1, 1); s.uc.mem_write(o + cct, parts[0]); s.uc.mem_write(o + reserve, parts[1]); s.wr(s.inp + 0x9c4, o)
 
-    def anr(s, w, h, tuning):
+    @staticmethod
+    def stronger(tuning, luma, limits, chroma):
+        """The full pass of the factory does not clean light at all: the radius of its filter is 0 there and 4 in the passes of the small
+        pictures. luma: the radius, 0..4; limits, chroma: times what may differ in a neighbour that is averaged, for light and for colour"""
+        root, cct = map(bytearray, tuning); put = lambda b, o, f, v: struct.pack_into('<' + f, b, o, v)
+        if luma: put(cct, 8 + 4 * 12, 'f', luma); put(root, 0x40 + 4 * 16, 'I', 0)      # and the even weights of the small passes
+        for k, at, top in ((limits, 339, 1023), (limits, 376, 255), (limits, 407, 255), (chroma, 438, 1023), (chroma, 467, 255), (chroma, 498, 255)):
+            for i in range(17): o = 8 + 4 * (at + i); put(cct, o, 'f', min(struct.unpack_from('<f', cct, o)[0] * k, top))
+        return bytes(root), bytes(cct)
+
+    def anr(s, w, h, tuning, luma=0, limits=1, chroma=1, passes=1):
         t = s.this; dims = s.put(words(w, h)); s.wr(t + 8, 1); assert not s.call(0x160ae8, t)
-        root, cct = tuning; s.oem(0x4664, 0x6830, 0x6824, cct[8:], root[0x40:0x3d0]); s.wr(t + 0x1530, 1)
-        s.wr(t + 0x58, 1, 0, 10); s.wr(t + 0x90, dims, dims, t + 0x1534)      # one pass, 10 bit
+        root, cct = s.stronger(tuning, luma, limits, chroma); s.oem(0x4664, 0x6830, 0x6824, cct[8:], root[0x40:0x3d0]); s.wr(t + 0x1530, 1)
+        s.wr(t + 0x58, passes, 0, 10); s.wr(t + 0x90, dims, dims, t + 0x1534)      # 10 bit
         assert not s.call(0x161614, t, s.inp), 'ANR calculation failed'
         s.call(0x160bd0, t, s.inp); s.call(0x160d9c, t, s.inp)
-        return s.rec[:9], s.rd(s.iq + 0x180, 14)
+        return [s.rec[9 * p:9 * p + 9] for p in range(passes)], [s.rd(s.iq + 0x180 + 0x38 * p, 14) for p in range(passes)]
 
     def tf(s, w, h, tuning):
         t = s.this; s.wr(t + 8, 1); assert not s.call(0x1762a8, t); i = t + 0x28
@@ -261,13 +351,16 @@ class Recipe:
 def image(fmt, w, h): st = {P010: 2 * w, TP10: (w + 2) // 3 * 4}.get(fmt, w); st = (st + 63) & ~63; return words(fmt, w, h, *[0] * 10, st, h, st, h // 2, *[0] * 4)
 
 
-def make(blob, w, h, anr=None, tf=None, asf=None, bands=0, out=None, sharp=.5, blend=.88, gain=16, ten=False, past=TP10):
+def make(blob, w, h, anr=None, tf=None, asf=None, bands=0, out=None, sharp=.5, blend=.88, gain=16, ten=False, past=TP10, gamma=None, clean=(0, 1, 1), passes=1):
     """anr, tf, asf: Tuning.module(); bands: number of ICA matrices, 0 = no warp;
-    out: output size; the warp has to be on if its proportions are not those of the input"""
+    gamma: curves of R, G, B after the cleaning; out: output size; the warp has to be on if its proportions are not those of the input"""
     assert not (tf and not anr), 'TF works only together with ANR in the same pass'
     ow, oh = out or (w, h); assert bands or w * oh == h * ow, 'other proportions need --ica'
     ports = [bytes(0x54)] * 14; ports[0] = image(P010 if ten else NV12, w, h); ports[8] = image(P010 if ten else NV12, ow, oh)
     if tf: ports[4] = ports[10] = image(past, w, h)
+    d = w, h
+    for k in range(1, passes):                              # the same picture 4, 16, 64 times smaller; sizes as the firmware counts them
+        d = tuple((v + 7) // 4 & ~1 for v in d); ports[k] = image(NV12, *d)
     cfgio = b''.join(ports) + words(0, 0, 0, 0x20000, 0, 0, 0, 0); assert len(cfgio) == CFGIO
     iq = bytearray(IQ); put = lambda o, *v: struct.pack_into('<%dI' % len(v), iq, o, *v); r = Recipe()
     for i in (0, 1):                                        # interpolation tables, then windows = the whole frame
@@ -283,7 +376,8 @@ def make(blob, w, h, anr=None, tf=None, asf=None, bands=0, out=None, sharp=.5, b
     if bands and tf:                                        # the same for the previous frame: from the result to where it was then
         put(0x174, 1, 1, bands); s = min(w / ow, h / oh); still = [s, 0, s / 2 - .5, 0, s, s / 2 - .5, 0, 0, 1]
         r.cdm(ICA2, T_ICA2, [('dmi', 0x1608, 1, ica_table([still] * bands, w, h, ow, oh))])
-    if anr: rec, q = Lib(blob).anr(w, h, anr); r.cdm(ANR, T_ANR, rec); put(0x180, 1, *q[1:])
+    if anr:
+        for k, (rec, q) in enumerate(zip(*Lib(blob).anr(w, h, anr, *clean, passes))): r.cdm(ANR + k, T_ANR, rec); put(0x180 + 0x38 * k, 1, *q[1:])
     if tf: rec, q = Lib(blob).tf(w, h, tf); r.cdm(TF, T_TF, rec); put(0x260, 1, *q[1:])
     if tf:
         # The factory full pass hardly blends (6/256) and takes the frame itself for the previous one: the work is done in
@@ -301,6 +395,11 @@ def make(blob, w, h, anr=None, tf=None, asf=None, bands=0, out=None, sharp=.5, b
     if asf:
         rec, q = Lib(blob).asf(asf, sharp); put(0x890, *q)
         r.cdm(POSTLTM, T_GENERIC, [x for x in rec if x[0] == 'reg']); r.cdm(POSTLTM, T_ASF_LUT, [x for x in rec if x[0] == 'dmi'])
+    if gamma:                                               # to RGB before the LTM, the curves and the way back after it
+        put(0x818, 1); put(0x87c, 1); put(0x884, 1)
+        r.cdm(PRELTM, T_GENERIC, [('reg', 0x5a68, cst_regs())]); r.cdm(POSTLTM, T_GENERIC, [('reg', 0x6468, ce_regs(LIFT if gamma[3:] else 1))])
+        if gamma[3:]: put(0x888, 1); r.cdm(POSTLTM, T_GENERIC, [('reg', 0x6668, cs_regs(gamma[3]))])
+        r.cdm(POSTLTM, T_GAMMA, [('dmi', 0x6008, k + 1, gamma_table(gamma[c])) for k, c in enumerate((1, 2, 0))])
     strip, cdm = Lib(blob).striping(cfgio, iq)
     return r.build(cfgio, bytes(iq), strip, cdm)
 
@@ -318,6 +417,13 @@ def test():
     b = r.build(im + bytes(7 * 0x54) + im + bytes(CFGIO - 9 * 0x54), bytes(iq), b'1234', 5)
     c = set_ica(b, [[1, 0, 2, 0, 1, 0, 0, 0, 1]]); d = [i for i in range(len(b)) if b[i] != c[i]]
     assert len(b) == len(c) == u32(b, 8) and d and len(b) - 288 <= d[0] and d[-1] < len(b) - 256
+    t = struct.unpack('<256I', gamma_table([0, 1])); v = [w & 1023 for w in t]; d = [(w >> 10 ^ 512) - 512 for w in t]
+    assert v == [4 * i for i in range(256)] and set(d) == {4}, 'nothing changes'
+    t = struct.unpack('<256I', gamma_table([1, 0])); assert t[16] & 1023 == 940 and t[235] & 1023 == 64 and (t[100] >> 10 ^ 512) - 512 == -4
+    assert cst_regs()[2::4] == [0, 512, 512] and sum(CE[:3]) == 256
+    k = cs_regs([1, 1]); assert len(k) == 42 and k[8:16] == [683 | 683 << 16] * 8 and KNEES == sorted(KNEES) and len(KNEES) == 16
+    r = Recipe(); r.cdm(POSTLTM, T_GAMMA, [('dmi', 0x6008, k, gamma_table([0, 1])) for k in (1, 2, 3)]); b = r.build(b'1234', b'1234', b'1234', 5)
+    c = set_gamma(b, [[0, 1], [0, .5], [.5, 1]]); at = gamma_at(c); assert [u32(c, a + 4 * 235) & 1023 for a in at] == [502, 940, 940] and [u32(c, a + 64) & 1023 for a in at] == [64, 502, 64]
     print('ok')
 
 
@@ -329,12 +435,19 @@ def main():
     p.add_argument('--past', default='tp10', choices=('p010', 'tp10', 'nv12'), help='how the past picture is kept')
     p.add_argument('--anr', action='store_true')
     p.add_argument('--tf', type=float, nargs='?', const=.88, default=0, metavar='SHARE', help='largest share of the previous frame, up to 0.99')
+    p.add_argument('--luma', type=int, default=0, metavar='RADIUS', help='clean light in space too, radius 1..4; the factory: 0')
+    p.add_argument('--luma-limits', type=float, default=1, metavar='K', help='times the factory difference of neighbours that are averaged')
+    p.add_argument('--chroma-limits', type=float, default=1, metavar='K')
+    p.add_argument('--passes', type=int, default=1, choices=(1, 2, 3, 4), help='clean in small pictures too, which the driver has to be given')
     p.add_argument('--asf', type=float, nargs='?', const=.4, default=0, metavar='STRENGTH', help='sharpening, 1 = as the factory')
     p.add_argument('--ica', type=int, nargs='?', const=1, default=0, metavar='BANDS', help='enable the warp with 1..9 matrices')
+    p.add_argument('--gamma', nargs='?', const='', metavar='FILE', help='curves after the cleaning, see gamma_curves(); no file: they change nothing')
+    p.add_argument('--set-gamma', nargs=2, metavar=('RECIPE', 'FILE'), help='put other curves into a recipe made with --gamma')
     p.add_argument('--set-ica', nargs='+', metavar=('RECIPE', 'M'), help='put 9 numbers per band into a recipe, output -> input, pixels')
     p.add_argument('-o'); p.add_argument('--test', action='store_true'); a = p.parse_args()
     if a.test: return test()
-    if a.set_ica:
+    if a.set_gamma: out = set_gamma(open(a.set_gamma[0], 'rb').read(), gamma_curves(a.set_gamma[1])); a.o = a.o or a.set_gamma[0]
+    elif a.set_ica:
         m = [float(x) for x in a.set_ica[1:]]; assert m and len(m) % 9 == 0, 'nine numbers per matrix'
         out = set_ica(open(a.set_ica[0], 'rb').read(), [m[i:i + 9] for i in range(0, len(m), 9)]); a.o = a.o or a.set_ica[0]
     else:
@@ -342,10 +455,11 @@ def main():
         blob = open(a.lib, 'rb').read(); w, h = map(int, a.size.split('x'))
         if hashlib.sha256(blob).hexdigest() != LIB_SHA: sys.exit('another build of camera.qcom.so: function addresses will not match')
         if not 0 <= a.ica <= 9: p.error('1..9 matrices')
+        if not 0 <= a.luma <= 4: p.error('--luma 0..4')
         if not 0 <= a.tf < 1: p.error('--tf below 1')
         if (a.anr or a.tf or a.asf) and not a.tuning: p.error('--tuning is needed')
         t = Tuning(a.tuning) if a.tuning else None; mod = lambda on, n: t.module(n, a.gain) if on else None
-        out = make(blob, w, h, mod(a.anr or a.tf, 'anr10_ipe'), mod(a.tf, 'tf10_ipe'), mod(a.asf, 'asf30_ipe'), a.ica, tuple(map(int, a.out_size.split('x'))) if a.out_size else None, a.asf, a.tf, a.gain, a.ten, {'p010': P010, 'tp10': TP10, 'nv12': NV12}[a.past])
+        out = make(blob, w, h, mod(a.anr or a.tf, 'anr10_ipe'), mod(a.tf, 'tf10_ipe'), mod(a.asf, 'asf30_ipe'), a.ica, tuple(map(int, a.out_size.split('x'))) if a.out_size else None, a.asf, a.tf, a.gain, a.ten, {'p010': P010, 'tp10': TP10, 'nv12': NV12}[a.past], None if a.gamma is None else gamma_curves(a.gamma), (a.luma, a.luma_limits, a.chroma_limits), a.passes)
     open(a.o, 'wb').write(out); print('%s: %d bytes, %d programs' % (a.o, len(out), u32(out, 36)))
 
 
