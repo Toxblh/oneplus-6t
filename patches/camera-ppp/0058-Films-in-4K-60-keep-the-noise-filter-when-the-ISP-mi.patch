@@ -1,0 +1,132 @@
+From 130f92db39c8f605ec8889515a5c86f0172850f1 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sun, 27 Dec 2026 19:40:23 +0000
+Subject: [PATCH] Films in 4K 60 keep the noise filter when the ISP misses a
+ picture; light pictures are not washed out
+
+Two pictures are in the IPE at a time since 4K 60 needs it. When the ISP had missed one, the nearest was given a second time while the first
+was still in there; the driver refused the buffer and the film went on without the filter to its end, coloured grain in every dark place.
+Now that picture is taken back first. A missing picture is replaced by its neighbour here as it is on the GPU: no flash of grain.
+
+Seven pairs with a Pixel of the same rooms: a picture that is light for the most part was half a stop brighter and pale, because the curve
+gave the room for lights to the white whatever the picture was.
+---
+ src/ipe.c     |  9 +++++----
+ src/isp.c     |  2 +-
+ src/process.c | 11 ++++++-----
+ src/video.c   |  5 ++++-
+ 4 files changed, 16 insertions(+), 11 deletions(-)
+
+diff --git a/src/ipe.c b/src/ipe.c
+index 863851f..36e002c 100644
+--- a/src/ipe.c
++++ b/src/ipe.c
+@@ -11,7 +11,7 @@
+ #define DST V4L2_BUF_TYPE_VIDEO_CAPTURE
+ struct ipe_recipe_load { __u64 ptr; __u32 size, offset; };   /* patches/icp/icp-ipe.h */
+ #define VIDIOC_IPE_RECIPE _IOW('V', BASE_VIDIOC_PRIVATE, struct ipe_recipe_load)
+-struct Ipe { int fd, w, h, ow, oh, stride, dma[NO], frames; PppCamera *flat; /* the film's view of things, not turned */ GAsyncQueue *idle; double busy; gint64 began[2], ended; int in, out /* handed over, taken back */; struct { guint32 *d; gsize len; } kind[KINDS]; int k; float last[6], path[3], map[NO][6]; guint tex[NO][2]; EGLImage img[NO][2]; };
++struct Ipe { int fd, w, h, ow, oh, stride, dma[NO], frames; PppCamera *flat; /* the film's view of things, not turned */ GAsyncQueue *idle; double busy; gint64 began[2], ended; int in, out /* handed over, taken back */, src /* the last one given */; struct { guint32 *d; gsize len; } kind[KINDS]; int k; float last[6], path[3], map[NO][6]; guint tex[NO][2]; EGLImage img[NO][2]; };
+ 
+ /* the hardware's float: 16 bits of mantissa, 6 of exponent */
+ static guint32 real(double x)
+@@ -76,12 +76,13 @@ bad:	g_message("no IPE: %s: %s", step, g_strerror(errno)); ppp_ipe_free(p); retu
+ /* a after b */
+ static void after(float o[6], const float a[6], const float b[6]) { for (int i = 0; i < 6; i += 2) { const float x = b[i], y = b[i + 1]; o[i] = a[0] * x + a[2] * y + (i == 4 ? a[4] : 0); o[i + 1] = a[1] * x + a[3] * y + (i == 4 ? a[5] : 0); } }
+ static void back(float o[6], const float a[6]) { const float d = a[0] * a[3] - a[1] * a[2]; o[0] = a[3] / d; o[1] = -a[1] / d; o[2] = -a[2] / d; o[3] = a[0] / d; o[4] = -(o[0] * a[4] + o[2] * a[5]); o[5] = -(o[1] * a[4] + o[3] * a[5]); }
+-/* One picture into it: the ISP's one that v speaks of. 1: on its way, ppp_ipe_wait takes it back, in the order given; 0: the ISP has none; -1: it
++/* One picture into it: the ISP's one that v speaks of. 1: on its way, ppp_ipe_wait takes it back, in the order given; 0: the ISP has none;
++ * 2: the ISP missed one and this is the picture already in there: take that back and give it again; -1: it
+  * failed, do not ask again. No more than two at a time: the driver takes the recipe when a picture starts, so with one at work the next can
+  * stand ready, and the hardware does not wait for us between them: in 4K 60 it has 16 ms of the 16.7 to do */
+ int ppp_ipe_give(Ipe *p, const View *v, float z)
+ {
+-	int fd; float bright; const int i = ppp_isp_buffer(p->flat, v->ts, &fd, &bright); if (i < 0) return 0; const int o = GPOINTER_TO_INT(g_async_queue_pop(p->idle)) - 1;
++	int fd; float bright; const int i = ppp_isp_buffer(p->flat, v->ts, &fd, &bright); if (i < 0) return 0; if (p->in > p->out && p->src == i) return 2; const int o = GPOINTER_TO_INT(g_async_queue_pop(p->idle)) - 1;
+ 	const PppCamera *c = p->flat; p->began[p->in % 2] = g_get_monotonic_time(); float map[6], past[6], was[6], n[6]; ppp_mapping(c, z, 0, 0, map); ppp_sway(map, v->sway, 1, c->m->eng);
+ 	/* the recipe of the nearest gain, and no swinging between two */
+ 	const float g = log2f(MAX(v->gain, 1) * MAX(bright / USUAL, 1)); int k = p->k; for (int q = 0; q < KINDS; q++) if (p->kind[q].d && fabsf(q - g) < fabsf(k - g) - .2f) k = q; p->k = k; guint32 *r = p->kind[k].d, keep[18], *blend = r + (r[4] + 0x310) / 4, *t = table(r, 10);
+@@ -92,7 +93,7 @@ int ppp_ipe_give(Ipe *p, const View *v, float z)
+ 		const double s = MIN((double) p->w / p->ow, (double) p->h / p->oh); warp(t, past, s * p->ow, s * p->oh, p->w, p->h, p->ow, p->oh); for (int b = 1; b < 9; b++) memcpy(t + 8 * b, t, 32); }
+ 	memcpy(p->last, map, sizeof map); memcpy(p->path, v->path, sizeof p->path); struct ipe_recipe_load l = { (guintptr) r, p->kind[k].len }; const gboolean ok = ioctl(p->fd, VIDIOC_IPE_RECIPE, &l) == 0; memcpy(blend, keep, sizeof keep); if (!ok) goto bad;
+ 	struct v4l2_buffer a = { .type = SRC, .index = i, .memory = V4L2_MEMORY_DMABUF, .m.fd = fd, .bytesused = p->w * p->h * 3 / 2 << ppp_isp_ten(p->flat) }, b = { .type = DST, .index = o, .memory = V4L2_MEMORY_MMAP };
+-	if (ioctl(p->fd, VIDIOC_QBUF, &b) || ioctl(p->fd, VIDIOC_QBUF, &a)) goto bad; memcpy(p->map[o], map, sizeof map); p->in++; return 1;
++	if (ioctl(p->fd, VIDIOC_QBUF, &a) || ioctl(p->fd, VIDIOC_QBUF, &b)) goto bad; memcpy(p->map[o], map, sizeof map); p->src = i; p->in++; return 1;
+ bad:	g_warning("IPE: %s, back to the GPU", g_strerror(errno)); g_async_queue_push(p->idle, GINT_TO_POINTER(o + 1)); return -1;
+ }
+ /* the oldest one given: 1 + where it lies, for ppp_ipe_picture and then ppp_ipe_done; -1: it failed */
+diff --git a/src/isp.c b/src/isp.c
+index 2a2681b..9f95fbc 100644
+--- a/src/isp.c
++++ b/src/isp.c
+@@ -232,7 +232,7 @@ static const char *IFS = "#version 310 es\nprecision highp float;out vec4 o;unif
+ 	"vec2 c=C(u,yy)*1.16*up;" /* as vivid as ppp_look, fitted over all colours */
+ 	"o=part==1?vec4((128.+224.*c)/255.,0.,1.):vec4(y+1.5748*c.y,y-.1873*c.x-.4681*c.y,y+1.8556*c.x,0.);if(part==2){float g=clamp(y,0.,1.)*16.;int n=min(int(g),15);o.a=clamp(mix(grain[n],grain[n+1],g-float(n))*4.,0.,1.);}}";
+ /* the ISP's picture of the same exposure as a RAW one: buffer and its memory, how much it was brightened; -1: none */
+-int ppp_isp_buffer(PppCamera *c, gint64 ts, int *fd, float *bright) { Isp *p = c->isp; const int i = same(p, ts, 1e6 / c->film->fps, bright); if (i >= 0) *fd = p->dma[i]; return i; }
++int ppp_isp_buffer(PppCamera *c, gint64 ts, int *fd, float *bright) { Isp *p = c->isp; const int i = same(p, ts, 5e6 / c->film->fps, bright) /* a missing one: its neighbour, uncleaned between the others is a flash */; if (i >= 0) *fd = p->dma[i]; return i; }
+ void ppp_isp_size(const PppCamera *c, int *w, int *h, int *stride) { *w = c->isp->w; *h = c->isp->h; *stride = c->isp->stride; }
+ /* What estimate_light finds in RAW, from the ISP's own sums over every pixel: 64x48 cells of r, g, b, lens not corrected. The ISP sums after the black
+  * level, the common gain and the lens, before the white balance. It cuts the noise off at black, which makes dark cells brighter and paler: undone. */
+diff --git a/src/process.c b/src/process.c
+index 37a6eb9..1cf4bc2 100644
+--- a/src/process.c
++++ b/src/process.c
+@@ -316,7 +316,7 @@ static void black_sites(float gain, float o[4])
+ }
+ static void color(float rg, float bg, float m[9], float g[3])
+ {
+-	/* keep some of the warmth of lamp light, as the reference phone does */
++	/* keep some of the warmth of lamp light, as the reference phone does. A later Pixel shows the same rooms 8 % bluer; the eye sided with this (27.12.2026) */
+ 	float warm = CLAMP(1 - (.80f - warmth(rg, bg)) / .2f, 0.f, 1.f);
+ 	for (int i = 0; i < 9; i++) m[i] = MATRIX[i] * warm + MATRIX_DAY[i] * (1 - warm); g[0] = (1 + .09f * warm) / (rg * GAIN_R); g[1] = 1; g[2] = (1 - .09f * warm) / (bg * GAIN_B);
+ }
+@@ -396,7 +396,7 @@ typedef struct {
+ 	float (*trust)[BY][BX]; int blind[MAXN]; const float *look, *face; double seen[MAXN][2]; float shake[MAXN], drop[MAXN], sharp[MAXN];
+ 	float wb[3], m[9], rim[2]; Rows *rows;
+ 	uint16_t *mrg[3], *clean[3]; float power[BY][BX], clear[BY][BX], width[BY][BX], means[BY][BX][4];
+-	float tone[161], head;      /* tone curve of this photo; how far its lights reach over white, stops */
++	float tone[161], head, much; /* tone curve of this photo; how far its lights reach over white, stops; how much of it is light: 1.2 stops under white and up */
+ 	uint8_t *gain; float gain_max, p97; /* white, once found */
+ 	float norm, spread, ev, white; int fine, x0, y0; float *ab[6]; int lw, lh; float shade /* wish: more or less light in the shadows */, lift[161]; int lifted; float glow; /* see lift_for() */
+ 	uint8_t *rgb; int (*warm)[WARM+1];
+@@ -1223,8 +1223,9 @@ static void tone_for(Job *j)
+ 		j->tone[i] = o + w * (h - o);
+ 	}
+ 	/* Both curves leave the place over white to lights. With no lights it stayed empty: white paper came out as 196 of 255 and nothing was
+-	 * over 222. What the lights do not need goes to the white; from two stops under it down nothing changes. */
+-	const float spare = SPARE * j->lit * CLAMP(1 - j->head / 1.6f, 0.f, 1.f), old = 116 * cbrtf(fexp2(j->tone[120])) - 16, white = old + spare * (WHITE_L - old), end = MAX(j->head, .5f);
++	 * over 222. What the lights do not need goes to the white; from two stops under it down nothing changes. A picture that is light for the
++ * most part, a wall, a carpet, a cupboard, does without: it came out washed out, half a stop over a Pixel's of the same (27.12.2026, seven pairs). */
++	const float spare = SPARE * j->lit * CLAMP(1 - j->head / 1.6f, 0.f, 1.f) * CLAMP((.75f - j->much) / .2f, 0.f, 1.f), old = 116 * cbrtf(fexp2(j->tone[120])) - 16, white = old + spare * (WHITE_L - old), end = MAX(j->head, .5f);
+ 	if (spare > 0) for (int i = 100; i <= 160; i++) {
+ 		const float x = i * .1f - 12, L = 116 * cbrtf(fexp2(j->tone[i])) - 16, u = MIN(x / 2 + 1, 1.f), over = white + (100 - white) * (1 - powf(1 - MIN(x / end, 1.f), 1.5f));
+ 		j->tone[i] = light_of(x <= 0 ? L + (white - old) * u * u * (3 - 2 * u) : L + spare * (over - L));
+@@ -1327,7 +1328,7 @@ static int analyse(Job *j)
+ 		if (!j->ab[k]) { free(Y); return -1; }
+ 	}
+ 	/* how far the lights go: the 99.9th percentile, in stops over white */
+-	if (!again) { unsigned over[60] = { 0 }, c = 0; for (size_t i = 0; i < n; i++) if (L[i] > 0) over[MIN((int) (L[i] * 10), 59)]++; int k = 59; while (k > 0 && (c += over[k]) < n / 1000) k--; j->head = k * .1f; tone_for(j); }
++	if (!again) { unsigned over[60] = { 0 }, c = 0; for (size_t i = 0; i < n; i++) if (L[i] > 0) over[MIN((int) (L[i] * 10), 59)]++; int k = 59; while (k > 0 && (c += over[k]) < n / 1000) k--; j->head = k * .1f; size_t m = 0; for (size_t i = 0; i < n; i++) m += L[i] > -1.2f; j->much = (float) m / n; tone_for(j); }
+ 	tone_guide(L, w, h, FAR / DS, 1.f, j->ab[4], j->ab[5], Y);
+ 	if (!again) lift_for(j, L, n);
+ 	if (!again) face_for(j, L, w, h);
+diff --git a/src/video.c b/src/video.c
+index 15d878f..7a2d632 100644
+--- a/src/video.c
++++ b/src/video.c
+@@ -339,7 +339,10 @@ static gpointer second(gpointer d)
+ 	for (;;) {
+ 		RawJob *j = last || n == 2 ? NULL : n ? g_async_queue_try_pop(s->in) : g_async_queue_pop(s->in);
+ 		if (j && !j->last && !j->raw && g_async_queue_length(s->in) + g_async_queue_length(s->out) > MANY) { gone++; s->v->lost++; g_free(j); continue; }
+-		if (j && !j->last && ok) { const int r = ppp_ipe_give(s->ipe, &j->view, j->zoom); if (r > 0) { at[n++] = j; continue; } ok = r == 0; }
++		if (j && !j->last && ok) {
++			int r = ppp_ipe_give(s->ipe, &j->view, j->zoom);
++			while (r == 2 && n) { RawJob *k = at[0]; at[0] = at[1]; n--; if ((k->from = ppp_ipe_wait(s->ipe)) < 0) { r = -1; k->from = 0; } else r = ppp_ipe_give(s->ipe, &j->view, j->zoom); g_async_queue_push(s->out, k); }
++			if (r == 1) { at[n++] = j; continue; } ok = r == 0; }
+ 		while (n) { RawJob *k = at[0]; at[0] = at[1]; n--; if ((k->from = ppp_ipe_wait(s->ipe)) < 0) { ok = FALSE; k->from = 0; } g_async_queue_push(s->out, k); if (!j) break; }
+ 		if (j) { last = j->last; g_async_queue_push(s->out, j); }
+ 		if (last) { if (gone) g_message("film: %d pictures let go to keep up", gone); return NULL; }
+-- 
+2.50.1
+

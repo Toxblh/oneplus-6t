@@ -2,11 +2,37 @@
 """Сторож экрана: композитор не отвечает минуту -> снимок состояния и перезапуск phrog, не помогло -> перезагрузка.
 
 Аналог Watchdog из system_server в Android. Аппаратный сторож такого не видит: ядро и systemd живы, а экран стоит.
+Второй сторож следит за диском: он встал -> стеки в память, паника, тёплый сброс, журнал в pstore. Так телефон висел
+27.12.2026: systemd кормит аппаратного сторожа и без диска, а кнопки питания стирают память вместе с причиной.
 Проверка: python3 screen-watchdog test
 """
-import glob, os, socket, struct, subprocess, sys, tempfile, threading, time
+import ctypes, glob, mmap, os, socket, struct, subprocess, sys, tempfile, threading, time
 
 PERIOD, ANSWER, LIMIT, RETRY = 15, 5, 3, 600
+DISK, STUCK = '/dev/sda', 25
+
+
+def disk(path=DISK, stuck=STUCK, period=PERIOD, act=None):
+    """Читает 4 КиБ мимо кеша. Во время зависания сама не обращается ни к диску, ни к новым программам."""
+    trigger = None if act else os.open('/proc/sysrq-trigger', os.O_WRONLY)
+    fd, page = os.open(path, os.O_RDONLY | (0 if act else os.O_DIRECT)), mmap.mmap(-1, 4096)
+    done = threading.Event()
+
+    def read():
+        while True:
+            os.preadv(fd, [page], 0)
+            done.set()
+            time.sleep(period)
+    threading.Thread(target=read, daemon=True).start()
+    while True:
+        if done.wait(period + stuck):  # monotonic: во сне не идёт
+            done.clear()
+        elif act:
+            return act()
+        else:
+            for key in b'wc':  # стеки ждущих задач, затем паника
+                os.write(trigger, bytes([key]))
+                time.sleep(2)
 
 
 def alive(path, wait=ANSWER):
@@ -48,6 +74,8 @@ def snapshot(path):
 
 
 def main():
+    ctypes.CDLL(None).mlockall(3)  # страницы программы не должны читаться с вставшего диска
+    threading.Thread(target=disk, daemon=True).start()
     bad, restarted = {}, None
     while True:
         time.sleep(PERIOD)
@@ -91,6 +119,13 @@ def test():
     assert alive(path, 2)
     t.join(2)
     assert not t.is_alive()
+    r, w = os.pipe()  # здесь чтение ошибкой обрывает поток: для сторожа то же молчание
+    threading.excepthook = lambda a: None
+    assert disk(f'/dev/fd/{r}', .2, .1, lambda: 'сброс') == 'сброс'
+    quiet = []
+    threading.Thread(target=disk, args=(__file__, .3, .1, lambda: quiet.append(1)), daemon=True).start()
+    time.sleep(1.5)
+    assert not quiet
     print('ok')
 
 
