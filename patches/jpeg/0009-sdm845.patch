@@ -1,0 +1,337 @@
+Trial additions to v8 0002-0004 for SDM845 (chip 2.1): match data, the reset bits of its own msm kernel,
+a version check at probe, a job timeout, an IOMMU check, and an interrupt handler that leaves nothing raised.
+---
+diff --git a/drivers/media/platform/qcom/jpeg/qcom_jenc_dev.c b/drivers/media/platform/qcom/jpeg/qcom_jenc_dev.c
+index dd22006..1d3fea2 100644
+--- a/drivers/media/platform/qcom/jpeg/qcom_jenc_dev.c
++++ b/drivers/media/platform/qcom/jpeg/qcom_jenc_dev.c
+@@ -4,7 +4,9 @@
+  */
+ 
+ #include <linux/clk.h>
++#include <linux/devm-helpers.h>
+ #include <linux/interrupt.h>
++#include <linux/iommu.h>
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_domain.h>
+@@ -18,11 +20,13 @@
+ 
+ #include "qcom_jenc_dev.h"
+ #include "qcom_jenc_v420.h"
++#include "qcom_jenc_v420_hw_info.h"
+ #include "qcom_jenc_v4l2.h"
+ 
+ struct qcom_jpeg_data {
+ 	const struct dev_pm_domain_attach_data *opp_pd_data;
+-	unsigned long camnoc_axi_min_rate;
++	unsigned long camnoc_axi_min_rate;	/* 0: the clock has no source to vote on */
++	u32 reset_cmd;
+ };
+ 
+ static const char * const qcom_jpeg_pd_names[] = { "titan_top" };
+@@ -43,6 +47,17 @@ static const struct dev_pm_domain_attach_data sc7280_opp_pd_data = {
+ static const struct qcom_jpeg_data sc7280_data = {
+ 	.opp_pd_data = &sc7280_opp_pd_data,
+ 	.camnoc_axi_min_rate = 150000000,
++	.reset_cmd = JPEG_V420_RST_CMD_ALL_BITS,
++};
++
++/*
++ * The rails are those of SC7280. The camera NoC AXI clock follows the interconnect votes. The reset
++ * bits are those of cam_jpeg_enc_hw_info_ver_4_2_0.h in the msm kernel of this SoC: two fewer than on
++ * the later ones.
++ */
++static const struct qcom_jpeg_data sdm845_data = {
++	.opp_pd_data = &sc7280_opp_pd_data,
++	.reset_cmd = JPEG_V420_RST_CMD_SDM845,
+ };
+ 
+ static const char * const sm8250_opp_pd_names[] = { "mx", "mmcx" };
+@@ -56,6 +71,7 @@ static const struct dev_pm_domain_attach_data sm8250_opp_pd_data = {
+ static const struct qcom_jpeg_data sm8250_data = {
+ 	.opp_pd_data = &sm8250_opp_pd_data,
+ 	.camnoc_axi_min_rate = 300000000,
++	.reset_cmd = JPEG_V420_RST_CMD_ALL_BITS,
+ };
+ 
+ /*
+@@ -113,6 +129,8 @@ static int qcom_jpeg_clk_init(struct qcom_jenc_dev *jenc)
+ 	const struct qcom_jpeg_data *data = device_get_match_data(jenc->dev);
+ 	int i;
+ 
++	jenc->reset_cmd = data->reset_cmd;
++
+ 	jenc->num_clks = devm_clk_bulk_get_all(jenc->dev, &jenc->clks);
+ 	if (jenc->num_clks < 0)
+ 		return jenc->num_clks;
+@@ -122,7 +140,9 @@ static int qcom_jpeg_clk_init(struct qcom_jenc_dev *jenc)
+ 			jenc->camnoc_axi_src = clk_get_parent(jenc->clks[i].clk);
+ 	}
+ 
+-	if (!jenc->camnoc_axi_src)
++	if (!data->camnoc_axi_min_rate)
++		jenc->camnoc_axi_src = NULL;	/* the clk calls take NULL */
++	else if (!jenc->camnoc_axi_src)
+ 		return -ENOENT;
+ 
+ 	jenc->camnoc_axi_min_rate = data->camnoc_axi_min_rate;
+@@ -285,6 +305,13 @@ static int qcom_jpeg_probe(struct platform_device *pdev)
+ 
+ 	dma_set_max_seg_size(jenc->dev, UINT_MAX);
+ 
++	/* the block takes one address for a whole plane: without a map it would run over foreign memory */
++	if (!iommu_get_domain_for_dev(jenc->dev) ||
++	    !iommu_is_dma_domain(iommu_get_domain_for_dev(jenc->dev))) {
++		rc = dev_err_probe(jenc->dev, -ENODEV, "no IOMMU\n");
++		goto err_free_jenc;
++	}
++
+ 	jenc->jpeg_base = devm_platform_ioremap_resource(pdev, 0);
+ 	if (IS_ERR(jenc->jpeg_base)) {
+ 		rc = dev_err_probe(jenc->dev, PTR_ERR(jenc->jpeg_base),
+@@ -339,6 +366,14 @@ static int qcom_jpeg_probe(struct platform_device *pdev)
+ 	if (rc)
+ 		goto err_free_jenc;
+ 
++	rc = devm_delayed_work_autocancel(jenc->dev, &jenc->timeout_work, qcom_jenc_v420_timeout);
++	if (rc)
++		goto err_free_jenc;
++
++	rc = qcom_jenc_v420_check_version(jenc);
++	if (rc)
++		goto err_free_jenc;
++
+ 	rc = qcom_jpeg_v4l2_register(jenc);
+ 	if (rc) {
+ 		dev_err_probe(jenc->dev, rc, "failed to register video device\n");
+@@ -356,6 +391,10 @@ static const struct of_device_id qcom_jpeg_of_match[] = {
+ 		.compatible	= "qcom,sc7280-jpeg-enc",
+ 		.data		= &sc7280_data
+ 	},
++	{
++		.compatible	= "qcom,sdm845-jpeg-enc",
++		.data		= &sdm845_data
++	},
+ 	{
+ 		.compatible	= "qcom,sm8250-jpeg-enc",
+ 		.data		= &sm8250_data
+@@ -370,6 +409,7 @@ static struct platform_driver qcom_jpeg_platform_driver = {
+ 		.name = QCOM_JPEG_ENC_NAME,
+ 		.of_match_table = qcom_jpeg_of_match,
+ 		.pm             = pm_ptr(&qcom_jpeg_pm_ops),
++		.suppress_bind_attrs = true,	/* unbinding with an open file would free it */
+ 	},
+ };
+ 
+diff --git a/drivers/media/platform/qcom/jpeg/qcom_jenc_dev.h b/drivers/media/platform/qcom/jpeg/qcom_jenc_dev.h
+index c7e4da0..8f254f9 100644
+--- a/drivers/media/platform/qcom/jpeg/qcom_jenc_dev.h
++++ b/drivers/media/platform/qcom/jpeg/qcom_jenc_dev.h
+@@ -8,6 +8,7 @@
+ 
+ #include <linux/device.h>
+ #include <linux/mutex.h>
++#include <linux/workqueue.h>
+ 
+ #include <media/v4l2-ctrls.h>
+ #include <media/v4l2-device.h>
+@@ -89,6 +90,13 @@ struct qcom_jenc_dev {
+ 	struct jenc_context		*actx;
+ 
+ 	u32				pending_irq_status;
++	u32				reset_cmd;
++
++	/* a job that raises neither SESSION_DONE nor an error */
++	struct delayed_work		timeout_work;
++	unsigned long			deadline;
++	/* the block did not answer a reset: it may still write, so stay away from it */
++	bool				dead;
+ 
+ 	void (*enc_hw_irq_cb)
+ 		(void *data, enum vb2_buffer_state ev, size_t out_size);
+diff --git a/drivers/media/platform/qcom/jpeg/qcom_jenc_v420.c b/drivers/media/platform/qcom/jpeg/qcom_jenc_v420.c
+index 9e19339..14f39b1 100644
+--- a/drivers/media/platform/qcom/jpeg/qcom_jenc_v420.c
++++ b/drivers/media/platform/qcom/jpeg/qcom_jenc_v420.c
+@@ -114,6 +114,7 @@ static const u32 jpeg_v420_scale_out_cfg[] = {
+ 
+ #define JPEG_RESET_TIMEOUT_MS	300
+ #define JPEG_STOP_TIMEOUT_MS	200
++#define JPEG_JOB_TIMEOUT_MS	1000	/* the largest picture takes 160 ms at 600 MHz */
+ 
+ #define JPEG_DQT_SHIFT		20
+ 
+@@ -485,7 +486,7 @@ static int jpeg_init(struct qcom_jenc_dev *jenc)
+ 	reinit_completion(&jenc->reset_complete);
+ 	jpeg_rw_bits(jenc, JPEG_V420_REG_INT_MASK, JPEG_V420_IRQ_STATUS_RESET_ACK, 1);
+ 
+-	jpeg_io_write(jenc, JPEG_V420_REG_RESET_CMD, JPEG_V420_RST_CMD_ALL_BITS);
++	jpeg_io_write(jenc, JPEG_V420_REG_RESET_CMD, jenc->reset_cmd);
+ 
+ 	rtime = wait_for_completion_timeout(&jenc->reset_complete,
+ 					    msecs_to_jiffies(JPEG_RESET_TIMEOUT_MS));
+@@ -510,6 +511,8 @@ static int jpeg_init(struct qcom_jenc_dev *jenc)
+ 
+ static void jpeg_exec(struct qcom_jenc_dev *jenc)
+ {
++	jenc->deadline = jiffies + msecs_to_jiffies(JPEG_JOB_TIMEOUT_MS);
++	schedule_delayed_work(&jenc->timeout_work, msecs_to_jiffies(JPEG_JOB_TIMEOUT_MS));
+ 	jpeg_io_write(jenc, JPEG_V420_REG_HW_CMD, FIELD_PREP(JPEG_V420_CMD_HW_START, 1));
+ }
+ 
+@@ -1144,6 +1147,9 @@ irqreturn_t qcom_jenc_v420_irq_bot(int irq, void *data)
+ 
+ 	irq_status = READ_ONCE(jenc->pending_irq_status);
+ 
++	if (irq_status & (JPEG_V420_IRQ_STATUS_SESSION_DONE | JPEG_V420_IRQ_STATUS_SESION_ERROR_MSK))
++		cancel_delayed_work(&jenc->timeout_work);
++
+ 	if (FIELD_GET(JPEG_V420_IRQ_STATUS_SESSION_DONE, irq_status)) {
+ 		struct jenc_context *ctx;
+ 
+@@ -1196,12 +1202,22 @@ irqreturn_t qcom_jenc_v420_irq_top(int irq, void *data)
+ {
+ 	struct qcom_jenc_dev *jenc = data;
+ 	unsigned long flags;
+-	u32 irq_status;
++	u32 irq_status = 0, status;
++	int i;
+ 
+ 	spin_lock_irqsave(&jenc->hw_lock, flags);
+ 
+-	irq_status = jpeg_io_read(jenc, JPEG_V420_REG_INT_STATUS);
+-	jpeg_io_write(jenc, JPEG_V420_REG_INT_CLR, irq_status & JPEG_V420_IRQ_STATUS_ALL_BITS);
++	/*
++	 * The line is taken by its edge: a bit raised between the read and the clear would hold it
++	 * high without a new edge, so read until nothing is left.
++	 */
++	for (i = 0; i < 4; i++) {
++		status = jpeg_io_read(jenc, JPEG_V420_REG_INT_STATUS) & JPEG_V420_IRQ_STATUS_ALL_BITS;
++		if (!status)
++			break;
++		jpeg_io_write(jenc, JPEG_V420_REG_INT_CLR, status);
++		irq_status |= status;
++	}
+ 
+ 	if (FIELD_GET(JPEG_V420_IRQ_STATUS_RESET_ACK, irq_status))
+ 		complete(&jenc->reset_complete);
+@@ -1225,6 +1241,58 @@ irqreturn_t qcom_jenc_v420_irq_top(int irq, void *data)
+ 	return IRQ_WAKE_THREAD;
+ }
+ 
++void qcom_jenc_v420_timeout(struct work_struct *work)
++{
++	struct qcom_jenc_dev *jenc = container_of(work, struct qcom_jenc_dev, timeout_work.work);
++	struct jenc_context *ctx = NULL;
++	unsigned long flags;
++
++	spin_lock_irqsave(&jenc->hw_lock, flags);
++	/* the interrupt was first, or this is already the next job */
++	if (jenc->actx && time_after_eq(jiffies, jenc->deadline)) {
++		ctx = jenc->actx;
++		jenc->actx = NULL;
++	}
++	spin_unlock_irqrestore(&jenc->hw_lock, flags);
++	if (!ctx)
++		return;
++
++	/* the job is not finished yet, so the power is still on */
++	dev_err(jenc->dev, "job timeout: status %#x mask %#x core %#x fe %#x we %#x enc %#x size %#x\n",
++		jpeg_io_read(jenc, JPEG_V420_REG_INT_STATUS), jpeg_io_read(jenc, JPEG_V420_REG_INT_MASK),
++		jpeg_io_read(jenc, JPEG_V420_REG_CORE_CFG), jpeg_io_read(jenc, JPEG_V420_REG_FE_CFG),
++		jpeg_io_read(jenc, JPEG_V420_REG_WE_CFG), jpeg_io_read(jenc, JPEG_V420_REG_ENC_CFG),
++		jpeg_io_read(jenc, JPEG_V420_REG_ENC_OUT_SIZE));
++
++	if (jpeg_init(jenc)) {
++		dev_err(jenc->dev, "the block did not stop: no more work until the module is loaded again\n");
++		jenc->dead = true;
++	}
++	jenc->enc_hw_irq_cb(ctx, VB2_BUF_STATE_ERROR, 0);
++}
++
++/* The first registers touched, with the interrupt still off. Another block here means a wrong node. */
++int qcom_jenc_v420_check_version(struct qcom_jenc_dev *jenc)
++{
++	u32 ver, caps;
++	int rc;
++
++	rc = pm_runtime_resume_and_get(jenc->dev);
++	if (rc < 0)
++		return dev_err_probe(jenc->dev, rc, "power, registers not touched\n");
++
++	ver = jpeg_io_read(jenc, JPEG_V420_REG_HW_VERSION);
++	caps = jpeg_io_read(jenc, JPEG_V420_REG_HW_CAPABILITY);
++	pm_runtime_put_sync(jenc->dev);
++
++	dev_info(jenc->dev, "version %#x, capabilities %#x\n", ver, caps);
++	if (FIELD_GET(JPEG_V420_HW_VER_MAJOR_MSK, ver) != 4 ||
++	    FIELD_GET(JPEG_V420_HW_VER_MINOR_MSK, ver) != 2 || !(caps & JPEG_V420_HW_CAP_ENCODE))
++		return dev_err_probe(jenc->dev, -ENODEV, "not a 4.2 encoder\n");
++
++	return 0;
++}
++
+ void qcom_jenc_v420_get_hw_caps(struct qcom_jenc_dev *jenc, u32 *caps)
+ {
+ 	u32 hw_caps;
+@@ -1415,6 +1483,9 @@ int qcom_jenc_v420_retune_clk(struct jenc_context *ectx)
+ 	unsigned long freq;
+ 	int rc;
+ 
++	if (jenc->dead)
++		return -ENODEV;
++
+ 	freq = jpeg_calc_optimal_clk(jenc, sq->vf.width, sq->vf.height, JPEG_REF_FPS);
+ 
+ 	rc = qcom_jpeg_clk_retune(jenc, &freq);
+@@ -1449,6 +1520,11 @@ int qcom_jenc_v420_acquire(struct jenc_context *ectx)
+ 
+ 	mutex_lock(&jenc->hw_ref_lock);
+ 
++	if (jenc->dead) {
++		rc = -ENODEV;
++		goto out_unlock;
++	}
++
+ 	if (!jenc->ref_count) {
+ 		jenc->opt_freq = jpeg_calc_optimal_clk(jenc, sq->vf.width, sq->vf.height,
+ 						       JPEG_REF_FPS);
+diff --git a/drivers/media/platform/qcom/jpeg/qcom_jenc_v420.h b/drivers/media/platform/qcom/jpeg/qcom_jenc_v420.h
+index 17f304b..a3aa28c 100644
+--- a/drivers/media/platform/qcom/jpeg/qcom_jenc_v420.h
++++ b/drivers/media/platform/qcom/jpeg/qcom_jenc_v420.h
+@@ -8,6 +8,7 @@
+ 
+ #include <linux/irqreturn.h>
+ #include <linux/types.h>
++#include <linux/workqueue.h>
+ 
+ #include "qcom_jenc_dev.h"
+ 
+@@ -23,6 +24,10 @@ int qcom_jenc_v420_release(struct jenc_context *ectx);
+ 
+ int qcom_jenc_v420_resume(struct qcom_jenc_dev *jenc);
+ 
++int qcom_jenc_v420_check_version(struct qcom_jenc_dev *jenc);
++
++void qcom_jenc_v420_timeout(struct work_struct *work);
++
+ void qcom_jenc_v420_prepare(struct qcom_jenc_dev *jenc);
+ 
+ struct qcom_jenc_queue *qcom_jenc_v420_get_buff_queue(struct jenc_context *ectx,
+diff --git a/drivers/media/platform/qcom/jpeg/qcom_jenc_v420_hw_info.h b/drivers/media/platform/qcom/jpeg/qcom_jenc_v420_hw_info.h
+index d39fbae..1505c58 100644
+--- a/drivers/media/platform/qcom/jpeg/qcom_jenc_v420_hw_info.h
++++ b/drivers/media/platform/qcom/jpeg/qcom_jenc_v420_hw_info.h
+@@ -39,6 +39,10 @@
+ 	 JPEG_V420_RST_CMD_MISR_RESET			| \
+ 	 JPEG_V420_RST_CMD_CORE_RESET			| \
+ 	 JPEG_V420_RST_CMD_JPEG_V420_DOMAIN_RESET)
++/* 0x32093 */
++#define	JPEG_V420_RST_CMD_SDM845 \
++	(JPEG_V420_RST_CMD_ALL_BITS & \
++	 ~(JPEG_V420_RST_CMD_BLOCK_FORMATTER_RST | JPEG_V420_RST_CMD_JPEG_V420_DOMAIN_RESET))
+ 
+ /* CORE_CFG fields */
+ #define JPEG_V420_CORE_CFG_FE_ENABLE		BIT(0)
