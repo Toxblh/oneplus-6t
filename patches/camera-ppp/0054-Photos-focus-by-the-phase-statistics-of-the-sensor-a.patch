@@ -1,0 +1,38 @@
+From afd71c6098fc299ac9407e09fc31a84587e16854 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sun, 27 Dec 2026 02:28:17 +0000
+Subject: [PATCH] Photos focus by the phase statistics of the sensor, as films
+ do
+
+By contrast the lens stopped anywhere from 105 to 279 when 136 was right, after 0.7 to 2.2 s, and a string of lamps drew it out of focus: a blurred lamp is a big bright disc with more contrast than a sharp one. By phase it stops at 130 to 138 after 0.1 to 0.4 s. Needs camera-kernel/0014 (pdaf_photo of the driver); without it the contrast stays.
+---
+ src/camera.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/src/camera.c b/src/camera.c
+index be2c0a5..d13f71d 100644
+--- a/src/camera.c
++++ b/src/camera.c
+@@ -117,7 +117,9 @@ static gboolean camss_setup(PppCamera *c, int m, struct media_entity_desc *e, in
+ 		struct v4l2_subdev_selection a = { .which = V4L2_SUBDEV_FORMAT_ACTIVE, .pad = 0, .target = V4L2_SEL_TGT_COMPOSE, .r = all }, b = { .which = V4L2_SUBDEV_FORMAT_ACTIVE, .pad = 1, .target = V4L2_SEL_TGT_CROP, .r = all };
+ 		if (fx >= 0) { if (link_set(m, csid->id, 4, pix->id, 0, TRUE)) { if (fmt_set(fc, 4, in, c->rw, c->rh) && fmt_set(fx, 0, in, c->rw, c->rh) && !ioctl(fx, VIDIOC_SUBDEV_S_SELECTION, &a) && !ioctl(fx, VIDIOC_SUBDEV_S_SELECTION, &b)) c->ifd = node(vi); else link_set(m, csid->id, 4, pix->id, 0, FALSE); } close(fx); } }
+ 	g_snprintf(name, sizeof name, "msm_vfe%d_rdi1", K); struct media_entity_desc *side = find(e, n, name); if (side) link_set(m, csid->id, 2, side->id, 0, FALSE);
+-	if (ok && c->film && side && c->bin == 1 && (k->eng == &ppp_imx519_film || k->eng == &ppp_imx519_4k || k->eng == &ppp_imx519_4k60) && c->lfd >= 0 && !g_getenv("PPP_NO_PHASE")) { /* the phase statistics beside the picture */
++	/* photos too, where the driver has them made (camera-kernel/0014): else that line carries the phase pixels themselves */
++	g_autofree char *stat = NULL; const gboolean still = !c->film && !c->video && k->eng == &ppp_imx519 && g_file_get_contents("/sys/module/imx519/parameters/pdaf_photo", &stat, NULL, NULL) && *stat == 'Y';
++	if (ok && side && c->bin == 1 && (still || (c->film && (k->eng == &ppp_imx519_film || k->eng == &ppp_imx519_4k || k->eng == &ppp_imx519_4k60))) && c->lfd >= 0 && !g_getenv("PPP_NO_PHASE")) { /* the phase statistics beside the picture */
+ 		g_snprintf(name, sizeof name, "msm_vfe%d_video1", K); struct media_entity_desc *vp = find(e, n, name); const int fs = vp ? node(side) : -1;
+ 		if (fs >= 0) { if (link_set(m, csid->id, 2, side->id, 0, TRUE)) { if (fmt_set(fc, 2, MEDIA_BUS_FMT_META_10, c->rw, c->rh) && fmt_set(fs, 0, MEDIA_BUS_FMT_META_10, c->rw, c->rh)) c->phfd = node(vp); else link_set(m, csid->id, 2, side->id, 0, FALSE); } close(fs); } }
+ 	close(m); close(fp); close(fc); close(fr); if (!ok) { errno = err ? err : EINVAL; FAIL("Камера не приняла режим %dx%d", c->rw, c->rh); }
+@@ -1221,7 +1223,7 @@ PppCamera *ppp_camera_new(int which, gboolean video, GError **error)
+ 	c->plain = c->m->front && !video && !g_getenv("PPP_FILTER") && !ppp_set_ctrl(c->sfd, PPP_PIXEL_FILTER, 0); if (c->m->front && !c->plain) ppp_set_ctrl(c->sfd, PPP_PIXEL_FILTER, 1); c->m->eng->plain(c->plain); if (c->plain) g_message("front: the sensor's pixel filter is off");
+ 	c->hz = last_hz; c->tmax = 20000; c->tev = 120000; ppp_expose(c, 20000, 6); c->us = c->tus; c->gain = c->tgain; if (c->lfd >= 0) ppp_lens(c, last_focus[c->which]);
+ 	if (video ? !ppp_video_start(c, error) : !stream(c, error)) { ppp_camera_free(c); return NULL; }
+-	if (film) { ppp_film_new(c); if (c->ifd >= 0) { ppp_isp_start(c, c->ifd); c->ifd = -1; } if (c->phfd >= 0) { ppp_phase_start(c, c->phfd); c->phfd = -1; } } c->slope = PD_STEP; c->fstate = c->lfd >= 0 && (!video || film) ? PPP_FOCUS_SEEKING : PPP_FOCUS_IDLE; c->fwait = c->lfd >= 0 ? 8 : 0; c->thread = g_thread_new("camera", video ? ppp_video_run : run, c); return c;
++	if (film) { ppp_film_new(c); if (c->ifd >= 0) { ppp_isp_start(c, c->ifd); c->ifd = -1; } } if (c->phfd >= 0) { ppp_phase_start(c, c->phfd); c->phfd = -1; } c->slope = PD_STEP; c->fstate = c->lfd >= 0 && (!video || film) ? PPP_FOCUS_SEEKING : PPP_FOCUS_IDLE; c->fwait = c->lfd >= 0 ? 8 : 0; c->thread = g_thread_new("camera", video ? ppp_video_run : run, c); return c;
+ }
+ void ppp_camera_free(PppCamera *c)
+ {
+-- 
+2.50.1
+

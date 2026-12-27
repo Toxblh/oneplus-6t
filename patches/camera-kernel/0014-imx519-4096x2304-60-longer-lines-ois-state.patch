@@ -15,13 +15,13 @@ there is time to spare in 4656x2616.
 The state of the stabiliser is read byte by byte. In a longer reading the chip
 gives the first byte twice and moves the others up, so the numbers were wrong.
 
-With pdaf_photo=1 the 16 MP mode gives phase statistics and not the phase
-pixels. Off, not tried with a photo yet.
+The 16 MP mode gives phase statistics, as the film modes do, and not the phase
+pixels: a camera program can focus by them. pdaf_photo=0 brings the pixels back.
 
 Signed-off-by: Anton Palgunov <toxblh@gmail.com>
 ---
 diff --git a/drivers/media/i2c/imx519.c b/drivers/media/i2c/imx519.c
-index 3644ec1..61a9ec6 100644
+index 3644ec1..be84126 100644
 --- a/drivers/media/i2c/imx519.c
 +++ b/drivers/media/i2c/imx519.c
 @@ -208,12 +208,17 @@ enum pad_types {
@@ -35,9 +35,9 @@ index 3644ec1..61a9ec6 100644
  #define IMX519_REG_PD_WIDTH		CCI_REG16(0x38a8)
  #define IMX519_REG_PD_HEIGHT		CCI_REG16(0x38aa)
  
-+static bool pdaf_photo;
++static bool pdaf_photo = true;
 +module_param(pdaf_photo, bool, 0644);
-+MODULE_PARM_DESC(pdaf_photo, "phase statistics in the 16 MP mode too, instead of the phase pixels themselves (default: off)");
++MODULE_PARM_DESC(pdaf_photo, "phase statistics in the 16 MP mode too, instead of the phase pixels themselves (default: on)");
 +
  static bool pdaf_grid = true;
  module_param(pdaf_grid, bool, 0644);
