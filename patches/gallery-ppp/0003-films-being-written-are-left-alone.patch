@@ -1,0 +1,35 @@
+Films still being written are left alone: no thumbnail is tried until three seconds after the last change.
+Each try opened the video decoder, several times a second, beside the camera taking 4K 60.
+
+diff --git a/src/lib.c b/src/lib.c
+index e21141f..d65ff38 100644
+--- a/src/lib.c
++++ b/src/lib.c
+@@ -35,7 +35,7 @@ struct GpLib {
+ 	guint32 next_id; guint generation;
+ 	GpLibChanged changed; gpointer changed_user;
+ 	GMutex lock; GArray *pending_adds; GPtrArray *pending_removes, *pending_dirs; guint flush_id; gboolean scan_done_pending;
+-	gboolean scanning, rescan_wanted; guint rescan_id, save_id;
++	gboolean scanning, rescan_wanted, growing /* a film is being taken: look again later */; guint rescan_id, save_id;
+ 	gboolean quiet;
+ 	GHashTable *monitors; /* dir path -> GFileMonitor */
+ 	GMutex video_lock;
+@@ -332,6 +332,8 @@ static void walk(Scan *s, const char *dir, int depth) {
+ 		if (!S_ISREG(st.st_mode) || !gp_is_media_name(e->d_name, &kind) || st.st_size == 0) { g_free(path); continue; }
+ 		Known *k = g_hash_table_lookup(s->known, path);
+ 		if (k) { k->seen = TRUE; if (k->done && k->mtime == st.st_mtime && k->size == (guint64)st.st_size) { g_free(path); continue; } }
++		/* a film still being written has no index yet, and trying takes the video hardware from the camera */
++		if (kind == GP_VIDEO && ABS(time(NULL) - st.st_mtime) < 3) { s->lib->growing = TRUE; g_free(path); continue; }
+ 		Job *j = g_new0(Job, 1);
+ 		j->path = path; j->mtime = st.st_mtime; j->size = st.st_size; j->kind = kind; j->replace = k != NULL; j->lib = s->lib;
+ 		g_ptr_array_add(s->jobs, j);
+@@ -410,7 +412,8 @@ static gboolean flush_cb(gpointer d) {
+ 	if (done) {
+ 		l->scanning = FALSE;
+ 		GP_MARK("scan-done");
+-		if (l->rescan_wanted) { l->rescan_wanted = FALSE; if (!l->rescan_id) l->rescan_id = g_timeout_add(150, rescan_cb, l); }
++		if (l->rescan_wanted) { l->rescan_wanted = FALSE; if (!l->rescan_id && !l->growing) l->rescan_id = g_timeout_add(150, rescan_cb, l); }
++		if (l->growing) { l->growing = FALSE; if (!l->rescan_id) l->rescan_id = g_timeout_add(3000, rescan_cb, l); }
+ 	}
+ 	if (any) changed(l);
+ 	else if (done) { l->quiet = TRUE; if (l->changed) l->changed(l->changed_user); l->quiet = FALSE; } /* scan over, same content */
