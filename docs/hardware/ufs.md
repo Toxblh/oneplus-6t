@@ -51,6 +51,13 @@
 
 Других пробелов не нашли: WriteBooster и HPB не умеет сам накопитель. [Патч для SDM845](https://patchew.org/linux/20250429-topic-ufs._5Fsdm845-v1-1-faabce28a63b@oss.qualcomm.com) автор отозвал: проверялась частота не тех часов.
 
+## Зависание 27.12.2026: хранилище встало намертво [Т]
+- **Как выглядело:** ping и ssh живы, всё, что пишет на диск, стоит в состоянии D, нагрузка растёт. `sudo dmesg` ещё работал.
+- **Причина:** `ufshcd` ядра 7.1. При смене частоты он останавливал очередь команд и ждал замок, а служебная команда держала этот замок и ждала в остановленной очереди. Ошибка внесена в основное ядро в `08b12cda6c44`.
+- **Исправлено** патчами [0066 и 0067](../../patches/kernel/README.md), ядро `#14`. До него помогает `clkscale_enable = 0`.
+- **Возможно, прежние зависания без следов были такими же.** Доказательств нет: журнал при этом не пишется.
+- **Если повторится:** `echo w | sudo tee /proc/sysrq-trigger`, затем `sudo dmesg` сохранить на компьютер, затем `echo b | sudo tee /proc/sysrq-trigger`.
+
 ## Источники
 - [К] `drivers/ufs/host/ufs-qcom.c`, `drivers/ufs/core/ufshcd.c`, `drivers/clk/qcom/gcc-sdm845.c` (у UniPro только 37,5, 75 и 150 МГц).
 - [К2] [ufshcd.c OnePlus/LineageOS](https://raw.githubusercontent.com/LineageOS/android_kernel_oneplus_sdm845/lineage-20/drivers/scsi/ufs/ufshcd.c): `ufshcd_scale_gear` возвращает `saved_pwr_info`; слов HPB и WriteBooster нет.

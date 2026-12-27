@@ -1,0 +1,12 @@
+# /etc/systemd/system/ufs-no-clkscale.service
+[Unit]
+Description=Keep the UFS clock steady on kernels before #14: scaling can deadlock with device commands (patches/kernel/0066)
+DefaultDependencies=no
+After=sysinit.target
+Before=basic.target
+[Service]
+Type=oneshot
+ExecCondition=/bin/sh -c 'uname -v | grep -qvE "^#(1[4-9]|[2-9][0-9]) "'
+ExecStart=/bin/sh -c 'echo 0 > /sys/bus/platform/devices/1d84000.ufshc/clkscale_enable'
+[Install]
+WantedBy=basic.target
