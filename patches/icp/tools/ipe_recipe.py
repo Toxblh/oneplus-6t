@@ -18,7 +18,7 @@ import argparse, hashlib, math, struct, sys
 LIB_SHA = '9b4ef981c6d19ffccdf3a100f1201eca029320417bb8ae34f6314d5cd4214292'   # OxygenOS 11.1.2.2, 32 bit
 MAGIC, VERSION, HEADER = 0x52455049, 1, 40
 CFGIO, IQ = 0x4b8, 0xa04
-NV12, P010 = 20, 19
+NV12, P010, TP10 = 20, 19, 18
 # enum ipe_prog_set, program types of the firmware
 POSTLTM, ANR, TF, ICA1, ICA2 = 1, 2, 6, 10, 11
 T_ICA1, T_ICA2, T_ASF_LUT, T_ANR, T_TF, T_GENERIC = 9, 10, 14, 18, 19, 20
@@ -258,16 +258,16 @@ class Recipe:
         return out
 
 
-def image(fmt, w, h): st = w * (2 if fmt == P010 else 1); st = (st + 63) & ~63; return words(fmt, w, h, *[0] * 10, st, h, st, h // 2, *[0] * 4)
+def image(fmt, w, h): st = {P010: 2 * w, TP10: (w + 2) // 3 * 4}.get(fmt, w); st = (st + 63) & ~63; return words(fmt, w, h, *[0] * 10, st, h, st, h // 2, *[0] * 4)
 
 
-def make(blob, w, h, anr=None, tf=None, asf=None, bands=0, out=None, sharp=.5, blend=.88, gain=16, ten=False):
+def make(blob, w, h, anr=None, tf=None, asf=None, bands=0, out=None, sharp=.5, blend=.88, gain=16, ten=False, past=TP10):
     """anr, tf, asf: Tuning.module(); bands: number of ICA matrices, 0 = no warp;
     out: output size; the warp has to be on if its proportions are not those of the input"""
     assert not (tf and not anr), 'TF works only together with ANR in the same pass'
     ow, oh = out or (w, h); assert bands or w * oh == h * ow, 'other proportions need --ica'
     ports = [bytes(0x54)] * 14; ports[0] = image(P010 if ten else NV12, w, h); ports[8] = image(P010 if ten else NV12, ow, oh)
-    if tf: ports[4] = ports[10] = image(P010, w, h)
+    if tf: ports[4] = ports[10] = image(past, w, h)
     cfgio = b''.join(ports) + words(0, 0, 0, 0x20000, 0, 0, 0, 0); assert len(cfgio) == CFGIO
     iq = bytearray(IQ); put = lambda o, *v: struct.pack_into('<%dI' % len(v), iq, o, *v); r = Recipe()
     for i in (0, 1):                                        # interpolation tables, then windows = the whole frame
@@ -326,6 +326,7 @@ def main():
     p.add_argument('--lib'); p.add_argument('--tuning'); p.add_argument('--gain', type=float, default=1.0, help='sensor gain the tuning is taken for')
     p.add_argument('--size', default='1920x1080'); p.add_argument('--out-size', help='the same as --size if not given')
     p.add_argument('--ten', action='store_true', help='ten bits in and out, P010')
+    p.add_argument('--past', default='tp10', choices=('p010', 'tp10', 'nv12'), help='how the past picture is kept')
     p.add_argument('--anr', action='store_true')
     p.add_argument('--tf', type=float, nargs='?', const=.88, default=0, metavar='SHARE', help='largest share of the previous frame, up to 0.99')
     p.add_argument('--asf', type=float, nargs='?', const=.4, default=0, metavar='STRENGTH', help='sharpening, 1 = as the factory')
@@ -344,7 +345,7 @@ def main():
         if not 0 <= a.tf < 1: p.error('--tf below 1')
         if (a.anr or a.tf or a.asf) and not a.tuning: p.error('--tuning is needed')
         t = Tuning(a.tuning) if a.tuning else None; mod = lambda on, n: t.module(n, a.gain) if on else None
-        out = make(blob, w, h, mod(a.anr or a.tf, 'anr10_ipe'), mod(a.tf, 'tf10_ipe'), mod(a.asf, 'asf30_ipe'), a.ica, tuple(map(int, a.out_size.split('x'))) if a.out_size else None, a.asf, a.tf, a.gain, a.ten)
+        out = make(blob, w, h, mod(a.anr or a.tf, 'anr10_ipe'), mod(a.tf, 'tf10_ipe'), mod(a.asf, 'asf30_ipe'), a.ica, tuple(map(int, a.out_size.split('x'))) if a.out_size else None, a.asf, a.tf, a.gain, a.ten, {'p010': P010, 'tp10': TP10, 'nv12': NV12}[a.past])
     open(a.o, 'wb').write(out); print('%s: %d bytes, %d programs' % (a.o, len(out), u32(out, 36)))
 
 

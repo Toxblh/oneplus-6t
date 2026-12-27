@@ -46,6 +46,9 @@ MODULE_PARM_DESC(ipe_mhz, "IPE clock: 404, 480, 538 or 600 (default: 404, 600 fo
 static uint mem_mbps;
 module_param(mem_mbps, uint, 0644);
 MODULE_PARM_DESC(mem_mbps, "Bandwidth asked of the memory and of the bus of the camera, MB/s (default: by the size of the picture)");
+static bool bus_priority = true;
+module_param(bus_priority, bool, 0644);
+MODULE_PARM_DESC(bus_priority, "Give the IPE its priority on the bus of the camera, as the vendor does (default: yes)");
 static uint ipe_cores = 2;
 module_param(ipe_cores, uint, 0644);
 MODULE_PARM_DESC(ipe_cores, "IPEs that share the work on a frame: 1 or 2 (default)");
@@ -180,6 +183,7 @@ struct icp {
 	void __iomem *csr, *cpas, *ipe[2];
 	struct clk_bulk_data clk[ARRAY_SIZE(icp_clocks)];
 	struct dev_pm_domain_list *domains, *cores;
+	void __iomem *camnoc;	/* shared with the camera */
 	unsigned int cores_on, pixels;	/* pixels: of a frame, for the clock and the bus */
 	struct icc_path *path_mem, *path_noc, *path_cfg;
 	int irq;
@@ -338,6 +342,24 @@ static void icp_power_off(struct icp *icp)
 	pm_runtime_put_sync(icp->dev);
 }
 
+/*
+ * The ports the IPE reads and writes by in CAMNOC, the values of the vendor's cpastop_v170_110.h.
+ * After power up they are zero, below every other one. They are lost with the power.
+ */
+static void icp_bus_priority(struct icp *icp)
+{
+	static const struct { u16 off; u32 val; } qos[] = {
+		{ 0xc30, 0x33333333 }, { 0xc34, 0x33333333 }, { 0xc38, 0x3 },	/* reads */
+		{ 0x1030, 0x33333333 }, { 0x1034, 0x33333333 }, { 0x1038, 0x30 },	/* writes */
+	};
+	unsigned int i;
+
+	for (i = 0; icp->camnoc && i < ARRAY_SIZE(qos); i++) {
+		dev_dbg(icp->dev, "camnoc %#x was %#x\n", qos[i].off, readl(icp->camnoc + qos[i].off));
+		writel(READ_ONCE(bus_priority) ? qos[i].val : 0, icp->camnoc + qos[i].off);
+	}
+}
+
 static int icp_power_on(struct icp *icp)
 {
 	/* 1080p60 with one reference takes 0.75 GB/s, 4K60 twice that and is late by a third at 1.5 */
@@ -394,6 +416,7 @@ static int icp_power_on(struct icp *icp)
 		pm_runtime_put_sync(icp->cores->pd_devs[--icp->cores_on]);
 		goto off;
 	}
+	icp_bus_priority(icp);
 	return 0;
 off:
 	icp_power_off(icp);
@@ -1332,6 +1355,7 @@ static int icp_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	icp->path_mem = devm_of_icc_get(dev, "mem");
+	icp->camnoc = devm_ioremap(dev, 0xac42000, 0x2000);
 	icp->path_noc = devm_of_icc_get(dev, "camnoc");
 	icp->path_cfg = devm_of_icc_get(dev, "cfg");
 	if (IS_ERR(icp->path_noc))

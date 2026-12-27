@@ -144,6 +144,7 @@ static inline void ipe_ica_band(__u32 t[8], const double m[9], int iw, int ih, i
 #define IPE_PORT_REF_OUT	10
 #define IPE_REFS		4
 
+#define IPE_FMT_LINEAR_TP10	18	/* three samples of ten bits in four bytes */
 #define IPE_FMT_LINEAR_P010	19
 #define IPE_FMT_LINEAR_NV12	20
 
@@ -257,7 +258,7 @@ static inline int ipe_recipe_check(void *recipe, __u32 size)
 {
 	struct ipe_recipe *r = recipe;
 	struct ipe_prog *p;
-	__u32 i, bpp, end;
+	__u32 i, row, end;
 
 	if (size < sizeof(*r) || size > IPE_RECIPE_MAX || r->magic != IPE_RECIPE_MAGIC ||
 	    r->version != IPE_RECIPE_VERSION || r->size != size)
@@ -279,15 +280,17 @@ static inline int ipe_recipe_check(void *recipe, __u32 size)
 				return -4;
 			continue;
 		}
-		if (im->format != (ref ? IPE_FMT_LINEAR_P010 : IPE_FMT_LINEAR_NV12) ||
+		if ((im->format != IPE_FMT_LINEAR_P010 && im->format != IPE_FMT_LINEAR_NV12 &&
+		     (!ref || im->format != IPE_FMT_LINEAR_TP10)) ||
 		    (!ref && i != IPE_PORT_IN && i != IPE_PORT_OUT))
 			return -5;
-		bpp = ref ? 2 : 1;
+		row = im->format == IPE_FMT_LINEAR_P010 ? im->width * 2 :
+		      im->format == IPE_FMT_LINEAR_TP10 ? (im->width + 2) / 3 * 4 : im->width;
 		if (!im->width || !im->height || im->width > 5120 || im->height > 5120 ||
 		    (im->width | im->height) & 1 ||
 		    im->plane[0].stride > 16384 || im->plane[1].stride > 16384 ||
 		    im->plane[0].height > 8192 || im->plane[1].height > 8192 ||
-		    im->plane[0].stride < im->width * bpp || im->plane[1].stride < im->width * bpp ||
+		    im->plane[0].stride < row || im->plane[1].stride < row ||
 		    im->plane[0].height < im->height || im->plane[1].height < im->height / 2)
 			return -6;
 	}

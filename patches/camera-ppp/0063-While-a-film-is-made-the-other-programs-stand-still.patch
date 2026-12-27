@@ -1,0 +1,51 @@
+From e0e9beccde5d4c7eddff0c3e02f3807169053082 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sun, 27 Dec 2026 21:56:35 +0000
+Subject: [PATCH] While a film is made the other programs stand still
+
+---
+ src/video.c | 14 ++++++++++++--
+ 1 file changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/src/video.c b/src/video.c
+index 1ffcb17..d3a2f62 100644
+--- a/src/video.c
++++ b/src/video.c
+@@ -671,6 +671,16 @@ gboolean ppp_camera_dump(PppCamera *c, const char *path, int n)
+ }
+ 
+ /* ---- recording ---- */
++/* While a film is made the other programs stand still: the processor, the GPU and the memory are the film's, and what they do is heat. Not the
++ * shell, sound, telephone and its filter of unwanted calls. The helper lets them go when its input closes: at the end, and also if this process dies. */
++static const char *STILL = "trap '' TERM HUP INT; cd /sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/app.slice || exit; me=$(sed 's,.*/,,' /proc/self/cgroup); l=; "
++	"for d in app-*.scope luchd.service luch-recv.service op6t-webapps.service; do case $d in \"$me\"|*CameraPPP*|*antispam*|*SettingsDaemon*) continue;; esac; [ \"$(cat \"$d/cgroup.freeze\" 2>/dev/null)\" = 0 ] && echo 1 > \"$d/cgroup.freeze\" && l=\"$l $d\"; done; "
++	"read -r x; IFS=' '; for d in $l; do echo 0 > \"$d/cgroup.freeze\"; done";
++static void others(gboolean go)
++{
++	static int in = -1; if (go) { if (in >= 0) close(in); in = -1; return; } if (in >= 0 || g_getenv("PPP_NO_FREEZE")) return;
++	const char *a[] = { "/bin/sh", "-c", STILL, NULL }; GError *e = NULL; if (!g_spawn_async_with_pipes(NULL, (char **) a, NULL, 0, NULL, NULL, NULL, &in, NULL, NULL, &e)) { in = -1; g_message("the others go on: %s", e->message); g_clear_error(&e); }
++}
+ gboolean ppp_camera_record(PppCamera *c, const char *path, int orient, GError **error)
+ {
+ 	Video *v = c->v; if (v && v->ended && v->saver && c->film && c->film->slow == 1) { g_thread_join(v->saver); v->saver = NULL; } if (!v || v->pipe) { g_set_error(error, G_IO_ERROR, G_IO_ERROR_BUSY, v->ended ? "Прошлый ролик ещё сохраняется" : "Запись уже идёт"); return FALSE; } if (!gst_init_check(NULL, NULL, error)) return FALSE;
+@@ -696,7 +706,7 @@ gboolean ppp_camera_record(PppCamera *c, const char *path, int orient, GError **
+ 	enc_free(enc); g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "Кодер видео не запустился"); return FALSE; }
+ 	GstElement *s = gst_bin_get_by_name(GST_BIN(p), "v"); gst_app_src_set_latency(GST_APP_SRC(s), 700 * GST_MSECOND, GST_CLOCK_TIME_NONE); gst_element_send_event(s, gst_event_new_tag(gst_tag_list_new(GST_TAG_IMAGE_ORIENTATION, turn, NULL))); g_mutex_lock(&c->lock); v->file = g_strdup(path); v->pipe = p; v->frames = v->lost = 0; v->ended = FALSE; if (v->store && !f->speed) v->fetch = g_thread_new("store", store_fetch, v); v->rec0 = g_get_monotonic_time(); v->src = s; v->nfifo = 0; v->stopping = FALSE;
+ 	/* the held viewfinder buffers go back now; from here on the film thread returns them */
+-	for (int i = 0; i < v->nheld; i++) give(c, v->held[i]); v->nheld = 0; if (!v->jobs) v->jobs = g_async_queue_new(); v->enc = enc; c->rolling = c->film != NULL; v->filmer = g_thread_new("film", c->film ? film_raw : film, c); v->film_thread = v->filmer; g_mutex_unlock(&c->lock); return TRUE;
++	for (int i = 0; i < v->nheld; i++) give(c, v->held[i]); v->nheld = 0; if (!v->jobs) v->jobs = g_async_queue_new(); v->enc = enc; c->rolling = c->film != NULL; v->filmer = g_thread_new("film", c->film ? film_raw : film, c); v->film_thread = v->filmer; g_mutex_unlock(&c->lock); others(FALSE); return TRUE;
+ }
+ typedef struct { PppCamera *slow; /* a slowed film, written after its end */ GThread *film; GstElement *pipe, *src; char *path, *error; PppDone done; gpointer data; double secs; int frames; } End;
+ static gboolean ended(gpointer p) { End *e = p; if (e->done) e->done(e->path, e->error, e->secs, e->frames, e->data); g_free(e->path); g_free(e->error); g_free(e); return G_SOURCE_REMOVE; }
+@@ -722,7 +732,7 @@ static gpointer wind_up(gpointer p)
+ void ppp_camera_stop_recording(PppCamera *c, PppDone done, gpointer data)
+ {
+ 	Video *v = c->v; End *e = g_new0(End, 1); e->done = done; e->data = data; if (!v || !v->pipe || v->ended) { e->error = g_strdup("Запись не идёт"); g_idle_add(ended, e); return; }
+-	ppp_pending_add(1); /* the application waits for it before it ends */ g_mutex_lock(&c->lock); e->film = v->film_thread; v->film_thread = NULL; e->pipe = v->pipe; e->src = v->src; e->path = v->file; e->secs = (g_get_monotonic_time() - v->rec0) / 1e6; v->file = NULL; v->stopping = TRUE;
++	others(TRUE); ppp_pending_add(1); /* the application waits for it before it ends */ g_mutex_lock(&c->lock); e->film = v->film_thread; v->film_thread = NULL; e->pipe = v->pipe; e->src = v->src; e->path = v->file; e->secs = (g_get_monotonic_time() - v->rec0) / 1e6; v->file = NULL; v->stopping = TRUE;
+ 	if (c->film) { c->rolling = FALSE; film_feed(c, TRUE); RawJob *j = g_new0(RawJob, 1); j->last = TRUE; g_async_queue_push(v->jobs, j); v->stopping = FALSE; v->filmer = NULL; }
+ 	else if (g_atomic_int_get(&c->quit) || c->failure) feed(c); /* the camera thread is gone: flush here */
+ 	v->ended = TRUE; if (v->full) e->secs = v->full; if (c->film && c->film->slow > 1) { e->slow = c; v->saver = g_thread_new("finish", finish, e); g_mutex_unlock(&c->lock); return; }
+-- 
+2.50.1
+
