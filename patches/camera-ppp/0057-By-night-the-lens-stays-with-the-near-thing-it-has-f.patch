@@ -1,0 +1,60 @@
+From c64be3a0e634f896288a2054f52c1d04b779de42 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sun, 27 Dec 2026 16:15:53 +0000
+Subject: [PATCH] By night the lens stays with the near thing it has found,
+ edges in focus are told from noise
+
+A phase grid on the rim of the thing holds the house behind it too, and
+led the lens there a little at a time: 4 of 6 on the phone. While the
+thing is as sharp as it was the lens rests now: 5 of 5. Peaking marked
+the noise of a dark picture all over; its threshold grows with the gain.
+---
+ src/camera.c | 4 +++-
+ src/pro.c    | 5 +++--
+ 2 files changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/src/camera.c b/src/camera.c
+index 8081e75..69268d5 100644
+--- a/src/camera.c
++++ b/src/camera.c
+@@ -641,7 +641,9 @@ static void look_near(PppCamera *c, const Buf *b)
+ static gboolean near_thing(PppCamera *c, const Buf *b, float was, float *s, float *off)
+ {
+ 	if (c->tapped || (c->film && !g_getenv("PPP_NEAR")) /* ponytail: in films the lens walked between the thing and what is behind it, 0 of 5 held; on again when that is found */) { c->thing = FALSE; c->tseen = 0; return FALSE; }
+-	float x = c->roix, y = c->roiy, at = 0, sd; const gboolean hit = ppp_phase_near(c, was, &x, &y, &at, &sd);
++	float x = c->roix, y = c->roiy, at = 0, sd = 0; const gboolean hit = ppp_phase_near(c, was, &x, &y, &at, &sd);
++	/* A grid on its rim holds the house behind it too, and led the lens there from the doll, a little at a time. By night, while it is as sharp as it was, the lens rests */
++	if (c->thing && c->gain >= 10 && fabsf(c->fpos - c->tplace) < 24 && thing_sharp(c, b)) { ppp_phase_drop(c); *s = 0; *off = 999; return TRUE; }
+ 	if (hit && (c->tseen <= 0 || fabsf(at - c->tplace) < 30 + 2 * sd)) { const float k = c->tseen <= 0 ? 1 : .3f; c->tplace += k * (at - c->tplace); c->tx += k * (x - c->tx); c->ty += k * (y - c->ty); c->tseen = MIN(c->tseen + 2, 16); } else if (c->tseen > 1 || (c->tseen == 1 && !(c->thing && thing_sharp(c, b)))) c->tseen--;
+ 	if (!c->thing && c->tseen >= (c->seq < 60 ? 6 : 12)) thing_found(c);
+ 	else if (c->thing && c->tseen <= 0) { c->thing = FALSE; c->gvar = 0; fine_drop(c); g_message("focus: nothing near any more"); }
+diff --git a/src/pro.c b/src/pro.c
+index 7d0f595..f9aac6b 100644
+--- a/src/pro.c
++++ b/src/pro.c
+@@ -89,12 +89,12 @@ void ppp_bars(PppCamera *c, const int light[256])
+ }
+ /* Over the picture as it is on the screen, which the history holds; what is not marked stays clear, unless a film's table changes it all. Peaks: a step of brightness over two pixels that
+  * is most of the step over eight. An edge out of focus has it spread out. */
+-static const char *AIDS = "precision highp float;in vec2 p;out vec4 o;uniform sampler2D pic;uniform vec2 px;uniform int aids;uniform float zebra;uniform bool grade;"
++static const char *AIDS = "precision highp float;in vec2 p;out vec4 o;uniform sampler2D pic;uniform vec2 px;uniform int aids;uniform float zebra,least;uniform bool grade;"
+ 	"vec3 at(vec2 q){vec3 c=texture(pic,q).rgb;return grade?graded(c):c;}float y(vec2 q){return dot(at(q),vec3(.2126,.7152,.0722));}"
+ 	"vec2 slope(float r){return abs(vec2(y(p+vec2(r*px.x,0.))-y(p-vec2(r*px.x,0.)),y(p+vec2(0.,r*px.y))-y(p-vec2(0.,r*px.y))));}"
+ 	"void main(){vec3 c=at(p);float l=dot(c,vec3(.2126,.7152,.0722));o=grade?vec4(c,1.):vec4(0.);"
+ 	"if((aids&8)!=0){o=vec4(vec3(l),1.);if(l<.025)o.rgb=vec3(.45,0.,.6);else if(l<.1)o.rgb=vec3(.1,.25,.95);else if(l>.42&&l<.48)o.rgb=vec3(.2,.75,.25);else if(l>.54&&l<.6)o.rgb=vec3(.98,.6,.72);else if(l>=.985)o.rgb=vec3(.95,.1,.1);else if(l>.94)o.rgb=vec3(1.,.85,.1);}"
+-	"if((aids&4)!=0){vec2 a=slope(1.),b=slope(4.);vec2 s=step(vec2(.05),a)*step(b*.55,a);if(max(s.x,s.y)>0.)o=vec4(1.,.15,.1,1.);}"
++	"if((aids&4)!=0){vec2 a=slope(1.),b=slope(4.);vec2 s=step(vec2(least),a)*step(b*.55,a);if(max(s.x,s.y)>0.)o=vec4(1.,.15,.1,1.);}"
+ 	"if((aids&2)!=0&&max(c.r,max(c.g,c.b))>=zebra){float d=mod(gl_FragCoord.x+gl_FragCoord.y,16.);o=d<8.?vec4(0.,0.,0.,.85):vec4(1.,1.,1.,.85);}}";
+ void ppp_aids_draw(PppCamera *c, int w, int h)
+ {
+@@ -102,6 +102,7 @@ void ppp_aids_draw(PppCamera *c, int w, int h)
+ 	if (!c->aid && !(c->aid = ppp_program_gl(PPP_VS, fs, &e))) { g_warning("%s", e->message); g_error_free(e); c->aids = 0; return; }
+ 	ppp_lut_use(&c->lut, &c->lutn, c->aid); glViewport(0, 0, w, h); glBindVertexArray(c->vao); glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, c->hist[c->hnow]);
+ 	glUniform1i(glGetUniformLocation(c->aid, "pic"), 0); glUniform2f(glGetUniformLocation(c->aid, "px"), 1.f / w, 1.f / h); glUniform1i(glGetUniformLocation(c->aid, "aids"), c->aids); glUniform1f(glGetUniformLocation(c->aid, "zebra"), c->zebra); glUniform1i(glGetUniformLocation(c->aid, "grade"), grade);
++	glUniform1f(glGetUniformLocation(c->aid, "least"), .05f + .0045f * c->view.gain); /* at 16 a flat sky has 1 pixel in 1000 with a step of .1 */
+ 	glEnable(GL_BLEND); glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE); glDrawArrays(GL_TRIANGLES, 0, 3); glDisable(GL_BLEND); glBindVertexArray(0); glUseProgram(0);
+ }
+ void ppp_camera_set_aids(PppCamera *c, int aids, double zebra) { if (c->video) return; g_mutex_lock(&c->lock); c->aids = aids; c->zebra = CLAMP(zebra, 0, 1) - .002f; g_mutex_unlock(&c->lock); }
+-- 
+2.50.1
+

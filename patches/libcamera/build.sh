@@ -9,5 +9,5 @@ out=$2
 mkdir -p "$out"
 git -C "$1" archive --prefix=libcamera-0.8.0/ -o "$(readlink -f "$out")/libcamera-0.8.0.tar" v0.8.0
 cat "$here"/1-upstream/*.patch "$here"/2-review/*.patch "$here"/3-op6t/*.patch \
-	> "$out/libcamera-0.8.0-alt1.op6t1.patch"
+	> "$out/libcamera-0.8.0-alt1.op6t2.patch"
 cp "$here/libcamera.spec" "$out/"

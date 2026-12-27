@@ -4,11 +4,11 @@
 %def_enable cam
 %def_enable lc_compliance
 %def_enable qcam
-%def_disable check
+%def_enable check
 
 Name: libcamera
 Version: 0.8.0
-Release: alt1.op6t1
+Release: alt1.op6t2
 Epoch: 1
 
 Summary: A complex camera support library for Linux
@@ -50,6 +50,10 @@ BuildRequires: pkgconfig(Qt6OpenGLWidgets)
 BuildRequires: pkgconfig(Qt6Widgets)
 %endif
 %{?_enable_test:BuildRequires: pkgconfig(gtest)}
+
+# The IPA modules are signed when installed; splitting debuginfo out afterwards breaks the signature, and
+# a module without a good one runs in a process of its own.
+%add_debuginfo_skiplist %_libdir/%name/ipa
 
 %description
 An open source camera stack and framework for Linux, Android, and ChromeOS.
@@ -121,9 +125,16 @@ sed -i "s|\"caps\", caps|\"caps\", (GstCaps*)caps|" src/gstreamer/gstlibcamerapr
 %install
 %meson_install
 mkdir -p %buildroot%_libdir/libcamera %buildroot%_datadir/libcamera
+# their debuginfo is not split out, so strip and sign again
+strip --strip-unneeded %buildroot%_libdir/%name/ipa/ipa_*.so
+sh src/ipa/ipa-sign-install.sh "$(find "$PWD" -name ipa-priv-key.pem -print -quit)" %buildroot%_libdir/%name/ipa/ipa_*.so
 
 %check
-%__meson_test -v
+openssl rsa -in "$(find . -name ipa-priv-key.pem -print -quit)" -pubout -out ipa-pub.pem
+for so in %buildroot%_libdir/%name/ipa/ipa_*.so; do
+    openssl dgst -sha256 -verify ipa-pub.pem -signature "$so.sign" "$so"
+done
+%{?_enable_test:%__meson_test -v}
 
 %files
 %{?_enable_test:%_libexecdir/%name/vimc_ipa_proxy}
@@ -170,6 +181,9 @@ mkdir -p %buildroot%_libdir/libcamera %buildroot%_datadir/libcamera
 
 
 %changelog
+* Sun Dec 27 2026 OnePlus 6T bring-up <nfc@localhost> 1:0.8.0-alt1.op6t2
+- Keep the signatures of the IPA modules good and check them (after plafonlinux, 1:0.8.0-alt1.cheetah3)
+
 * Thu Dec 24 2026 OnePlus 6T bring-up <nfc@localhost> 1:0.8.0-alt1.op6t1
 - AGC, autofocus and lens power fixes from upstream and libcamera-devel
 - OnePlus 6T: sensor helpers, delays, tuning files, continuous autofocus
