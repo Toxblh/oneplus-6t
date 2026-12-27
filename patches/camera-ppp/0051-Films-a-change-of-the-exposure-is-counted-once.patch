@@ -1,0 +1,29 @@
+From 4d419b2a20dc1e0e297537bb58884033cffec3ab Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sun, 27 Dec 2026 00:20:07 +0000
+Subject: [PATCH 51/52] Films: a change of the exposure is counted once
+
+One in forty was counted for one picture by the clock of the exposure and for another by that of the ISP, and four pictures came out a fifth too light or too dark: the stamps of the pictures tremble by .7 ms, the pair was sent .3 ms after the edge. One moment stands for both now, sent 1 ms after it. 260 changes in five films: no step above one code of 255.
+---
+ src/isp.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/isp.c b/src/isp.c
+index 3a0e6a4..e7ad6c4 100644
+--- a/src/isp.c
++++ b/src/isp.c
+@@ -84,9 +84,9 @@ void ppp_isp_follow(PppCamera *c, const View *v)
+ 	Isp *p = c->isp; if (!p) return; const float us = c->due_us; c->due_us = 0; float k = wanted(v, c->ev); p->period = (c->rh + c->vb) * c->line_us;
+ 	const double start = v->ts - p->rows_us + 20 * p->line_us;
+ 	if (!us) { if (c->jump > 0 && !ppp_taken(c, v->ts, c->jump_at)) k /= c->jump; /* the pictures these are for already have the new exposure */ if (fabsf(k / p->k - 1) < .03f && fabsf(v->rg - p->rg) + fabsf(v->bg - p->bg) < .004f && fabsf(c->tgain / p->gain - 1) < .05f) return; }
+-	const double d = fmod(g_get_monotonic_time() - start, p->period), need = us ? 5200 /* the sensor wants it a millisecond before the ISP does, and the writing takes two */ : 1800; if (d > p->period - need) g_usleep(p->period - d + 300);
++	const double d = fmod(g_get_monotonic_time() - start, p->period), need = us ? 5200 /* the sensor wants it a millisecond before the ISP does, and the writing takes two */ : 1800; if (d > p->period - need) g_usleep(p->period - d + 1000 /* the stamps of the pictures tremble by .7 ms */);
+ 	const gint64 t0 = g_get_monotonic_time(); if (us) { g_mutex_lock(&c->lock); ppp_expose(c, us, c->due_gain); g_mutex_unlock(&c->lock); k /= c->jump; }
+-	if (!settings(p, c->m, c->rw, c->rh, k, v->rg, v->bg, c->tgain)) g_debug("ISP: settings refused: %s", g_strerror(errno)); p->spent += g_get_monotonic_time() - t0; p->loads++;
++	if (!settings(p, c->m, c->rw, c->rh, k, v->rg, v->bg, c->tgain)) g_debug("ISP: settings refused: %s", g_strerror(errno)); else if (us) c->jump_at = p->mark[(p->nmark - 1) % MARKS].at; /* one moment for both, or near the edge they were counted for different pictures */ p->spent += g_get_monotonic_time() - t0; p->loads++;
+ }
+ /* the picture of the same exposure as a RAW one, and the brightness it was made with */
+ static int same(Isp *p, gint64 ts, double period, float *k)
+-- 
+2.50.1
+

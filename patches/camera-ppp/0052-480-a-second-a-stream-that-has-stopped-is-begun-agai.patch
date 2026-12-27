@@ -1,0 +1,38 @@
+From ad1d73ae3b581911b19c8051fd08b489e5d275ca Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sun, 27 Dec 2026 00:20:07 +0000
+Subject: [PATCH 52/52] 480 a second: a stream that has stopped is begun again
+
+At 480 pictures a second the driver now and then has no address ready for the next one and waits for ever: about half of the films were empty. After a tenth of a second without a picture the stream is begun again, before the film and within it.
+---
+ src/camera.c | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/src/camera.c b/src/camera.c
+index d2b0967..f67e88b 100644
+--- a/src/camera.c
++++ b/src/camera.c
+@@ -794,11 +794,19 @@ static gboolean flash_step(PppCamera *c, Shot *s, gint64 t)
+ }
+ void ppp_camera_set_flash(PppCamera *c, int mode) { g_mutex_lock(&c->lock); c->flash = mode; g_mutex_unlock(&c->lock); }
+ typedef struct { PppCamera *c; Shot *s; int id[HOLD]; } Copy;
++/* At 480 pictures a second the driver now and then gives the next address too late, and the line then waits for ever: films came out empty.
++ * Begun again it goes on in a tenth of a second. What the viewfinder holds stays held. */
++#define SLOWED(c) ((c)->film && (c)->film->slow > 1)
++static void revive(PppCamera *c)
++{
++	int t = CAPTURE; gboolean out[NBUF] = { FALSE }; ioctl(c->vfd, VIDIOC_STREAMOFF, &t); for (int i = 0; i < c->nheld; i++) out[c->held[i]] = TRUE;
++	for (int i = 0; i < c->nb; i++) if (!out[i]) queue(c, i); if (ioctl(c->vfd, VIDIOC_STREAMON, &t)) g_warning("the stream does not begin again: %s", g_strerror(errno)); else g_message("the pictures had stopped, the stream was begun again");
++}
+ static gpointer run(gpointer p)
+ {
+ 	PppCamera *c = p; int misses = 0;
+ 	while (!g_atomic_int_get(&c->quit)) {
+-		struct pollfd f = { c->vfd, POLLIN, 0 }; int k = poll(&f, 1, 500);
++		struct pollfd f = { c->vfd, POLLIN, 0 }; int k = poll(&f, 1, SLOWED(c) ? 100 : 500); if (!k && SLOWED(c)) revive(c);
+ 		if (k <= 0) { if (++misses >= 6) { g_mutex_lock(&c->lock); if (!c->failure) c->failure = g_strdup("Камера перестала присылать кадры"); g_mutex_unlock(&c->lock); } continue; }
+ 		misses = 0; struct v4l2_plane pl = { 0 }; struct v4l2_buffer b = { .type = CAPTURE, .memory = V4L2_MEMORY_MMAP, .length = 1, .m.planes = &pl };
+ 		if (ioctl(c->vfd, VIDIOC_DQBUF, &b)) { if (errno == EAGAIN || errno == EINTR) continue; g_mutex_lock(&c->lock); if (!c->failure) c->failure = g_strdup_printf("Ошибка камеры: %s", g_strerror(errno)); g_mutex_unlock(&c->lock); break; }
+-- 
+2.50.1
+
