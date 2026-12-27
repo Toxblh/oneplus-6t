@@ -4,12 +4,36 @@
 Аналог Watchdog из system_server в Android. Аппаратный сторож такого не видит: ядро и systemd живы, а экран стоит.
 Второй сторож следит за диском: он встал -> стеки в память, паника, тёплый сброс, журнал в pstore. Так телефон висел
 27.12.2026: systemd кормит аппаратного сторожа и без диска, а кнопки питания стирают память вместе с причиной.
+Третий: кнопка питания удержана 6 с -> то же самое. PMIC рвёт питание на двенадцатой секунде, до неё отчёт уже в памяти.
 Проверка: python3 screen-watchdog test
 """
-import ctypes, glob, mmap, os, socket, struct, subprocess, sys, tempfile, threading, time
+import ctypes, glob, mmap, os, select, socket, struct, subprocess, sys, tempfile, threading, time
 
 PERIOD, ANSWER, LIMIT, RETRY = 15, 5, 3, 600
-DISK, STUCK = '/dev/sda', 25
+DISK, STUCK, HOLD = '/dev/sda', 25, 6
+
+
+def crash(trigger):
+    for key in b'wc':  # стеки ждущих задач, затем паника
+        os.write(trigger, bytes([key]))
+        time.sleep(1.5)
+
+
+def button(fd=None, hold=HOLD, act=None):
+    """Кнопка питания удержана hold секунд. Всё открыто заранее: при зависании не нужны ни диск, ни новые программы."""
+    if fd is None:
+        name = next(p for p in glob.glob('/sys/class/input/event*/device/name') if open(p).read().strip() == 'pm8941_pwrkey')
+        fd = os.open('/dev/input/' + name.split('/')[4], os.O_RDONLY)
+        trigger = os.open('/proc/sysrq-trigger', os.O_WRONLY)
+        os.sched_setscheduler(0, os.SCHED_FIFO, os.sched_param(20))  # важнее всего, что могло занять процессоры
+    down = False
+    while True:
+        if select.select([fd], [], [], hold if down else None)[0]:
+            _, _, kind, code, value = struct.unpack('=qqHHi', os.read(fd, 24))
+            if (kind, code) == (1, 116):  # EV_KEY, KEY_POWER
+                down = value != 0
+        else:
+            return (act or (lambda: crash(trigger)))()
 
 
 def disk(path=DISK, stuck=STUCK, period=PERIOD, act=None):
@@ -27,12 +51,8 @@ def disk(path=DISK, stuck=STUCK, period=PERIOD, act=None):
     while True:
         if done.wait(period + stuck):  # monotonic: во сне не идёт
             done.clear()
-        elif act:
-            return act()
         else:
-            for key in b'wc':  # стеки ждущих задач, затем паника
-                os.write(trigger, bytes([key]))
-                time.sleep(2)
+            return (act or (lambda: crash(trigger)))()
 
 
 def alive(path, wait=ANSWER):
@@ -76,6 +96,7 @@ def snapshot(path):
 def main():
     ctypes.CDLL(None).mlockall(3)  # страницы программы не должны читаться с вставшего диска
     threading.Thread(target=disk, daemon=True).start()
+    threading.Thread(target=button, daemon=True).start()
     bad, restarted = {}, None
     while True:
         time.sleep(PERIOD)
@@ -126,6 +147,17 @@ def test():
     threading.Thread(target=disk, args=(__file__, .3, .1, lambda: quiet.append(1)), daemon=True).start()
     time.sleep(1.5)
     assert not quiet
+    r, w = os.pipe()
+    key = lambda v: os.write(w, struct.pack('=qqHHi', 0, 0, 1, 116, v) + bytes(24))  # нажатие и SYN
+    held = []
+    threading.Thread(target=button, args=(r, .5, lambda: held.append(1)), daemon=True).start()
+    for v in 1, 0, 1, 0:
+        key(v)
+        time.sleep(.3)
+    assert not held  # короткие нажатия
+    key(1)
+    time.sleep(.8)
+    assert held
     print('ok')
 
 
