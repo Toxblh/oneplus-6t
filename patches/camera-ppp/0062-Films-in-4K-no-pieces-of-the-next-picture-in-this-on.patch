@@ -1,0 +1,98 @@
+From 2b9f0292e3e83e38010025bd3161aaf04713de5d Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sun, 27 Dec 2026 21:39:40 +0000
+Subject: [PATCH] Films in 4K: no pieces of the next picture in this one
+
+---
+ src/ipe.c   |  2 +-
+ src/video.c | 16 +++++++++-------
+ 2 files changed, 10 insertions(+), 8 deletions(-)
+
+diff --git a/src/ipe.c b/src/ipe.c
+index c4a0e57..c5f5b5d 100644
+--- a/src/ipe.c
++++ b/src/ipe.c
+@@ -4,7 +4,7 @@
+  * in ~/.local/share/camera-ppp or PPP_IPE_DIR. Without the driver or the recipes films are made as before; PPP_NO_IPE=1 does the same. */
+ #include "camera-private.h"
+ #define RECIPE_MAX 0x40000
+-#define NO 4             /* finished pictures: one is made, one waits its turn, one waits, one is drawn */
++#define NO 5             /* finished pictures: one is made, one waits its turn, one waits, one is drawn, one is told to be */
+ #define KINDS 6          /* recipes for gain 1 to 32 */
+ #define USUAL 14.f       /* the ISP's brightening the recipes are made for: more of it shows more noise, as more gain would */
+ #define SRC V4L2_BUF_TYPE_VIDEO_OUTPUT
+diff --git a/src/video.c b/src/video.c
+index 4a0b077..1ffcb17 100644
+--- a/src/video.c
++++ b/src/video.c
+@@ -34,7 +34,7 @@ struct Video {
+ 	int dump, dumped; guint8 *shot[16]; /* experiment: full ISP frames for tools/isp-photo.c */
+ 	struct { guint8 *map; size_t len; int fd; guint n; } b[NB]; int nb, held[2], nheld;
+ 	/* camera path: x, y in canvas px, roll in radians; index is the frame number % HIST */
+-	float path[HIST][3], soft[3]; gboolean blind[HIST]; /* the way to this one is a guess */ gint64 stamp[HIST], came, tick /* from one picture to the next, us */; guint n; float rho; int level;
++	float path[HIST][3], soft[3]; gboolean blind[HIST]; /* the way to this one is a guess */ gint64 stamp[HIST], came, tick /* from one picture to the next, us */; guint n, unsure;  float rho, gain; int level;
+ 	guint8 *lum[2][2]; guint8 *low[2][2]; /* 4K: an eighth and a sixteenth of the picture, for the chosen thing alone */ float vel[3]; int fifo[NB], nfifo; gboolean stopping; GAsyncQueue *jobs; GQueue line; struct Encoder *enc; GThread *filmer, *film_thread;
+ 	struct rkisp1_params_cfg *par[NP]; size_t plen; gboolean pbusy[NP]; gboolean pon;
+ 	guint8 lin[256]; float linf[256];
+@@ -407,7 +407,7 @@ static void prey(PppCamera *c, const guint8 *q4, int w, int h, const float d[3])
+ /* shift and roll since the last picture, 30 times a second; the green samples of every fourth row, evenly lit whatever the exposure does */
+ static void path_add(PppCamera *c, const float d[3], gboolean sure)
+ {
+-	Video *v = c->v; float lim[3]; film_room(c, lim); const guint n = ++v->n; const float *old = v->path[(n - 1) % HIST], g = v->level == 2 ? .035f : .07f; float *P = v->path[n % HIST]; v->blind[n % HIST] = !sure;
++	Video *v = c->v; float lim[3]; film_room(c, lim); const guint n = ++v->n; const float *old = v->path[(n - 1) % HIST], g = v->level == 2 ? .035f : .07f; float *P = v->path[n % HIST]; v->blind[n % HIST] = !sure; v->unsure += !sure;
+ 	for (int a = 0; a < 3; a++) { v->vel[a] = d[a]; P[a] = old[a] + d[a]; const float x = P[a] - v->soft[a], f = fabsf(x) / lim[a]; v->soft[a] = CLAMP(v->soft[a] + x * MIN(g + .5f * f * f * f, 1), P[a] - lim[a], P[a] + lim[a]); }
+ }
+ static void half(const guint8 *s, int w, int h, guint8 *o) { for (int j = 0; j < h / 2; j++, s += 2 * w) for (int i = 0; i < w / 2; i++) *o++ = (s[2 * i] + s[2 * i + 1] + s[w + 2 * i] + s[w + 2 * i + 1] + 2) >> 2; }
+@@ -492,10 +492,10 @@ int ppp_enc_plane(const Encoder *e, int i, int *stride, int *chroma) { *stride =
+ int ppp_enc_room(Encoder *e) { enc_drain(e, NULL, 0); for (int i = 0; i < e->nf; i++) if (!e->busy[i]) return i; return -1; }
+ gboolean ppp_enc_give(Encoder *e, int i, gint64 us) { return enc_give(e, i, us * 1000); }
+ /* a picture the GPU still draws, while the next one is made ready */
+-typedef struct { GLsync drawn; Encoder *r; int o; GstClockTime at; } Late;
++typedef struct { GLsync drawn; Encoder *r; int o; GstClockTime at; Ipe *ipe; int from; /* the IPE may not write there before it is drawn: the film had pieces of the next picture in it */ } Late;
+ static void late_give(Video *v, Late *l)
+ {
+-	if (!l->drawn) return; glClientWaitSync(l->drawn, GL_SYNC_FLUSH_COMMANDS_BIT, GST_SECOND); glDeleteSync(l->drawn); l->drawn = NULL;
++	if (!l->drawn) return; glClientWaitSync(l->drawn, GL_SYNC_FLUSH_COMMANDS_BIT, GST_SECOND); glDeleteSync(l->drawn); l->drawn = NULL; if (l->from) ppp_ipe_done(l->ipe, l->from);
+ 	if (enc_give(l->r, l->o, l->at)) v->frames++; else { l->r->busy[l->o] = FALSE; enc_out(l->r, GST_APP_SRC(v->src), NONE); if (!v->lost++) g_warning("encoder: %s", g_strerror(errno)); }
+ }
+ static int film_way; static gboolean film_twice;
+@@ -560,8 +560,9 @@ static gpointer film_raw(gpointer p)
+ {
+ 	const PppCamera *c0 = p; setpriority(PRIO_PROCESS, 0, c0->film->slow > 1 ? 10 : 0); /* the pictures come first: they must be copied while shaders are compiled */
+ 	PppCamera *c = p, *g = g_new0(PppCamera, 1); Video *v = c->v; Encoder *r = v->enc, *pair[2] = { r, r ? r->mate : NULL }; v->enc = NULL; const int nf = r ? r->nf : 0, all = pair[1] ? 2 * nf : nf; int side = 0, sent = 0; GError *e = NULL; double busy = 0; const Film *f = c->film; const gboolean up = v->orient == 6 || v->orient == 8; const int w = up ? f->h : f->w, h = up ? f->w : f->h; for (int k = 0; k < 2; k++) if (pair[k]) { pair[k]->rate = f->fps / f->slow; pair[k]->slow = f->slow; }
++	const gboolean hurry = f->h > 1080 && f->fps > 30; /* 4K at 30 got slower by it: 37 ms a picture, not 31 */
+ 	EGLDisplay d = eglGetPlatformDisplayEXT(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL); eglInitialize(d, NULL, NULL); eglBindAPI(EGL_OPENGL_ES_API);
+-	EGLint ca[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE }; EGLContext cx = eglCreateContext(d, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, ca); eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, cx);
++	EGLint ca[] = { EGL_CONTEXT_CLIENT_VERSION, 3, hurry ? EGL_CONTEXT_PRIORITY_LEVEL_IMG : EGL_NONE, EGL_CONTEXT_PRIORITY_HIGH_IMG, EGL_NONE }; EGLContext cx = eglCreateContext(d, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, ca); eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, cx);
+ 	/* a second camera with only what the drawing needs; the GL objects in it belong to this thread */
+ 	g->m = c->m; g->w = c->w; g->h = c->h; g->rw = c->rw; g->rh = c->rh; g->stride = c->stride; g->rstride = c->rstride; g->bin = c->bin; g->bx = c->bx; g->by = c->by; g->film = f; g->native = TRUE; g->turn = v->orient; g->crop = c->crop; const gboolean hard = c->isp && !f->speed && (!(r && r->ten) || ppp_isp_ten(c)); /* eight bits of the ISP are already without the brightest: HDR is developed from RAW then */ g->isp = hard ? c->isp : NULL; for (int i = 0; i < NBUF; i++) g->b[i].fd = c->b[i].fd;
+ 	const PppEngine *eng = c->m->eng; const int cw = eng->w / 2, ch = eng->h / 2; const char *vs = "#version 310 es\nvoid main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.-1.,0,1);}";
+@@ -590,7 +591,7 @@ static gpointer film_raw(gpointer p)
+ 	Late late = { 0 }; gint64 beat = 0; for (;;) {
+ 		RawJob *j = late.drawn ? g_async_queue_try_pop(s2.out) : NULL; if (!j) { late_give(v, &late); j = f->slow > 1 ? slowed_next(&slow, c, s2.out) : g_async_queue_pop(s2.out); }
+ 		if (slow.s) { slowed_draw(&slow, c, g, j, &(Out) { vao, cells, cfb, pc, py, pic, pfb, w, h, cw, ch, nf, fb, r }); if (j->last) { g_free(j); break; } g_atomic_int_inc(&v->read); g_free(j); continue; }
+-		if (j->last) { late_give(v, &late); g_free(j); break; }
++		if (j->last) { late_give(v, &late); g_free(j); break; } v->gain = j->view.gain;
+ 		if (hard && !j->raw && g_get_monotonic_time() - j->ts > OLD_US(v, f->fps)) { v->lost++; if (j->from) ppp_ipe_done(g->ipe, j->from); g_free(j); continue; }
+ 		int o = nf; const View *q = &j->view;
+ 		r = pair[side]; if (pair[1]) enc_drain(pair[!side], GST_APP_SRC(v->src), 0);
+@@ -614,7 +615,7 @@ static gpointer film_raw(gpointer p)
+ 			glUseProgram(pd); glBindTexture(GL_TEXTURE_2D, cells); glUniformMatrix3x2fv(UD("map"), 1, GL_FALSE, map); glUniform1f(UD("k"), k); glUniform2f(UD("noise"), eng->noise * q->gain, NOISE_FLOOR(c, q->gain)); glUniform1f(UD("crisp"), .6f * CLAMP((6 - q->gain) / 4, 0, 1)); /* noise is not to be sharpened */
+ 			for (int l = 0; l < 2; l++) { glBindFramebuffer(GL_FRAMEBUFFER, fb[side * nf + o][l]); glViewport(0, 0, w >> l, h >> l); glUniform1i(uk, l); glUniform2f(uf, w >> l, h >> l); glDrawArrays(GL_TRIANGLES, 0, 3); } }
+ 			const GstClockTime at = f->speed ? v->frames * GST_SECOND / f->fps : j->raw ? (j->ts - v->first) * GST_USECOND : (GstClockTime) (beat = steady_beat(beat, j->ts, 1e6 / f->fps)) * 1000 - base; /* the encoder lives in the sensor's time, enc_drain slows it */
+-			if (f->h > 1080) { const Late next = { glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0), r, o, at }; glFlush(); late_give(v, &late); late = next; r->busy[o] = TRUE; if (pair[1] && ++sent == GROUP) { side = !side; sent = 0; } }
++			if (f->h > 1080) { const Late next = { glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0), r, o, at, g->ipe, j->from }; j->from = 0; glFlush(); late_give(v, &late); late = next; r->busy[o] = TRUE; if (pair[1] && ++sent == GROUP) { side = !side; sent = 0; } }
+ 			else { glFinish(); if (enc_give(r, o, at)) v->frames++; else if (!v->lost++) g_warning("encoder: %s", g_strerror(errno)); }
+ 			busy += (g_get_monotonic_time() - t0) / 1e3;
+ 		} else { if (!v->lost++) g_warning("film: %s", e ? e->message : "no room in the encoder"); g_clear_error(&e); }
+@@ -622,6 +623,7 @@ static gpointer film_raw(gpointer p)
+ 	}
+ 	if (aside) { g_thread_join(aside); g_async_queue_unref(s2.out); } slowmo_free(slow.s); if (slow.develop) glDeleteProgram(slow.develop); g_free(slow.plan); if (slow.lively) g_array_unref(slow.lively);
+ 	for (int i = 0; i < 2; i++) if ((r = pair[i])) for (int k = 0; k < 40 && r->inside > 0; k++) enc_drain(r, GST_APP_SRC(v->src), 50);
++	if (STEADY(c)) g_message("film: the way of the camera not seen in %u of %u pictures, gain %.1f at the end", v->unsure, v->n, v->gain);
+ 	g_message("film: %s, %.1f ms per frame, %d of %d by the ISP, %d frames left in the encoder", f->name, (busy + slow.busy) / MAX(v->frames, 1), g->ihits, (int) v->frames, (pair[0] ? pair[0]->inside : 0) + (pair[1] ? pair[1]->inside : 0)); ppp_ipe_free(g->ipe); ppp_isp_release_gl(g);
+ 	for (int i = 0; i < all; i++) for (int k = 0; k < 2; k++) if (tg[i][k]) { glDeleteFramebuffers(1, &fb[i][k]); glDeleteTextures(1, &tg[i][k]); eglDestroyImageKHR(d, ig[i][k]); }
+ 	for (int i = 0; i < NBUF; i++) { if (g->img[i]) eglDestroyImageKHR(d, g->img[i]); if (aside_of && aside_of->img[i]) eglDestroyImageKHR(d, aside_of->img[i]); } g_free(g->duo); g_free(aside_of);
+-- 
+2.50.1
+
