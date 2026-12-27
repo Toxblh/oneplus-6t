@@ -65,6 +65,19 @@ struct ipe_ica {
 };
 #define VIDIOC_IPE_ICA		_IOW('V', BASE_VIDIOC_PRIVATE + 1, struct ipe_ica)
 
+/*
+ * The same camera picture 4, 16 or 64 times smaller (@level 1, 2, 3), for a recipe that cleans in small
+ * pictures too. It goes with the OUTPUT buffer @index and stays with it until replaced; @fd -1 takes it
+ * away. The layout is that of port @level in the recipe, both planes in a row from @offset.
+ * Refused with EBUSY while buffer @index is queued. What is in the picture must not change until then either.
+ */
+struct ipe_small {
+	__u32 index, level;
+	__s32 fd;
+	__u32 offset;
+};
+#define VIDIOC_IPE_SMALL	_IOW('V', BASE_VIDIOC_PRIVATE + 2, struct ipe_small)
+
 #ifndef __KERNEL__
 #include <math.h>
 
@@ -139,6 +152,8 @@ static inline void ipe_ica_band(__u32 t[8], const double m[9], int iw, int ih, i
 
 #define IPE_PORTS		14
 #define IPE_PORT_IN		0	/* full size input */
+#define IPE_PORT_SMALL		1	/* the same 4, 16, 64 times smaller */
+#define IPE_SMALLS		3
 #define IPE_PORT_REF_IN		4	/* previous frame: full, ds4, ds16, ds64 */
 #define IPE_PORT_OUT		8	/* "display" output */
 #define IPE_PORT_REF_OUT	10
@@ -272,6 +287,7 @@ static inline int ipe_recipe_check(void *recipe, __u32 size)
 
 	for (i = 0; i < IPE_PORTS; i++) {
 		struct ipe_image *im = ipe_port(recipe, i);
+		int small = i >= IPE_PORT_SMALL && i < IPE_PORT_SMALL + IPE_SMALLS;
 		int ref = (i >= IPE_PORT_REF_IN && i < IPE_PORT_REF_IN + IPE_REFS) ||
 			  i >= IPE_PORT_REF_OUT;
 
@@ -282,7 +298,7 @@ static inline int ipe_recipe_check(void *recipe, __u32 size)
 		}
 		if ((im->format != IPE_FMT_LINEAR_P010 && im->format != IPE_FMT_LINEAR_NV12 &&
 		     (!ref || im->format != IPE_FMT_LINEAR_TP10)) ||
-		    (!ref && i != IPE_PORT_IN && i != IPE_PORT_OUT))
+		    (!ref && !small && i != IPE_PORT_IN && i != IPE_PORT_OUT))
 			return -5;
 		row = im->format == IPE_FMT_LINEAR_P010 ? im->width * 2 :
 		      im->format == IPE_FMT_LINEAR_TP10 ? (im->width + 2) / 3 * 4 : im->width;

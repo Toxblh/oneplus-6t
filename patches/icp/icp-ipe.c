@@ -12,6 +12,7 @@
 #include <linux/clk.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
+#include <linux/dma-buf.h>
 #include <linux/dma-mapping.h>
 #include <linux/elf.h>
 #include <linux/firmware.h>
@@ -111,7 +112,8 @@ MODULE_PARM_DESC(timeout_ms, "How long to wait for a frame");
 #define SH_FRAME		0x21000
 #define SH_ARRAY		0x22000
 #define SH_SCRATCH		0x30000
-#define SCRATCH_SIZE		0x10000
+#define SCRATCH_SIZE		0x10000	/* enough for one pass */
+#define SCRATCH_MAX		0x1000000	/* several passes at 4K ask for 2.3 MB, in memory of its own */
 #define SH_RECIPE		0x40000	/* IPE_RECIPE_MAX */
 #define SH_CDM			0x80000	/* IPE_CDM_MAX */
 #define SH_SIZE			0x100000
@@ -189,6 +191,7 @@ struct icp {
 	int irq;
 	struct iommu_domain *iommu;
 	struct icp_mem fw, shared, heap, qdss;
+	struct dma_iova_state low[20];	/* all below IOVA_IO, kept out of the DMA API */
 	bool fw_reserved;
 
 	struct mutex lock;		/* power, session */
@@ -219,6 +222,16 @@ struct icp_fmt {
 	bool ten;			/* P010, not NV12 */
 };
 
+/* a small picture that goes with a buffer */
+struct icp_small {
+	struct dma_buf *buf;
+	u32 offset;
+	struct dma_buf_attachment *att;	/* only if it is not in the buffer it goes with */
+	struct sg_table *sgt;
+	dma_addr_t dma;
+	u32 size;			/* from dma on; 0: none */
+};
+
 struct icp_ctx {
 	struct v4l2_fh fh;
 	struct icp *icp;
@@ -228,6 +241,8 @@ struct icp_ctx {
 	u32 recipe_size;
 	struct ipe_ica *ica[VIDEO_MAX_FRAME];	/* warps of queued frames, by OUTPUT buffer, under recipe_lock */
 	struct icp_ref ref[IPE_REFS];
+	struct icp_ref scratch;		/* only [0]; what the firmware keeps between the passes, if SH_SCRATCH is too small */
+	struct icp_small small[VIDEO_MAX_FRAME][IPE_SMALLS];	/* by OUTPUT buffer, under vlock; not changed while it is queued */
 	u32 seq;
 };
 
@@ -295,6 +310,35 @@ static int icp_map_reserved(struct icp *icp)
 	return ret;
 }
 
+/*
+ * The DMA API knows nothing of the fixed areas. When the addresses above run out, it would give out theirs,
+ * and a 2 MB block mapped over the heap replaces its page table: the heap is gone for good, no firmware
+ * starts any more. So take all below IOVA_IO away from it, in blocks aligned to their size, from the top.
+ */
+static int icp_low_take(struct icp *icp)
+{
+	u32 hi = IOVA_IO, size;
+	int i, ret = 0;
+
+	for (i = 0; !ret && hi > PAGE_SIZE; i++, hi -= size) {
+		size = hi & -hi;
+		if (size == hi)
+			size /= 2;
+		ret = i < ARRAY_SIZE(icp->low) ? dma_set_mask(icp->dev, hi - 1) : -ENOSPC;
+		if (!ret && (!dma_iova_try_alloc(icp->dev, &icp->low[i], 0, size) || icp->low[i].addr != hi - size))
+			ret = -EBUSY;
+	}
+	return dma_set_mask(icp->dev, DMA_BIT_MASK(31)) ?: ret;
+}
+
+static void icp_low_give(struct icp *icp)
+{
+	for (int i = 0; i < ARRAY_SIZE(icp->low); i++)
+		if (dma_use_iova(&icp->low[i]))
+			dma_iova_free(icp->dev, &icp->low[i]);
+	memset(icp->low, 0, sizeof(icp->low));
+}
+
 static void icp_unmap_all(struct icp *icp)
 {
 	if (icp->fw_reserved) {
@@ -306,12 +350,15 @@ static void icp_unmap_all(struct icp *icp)
 	icp_mem_free(icp, &icp->shared);
 	icp_mem_free(icp, &icp->heap);
 	icp_mem_free(icp, &icp->qdss);
+	icp_low_give(icp);
 }
 
 static int icp_map_all(struct icp *icp)
 {
-	int ret;
+	int ret = icp_low_take(icp);
 
+	if (ret)
+		dev_warn(icp->dev, "cannot keep buffers off the fixed addresses: %d\n", ret);
 	ret = fw_in_ram ? icp_mem_alloc(icp, &icp->fw, IOVA_FW, FW_SIZE, IOMMU_PRIV) :
 		        icp_map_reserved(icp);
 	ret = ret ?: icp_mem_alloc(icp, &icp->shared, IOVA_SHARED, SH_SIZE, 0);
@@ -707,6 +754,9 @@ static void icp_refs_free(struct icp_ctx *ctx)
 {
 	int i, k;
 
+	if (ctx->scratch.va[0])
+		dma_free_coherent(ctx->icp->dev, ctx->scratch.size, ctx->scratch.va[0], ctx->scratch.dma[0]);
+	memset(&ctx->scratch, 0, sizeof(ctx->scratch));
 	for (i = 0; i < IPE_REFS; i++) {
 		struct icp_ref *r = &ctx->ref[i];
 
@@ -787,10 +837,16 @@ static int icp_session(struct icp *icp, struct icp_ctx *ctx)
 		return ret;
 	dev_dbg(icp->dev, "config io: %u %u, scratch %u, commands %u\n", icp->reply[7], icp->reply[8],
 		icp->reply[9], icp->reply[10]);
-	if (icp->reply[7] || icp->reply[8] || icp->reply[9] > SCRATCH_SIZE || icp->reply[10] > IPE_CDM_MAX) {
+	if (icp->reply[7] || icp->reply[8] || icp->reply[9] > SCRATCH_MAX || icp->reply[10] > IPE_CDM_MAX) {
 		dev_err(icp->dev, "config io: error %u, %#x, scratch %u, commands %u\n", icp->reply[7],
 			icp->reply[8], icp->reply[9], icp->reply[10]);
 		return -EIO;
+	}
+	if (icp->reply[9] > SCRATCH_SIZE) {	/* freed with the references, when the core is off */
+		ctx->scratch.size = PAGE_ALIGN(icp->reply[9]);
+		ctx->scratch.va[0] = dma_alloc_coherent(icp->dev, ctx->scratch.size, &ctx->scratch.dma[0], GFP_KERNEL);
+		if (!ctx->scratch.va[0])
+			return -ENOMEM;
 	}
 	return 0;
 }
@@ -882,7 +938,7 @@ static void icp_watchdog(struct work_struct *work)
 
 static void icp_device_run(void *priv)
 {
-	const struct ipe_layout l = {
+	struct ipe_layout l = {
 		.cores = clamp(READ_ONCE(ipe_cores), 1, 2),
 		.frame = IOVA_SHARED + SH_FRAME, .recipe = IOVA_SHARED + SH_RECIPE,
 		.array = IOVA_SHARED + SH_ARRAY,
@@ -896,6 +952,7 @@ static void icp_device_run(void *priv)
 	void *frame = icp->work, *array = frame + IPE_FRAME_SIZE, *recipe = array + IPE_ARRAY_MAX;
 	u32 addr[IPE_PORTS] = { 0 }, size, i, id = ctx->seq & 1;
 	struct ipe_ica *ica;
+	bool small_ok = true;
 	const u32 cmd[] = { 40, CMD_ASYNC_INDIRECT, OP_IPE_FRAME, 0, 0, ctx->seq, 0, 1, icp->handle, l.frame };
 
 	v4l2_m2m_buf_copy_metadata(src, dst);
@@ -908,6 +965,10 @@ static void icp_device_run(void *priv)
 		addr[IPE_PORT_REF_IN + i] = ctx->ref[i].dma[id];
 		addr[IPE_PORT_REF_OUT + i] = ctx->ref[i].dma[!id];
 	}
+	if (ctx->scratch.va[0]) {
+		l.scratch = ctx->scratch.dma[0];
+		l.scratch_size = ctx->scratch.size;
+	}
 	/* Not in the shared block itself: it is uncached and the firmware could change it meanwhile */
 	scoped_guard(mutex, &ctx->recipe_lock) {
 		size = ctx->recipe_size;
@@ -919,6 +980,14 @@ static void icp_device_run(void *priv)
 			memcpy(recipe + i, ica->table, sizeof(ica->table));
 		kfree(ica);
 	}
+	for (i = 0; i < IPE_SMALLS; i++) {
+		const struct ipe_image *im = ipe_port(recipe, IPE_PORT_SMALL + i);
+		const struct icp_small *s = &ctx->small[src->vb2_buf.index][i];
+
+		if (im->format && s->size < ipe_image_size(im))
+			small_ok = false;
+		addr[IPE_PORT_SMALL + i] = s->dma;
+	}
 	ipe_frame_build(frame, array, recipe, &l, addr, ctx->seq);
 	memcpy(icp_sh(icp, SH_FRAME), frame, IPE_FRAME_SIZE);
 	memcpy(icp_sh(icp, SH_ARRAY), array, IPE_ARRAY_MAX);
@@ -928,7 +997,9 @@ static void icp_device_run(void *priv)
 	scoped_guard(spinlock_irqsave, &icp->job_lock)
 		icp->job = ctx;
 	schedule_delayed_work(&icp->watchdog, msecs_to_jiffies(timeout_ms));
-	if (icp->dead || icp_send(icp, cmd))
+	if (!small_ok)
+		dev_err_ratelimited(icp->dev, "no small picture for buffer %u, or it is too short\n", src->vb2_buf.index);
+	if (!small_ok || icp->dead || icp_send(icp, cmd))
 		icp_job_done(icp, false);
 }
 
@@ -957,12 +1028,83 @@ static int icp_queue_setup(struct vb2_queue *q, unsigned int *nbufs, unsigned in
 	return 0;
 }
 
+static void icp_small_unmap(struct icp_small *s)
+{
+	if (s->sgt)
+		dma_buf_unmap_attachment_unlocked(s->att, s->sgt, DMA_TO_DEVICE);
+	if (s->att)
+		dma_buf_detach(s->buf, s->att);
+	s->sgt = NULL;
+	s->att = NULL;
+	s->size = 0;
+}
+
+static void icp_small_free(struct icp_small *s)
+{
+	icp_small_unmap(s);
+	if (s->buf)
+		dma_buf_put(s->buf);
+	memset(s, 0, sizeof(*s));
+}
+
+/*
+ * Where the small picture is for the hardware, found when its buffer is queued. Most often it lies in that very
+ * buffer, which is mapped already: 24 buffers of 4K P010 mapped twice do not fit below 2 GiB.
+ */
+static int icp_small_map(struct icp_small *s, struct vb2_buffer *vb)
+{
+	struct scatterlist *sg;
+	dma_addr_t end;
+	int i, ret;
+
+	if (!s->buf)
+		return 0;
+	if (s->buf == vb->planes[0].dbuf && s->offset < vb2_plane_size(vb, 0)) {
+		icp_small_unmap(s);
+		s->dma = vb2_dma_contig_plane_dma_addr(vb, 0) + s->offset;
+		s->size = vb2_plane_size(vb, 0) - s->offset;
+		return 0;
+	}
+	if (s->sgt)
+		return 0;
+	s->size = 0;
+	s->att = dma_buf_attach(s->buf, vb->vb2_queue->dev);
+	if (IS_ERR(s->att)) {
+		ret = PTR_ERR(s->att);
+		s->att = NULL;
+		return ret;
+	}
+	s->sgt = dma_buf_map_attachment_unlocked(s->att, DMA_TO_DEVICE);
+	if (IS_ERR(s->sgt)) {
+		ret = PTR_ERR(s->sgt);
+		s->sgt = NULL;
+		goto fail;
+	}
+	/* the hardware takes one address: only what lies in a row from there counts */
+	s->dma = end = sg_dma_address(s->sgt->sgl);
+	for_each_sgtable_dma_sg(s->sgt, sg, i) {
+		if (sg_dma_address(sg) != end)
+			break;
+		end += sg_dma_len(sg);
+	}
+	ret = -EINVAL;
+	if (s->offset >= end - s->dma)
+		goto fail;
+	s->dma += s->offset;
+	s->size = end - s->dma;
+	return 0;
+fail:
+	icp_small_unmap(s);
+	return ret;
+}
+
 static int icp_buf_prepare(struct vb2_buffer *vb)
 {
 	struct icp_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
 	struct icp_fmt *f = &ctx->fmt[!V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type)];
 	u32 size = f->stride * f->height * 3 / 2;
 	dma_addr_t dma = vb2_dma_contig_plane_dma_addr(vb, 0);
+	int i, ret = 0;
 
 	to_vb2_v4l2_buffer(vb)->field = V4L2_FIELD_NONE;
 	if (vb2_plane_size(vb, 0) < size)
@@ -970,7 +1112,9 @@ static int icp_buf_prepare(struct vb2_buffer *vb)
 	/* outside of this window the firmware's memory map says something else */
 	if (dma < IOVA_IO || dma + size > (u64)IOVA_IO + IO_SPAN)
 		return -EFAULT;
-	return 0;
+	for (i = 0; !ret && V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type) && i < IPE_SMALLS; i++)
+		ret = icp_small_map(&ctx->small[vb->index][i], vb);
+	return ret;
 }
 
 static void icp_buf_queue(struct vb2_buffer *vb)
@@ -1168,6 +1312,34 @@ static int icp_set_ica(struct icp_ctx *ctx, const struct ipe_ica *a)
 	return 0;
 }
 
+/* Called under vlock, as the queues */
+static int icp_set_small(struct icp_ctx *ctx, const struct ipe_small *a)
+{
+	struct icp_small *s;
+	struct vb2_buffer *vb;
+	struct dma_buf *buf = NULL;
+
+	if (a->index >= ARRAY_SIZE(ctx->small) || !a->level || a->level > IPE_SMALLS || a->offset & 63)
+		return -EINVAL;
+	vb = vb2_get_buffer(v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx), a->index);
+	if (vb && vb->state != VB2_BUF_STATE_DEQUEUED)
+		return -EBUSY;
+	if (a->fd >= 0) {
+		buf = dma_buf_get(a->fd);
+		if (IS_ERR(buf))
+			return PTR_ERR(buf);
+		if (a->offset >= buf->size) {
+			dma_buf_put(buf);
+			return -EINVAL;
+		}
+	}
+	s = &ctx->small[a->index][a->level - 1];
+	icp_small_free(s);
+	s->buf = buf;
+	s->offset = buf ? a->offset : 0;
+	return 0;
+}
+
 static long icp_default(struct file *file, void *priv, bool valid_prio, unsigned int cmd, void *arg)
 {
 	switch (cmd) {
@@ -1175,6 +1347,8 @@ static long icp_default(struct file *file, void *priv, bool valid_prio, unsigned
 		return icp_load_recipe(icp_ctx(file), arg);
 	case VIDIOC_IPE_ICA:
 		return icp_set_ica(icp_ctx(file), arg);
+	case VIDIOC_IPE_SMALL:
+		return icp_set_small(icp_ctx(file), arg);
 	default:
 		return -ENOTTY;
 	}
@@ -1237,6 +1411,8 @@ static int icp_release(struct file *file)
 	kvfree(ctx->recipe);
 	for (int i = 0; i < ARRAY_SIZE(ctx->ica); i++)
 		kfree(ctx->ica[i]);
+	for (int i = 0; i < ARRAY_SIZE(ctx->small) * IPE_SMALLS; i++)
+		icp_small_free(&ctx->small[i / IPE_SMALLS][i % IPE_SMALLS]);
 	kfree(ctx);
 	return 0;
 }
@@ -1374,8 +1550,8 @@ static int icp_probe(struct platform_device *pdev)
 		return ret;
 
 	/*
-	 * Addresses for buffers are given out from the top of the mask downwards, so with 2 GiB they
-	 * stay clear of the fixed areas below IOVA_IO; icp_buf_prepare() checks it.
+	 * Addresses for buffers are given out from the top of the mask downwards; icp_low_take() keeps them
+	 * clear of the fixed areas below IOVA_IO.
 	 */
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(31));
 	if (ret)
@@ -1486,3 +1662,4 @@ module_platform_driver(icp_driver);
 MODULE_DESCRIPTION("SDM845 ICP firmware loader and IPE mem2mem driver");
 MODULE_FIRMWARE("CAMERA_ICP.elf");
 MODULE_LICENSE("GPL");
+MODULE_IMPORT_NS("DMA_BUF");

@@ -1,0 +1,41 @@
+From 7214c55b7faf003118b85275e5405332e76f11f8 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sun, 27 Dec 2026 23:54:04 +0000
+Subject: [PATCH] Films in 4K60: one pass of the IPE again
+
+The second pass takes 2 to 3 ms of 16.7 with a film going on, and the IPE
+gave it up after a second: 16.0 ms a picture. 4K30 keeps both passes.
+---
+ src/ipe.c | 2 +-
+ src/isp.c | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/ipe.c b/src/ipe.c
+index 969f4c5..6ca37ca 100644
+--- a/src/ipe.c
++++ b/src/ipe.c
+@@ -2,7 +2,7 @@
+  * steadies it, cleans it by the past pictures and sharpens it. The GPU then only turns it for the encoder.
+  * What it does stands in a "recipe" made on the computer (patches/icp/tools/ipe_recipe.py), one for every gain: ipe-1.bin, ipe-2.bin ...
+  * in ~/.local/share/camera-ppp or PPP_IPE_DIR. Without the driver or the recipes films are made as before; PPP_NO_IPE=1 does the same.
+- * 4K has two passes where the driver knows VIDIOC_IPE_SMALL and recipes ipe4k2-1.bin ... (ten bits: ipe4k210-1.bin) lie beside those of one: the
++ * 4K30 has two passes where the driver knows VIDIOC_IPE_SMALL and recipes ipe4k2-1.bin ... (ten bits: ipe4k210-1.bin) lie beside those of one: the
+  * second pass cleans in the ISP's small picture what is too coarse for the full one. PPP_IPE_ONE=1 leaves it out.
+  * Every picture may go by one pass all the same, in the same stream: what the firmware was set up for is in the "ports" of a recipe alone, so those
+  * of one pass get the ports of two. That serves pictures without a small one, and an IPE too hot to do both in time. */
+diff --git a/src/isp.c b/src/isp.c
+index 52c088d..5ee02c3 100644
+--- a/src/isp.c
++++ b/src/isp.c
+@@ -168,7 +168,7 @@ void ppp_isp_start(PppCamera *c, int fd, int half)
+ 	Isp *p = c->isp = g_new0(Isp, 1); const char *step = "format"; p->fd = fd; p->half = half; ppp_isp_out(c->m->eng, &p->w, &p->h); p->dmi = g_byte_array_new(); g_mutex_init(&p->lock); g_mutex_init(&p->setting); p->mo = c->m; p->in_w = c->rw; p->in_h = c->rh; for (int i = 0; i < NI; i++) p->dma[i] = -1; p->rows_us = c->rh * c->line_us; p->line_us = c->line_us; p->period = 1e6 / c->film->fps;
+ 	struct v4l2_format f = { .type = CAPTURE }; f.fmt.pix_mp.width = p->w; f.fmt.pix_mp.height = p->h; f.fmt.pix_mp.num_planes = 1;
+ 	for (p->ten = c->film->slow == 1 && (c->film->fps <= 30 || c->film->h <= 1080) /* 4K at 60: the IPE takes 17.5 ms for ten bits, not 14.7 */ && (ppp_film_hdr(c->film) || ppp_ipe_ten(c->film->h)) /* plain films gain too: half the noise in the shadows, the light of a window kept */;; p->ten = FALSE) { const guint x = p->ten ? V4L2_PIX_FMT_P010 : V4L2_PIX_FMT_NV12; f.fmt.pix_mp.pixelformat = x; f.fmt.pix_mp.plane_fmt[0].bytesperline = 0; if (!ioctl(fd, VIDIOC_S_FMT, &f) && (int) f.fmt.pix_mp.width == p->w && (int) f.fmt.pix_mp.height == p->h && f.fmt.pix_mp.pixelformat == x) break; if (!p->ten) goto bad; } /* ten bits need P010 in camss, patches/isp */ p->stride = f.fmt.pix_mp.plane_fmt[0].bytesperline;
+-	const gsize tail = (p->stride * p->h * 3 / 2 + 4095) & ~4095; p->at = tail + STATS * (half >= 0 ? 2 : 1); p->small = c->film->h > 1080 ? small_one() : 0; p->two = p->small == 2 && ppp_ipe_two(p->ten); if (!p->two && (p->ten || c->film->fps <= 30)) p->small = 0;
++	const gsize tail = (p->stride * p->h * 3 / 2 + 4095) & ~4095; p->at = tail + STATS * (half >= 0 ? 2 : 1); p->small = c->film->h > 1080 ? small_one() : 0; p->two = p->small == 2 && c->film->fps <= 30 && ppp_ipe_two(p->ten); /* in 4K60 the second pass takes 2-3 ms of 16.7: no time */ if (!p->two && (p->ten || c->film->fps <= 30)) p->small = 0;
+ 	const gsize all = p->at + p->w * p->small / 8 * (p->h * p->small / 8) * 3 / 2; f.fmt.pix_mp.plane_fmt[0].sizeimage = all; if (!ioctl(fd, VIDIOC_S_FMT, &f) && f.fmt.pix_mp.plane_fmt[0].sizeimage >= all) p->tail = tail; else p->small = p->two = 0; p->size = f.fmt.pix_mp.plane_fmt[0].sizeimage;
+ 	step = "buffers"; struct v4l2_requestbuffers r = { .count = NI, .type = CAPTURE, .memory = V4L2_MEMORY_MMAP }; if (ioctl(fd, VIDIOC_REQBUFS, &r) || r.count < NI) goto bad;
+ 	for (int i = 0; i < NI; i++) { struct v4l2_exportbuffer x = { .type = CAPTURE, .index = i, .flags = O_RDWR | O_CLOEXEC }; if (ioctl(fd, VIDIOC_EXPBUF, &x)) goto bad; p->dma[i] = x.fd; if (p->tail && (p->map[i] = mmap(NULL, p->size, PROT_READ, MAP_SHARED, x.fd, 0)) == MAP_FAILED) { p->map[i] = NULL; goto bad; } if (!give(p, i)) goto bad; }
+-- 
+2.50.1
+
