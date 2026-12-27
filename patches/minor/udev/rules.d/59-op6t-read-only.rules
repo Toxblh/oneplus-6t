@@ -1,0 +1,5 @@
+# Разделы, без которых телефон не восстановить (калибровка датчиков, загрузчики, прошивки безопасности): только чтение,
+# чтобы случайный dd или mkfs не прошёл. Снять на время: blockdev --setrw /dev/disk/by-partlabel/ИМЯ
+# Не закрыты: modemst1, modemst2, fsg, fsc (пишет rmtfs), boot_* (U-Boot), misc, devinfo, param (их меняет загрузчик или мы).
+# По мотивам cheetah-altmobile (MIT).
+ACTION=="add|change", SUBSYSTEM=="block", ENV{DEVTYPE}=="partition", ENV{PARTNAME}=="persist|xbl_a|xbl_b|xbl_config_a|xbl_config_b|abl_a|abl_b|tz_a|tz_b|hyp_a|hyp_b|aop_a|aop_b|devcfg_a|devcfg_b|keymaster_a|keymaster_b|cmnlib_a|cmnlib_b|cmnlib64_a|cmnlib64_b|storsec_a|storsec_b|qupfw_a|qupfw_b|sec|cdt|ddr", RUN+="/sbin/blockdev --setro $devnode"

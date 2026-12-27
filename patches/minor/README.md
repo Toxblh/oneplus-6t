@@ -48,6 +48,8 @@ startup-config-qualcomm) с `wifi.cloned-mac-address=permanent` возвраща
   - `NetworkManager/conf.d/90-op6t-wlan-mac.conf` → `/etc/NetworkManager/conf.d/`:
     `[connection] wifi.cloned-mac-address=preserve`. Этот же ключ из /etc
     перекрывает /usr/lib; `NetworkManager --print-config` это подтверждает.
+  - `udev/rules.d/59-op6t-read-only.rules` → `/etc/udev/rules.d/`: калибровка (`persist`), загрузчики и прошивки безопасности только для чтения.
+    Запись в них случайной командой теперь невозможна; снять на время: `blockdev --setrw`. Разделы модема, `boot_*` и `misc` открыты: в них пишут.
   - `udev/rules.d/90-bootmac-wifi.rules` → `/dev/null` в `/etc/udev/rules.d/`:
     bootmac больше не трогает Wi-Fi, Bluetooth за ним остаётся.
 
