@@ -1,0 +1,307 @@
+From 3c627f60b8fd58333afb9333819cef14f74e7d48 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sun, 27 Dec 2026 20:48:05 +0000
+Subject: [PATCH] The viewfinder of 4K 60 films takes the ISP's small picture,
+ 30 a second
+
+---
+ src/camera-private.h |  4 +--
+ src/camera.c         |  4 +--
+ src/isp-geometry.h   | 63 +++++++++++++++++++++++++++++++++-----------
+ src/isp.c            | 43 +++++++++++++++++++++---------
+ tools/test-halves.c  | 15 ++++++-----
+ 5 files changed, 91 insertions(+), 38 deletions(-)
+
+diff --git a/src/camera-private.h b/src/camera-private.h
+index 7f7c89f..05c7246 100644
+--- a/src/camera-private.h
++++ b/src/camera-private.h
+@@ -75,7 +75,7 @@ gint64 ppp_stamp(const struct v4l2_buffer *b);
+ struct _PppCamera {
+ 	float astro_m[9];        /* the colour matrix an astro shot was started with */
+ 	Live *live; gboolean live_on; /* see live.c */ PppCamera *mate; Duo *duo; gboolean aside; /* another camera in the corner of films, see duo.c; this one is such */ View view; GMutex vlock; gint shown; double progress; char *said;
+-	Isp *isp; guint iprog, ivao, itex[24][2]; EGLImage iimg[24][2]; int ifd, ifd2 /* the second ISP, for the right half */, ihits; gboolean dual; /* films by the hardware ISP, see isp.c */ Phase *phase; int phfd; /* the sensor's phase statistics, see phase.c */
++	Isp *isp; guint iprog, ivao, itex[24][2], stex[24][2] /* the small ones */; EGLImage iimg[24][2], simg[24][2]; int ifd, ifd2 /* the second ISP, for the right half */, ihits; gboolean dual; /* films by the hardware ISP, see isp.c */ Phase *phase; int phfd; /* the sensor's phase statistics, see phase.c */
+ 	Ipe *ipe; gboolean halves; /* two exposures in one picture */ guint locally; float *ground, share, veil; struct { float key[4], real[66], tint[34][2]; gboolean hdr; } dim; /* what noise does to the dark: isp.c */ /* the light around each place, for the local tone: isp.c */ int from; /* films: the picture is this one of the IPE's, 0: the ISP's own; see ipe.c */
+ 	guint16 *quarter; /* films: sums of four greens, a quarter of the picture, made while unpacking */
+ 	const Film *film; gboolean native; int turn; /* EXIF turn put into the picture itself, native only */  /* CAMSS: the RAW pipeline showing and filming 16:9; the picture as the sensor lies, for the encoder */
+@@ -134,7 +134,7 @@ void ppp_dng_merged(guint16 *q[3], int ref, void *dng); int ppp_dng_again(guint1
+ #define HAND_WHITE .6f          /* and this much of full scale is shown white then: where the meter would put it, about */
+ /* phase.c */ void ppp_phase_start(PppCamera *c, int fd); void ppp_phase_free(PppCamera *c); gboolean ppp_phase_at(PppCamera *c, float x, float y, float near, gboolean wide, float expect, float *shift, float *off); gboolean ppp_phase_near(const PppCamera *c, float lens, float *x, float *y, float *place, float *off); void ppp_phase_drain(PppCamera *c); gint64 ppp_phase_time(const PppCamera *c, guint *seq); void ppp_phase_drop(PppCamera *c); gboolean ppp_phase_parse(const guint8 *d, int *phase, int *sure);
+ /* faces.c */ void ppp_subject(PppCamera *c, float x, float y, float w, float h); void ppp_faces_look(PppCamera *c, Buf *b, gint64 t); void ppp_faces_free(PppCamera *c); void ppp_faces_fake(PppCamera *c, Buf *b);
+-/* isp.c */ gboolean ppp_isp_ten(const PppCamera *c); gboolean ppp_film_hdr(const Film *f); gboolean ppp_isp_can_two(void); gboolean ppp_ipe_ten(int h); void ppp_hlg(const float o[3], float L, float e[3]); gboolean ppp_isp_light(PppCamera *c, gint64 ts, float cells[48 * 64][3]); void ppp_isp_out(const PppEngine *e, int *w, int *h); void ppp_isp_start(PppCamera *c, int fd, int half); void ppp_isp_free(PppCamera *c); void ppp_isp_follow(PppCamera *c, const View *v); gboolean ppp_isp_draw(PppCamera *c, const View *v, float z, double ev, int w, int h, int part); void ppp_isp_release_gl(PppCamera *c); int ppp_isp_buffer(PppCamera *c, gint64 ts, int *fd, float *bright); void ppp_isp_size(const PppCamera *c, int *w, int *h, int *stride);
++/* isp.c */ gboolean ppp_isp_ten(const PppCamera *c); gboolean ppp_isp_small(const PppCamera *c); gboolean ppp_film_hdr(const Film *f); gboolean ppp_isp_can_two(void); gboolean ppp_ipe_ten(int h); void ppp_hlg(const float o[3], float L, float e[3]); gboolean ppp_isp_light(PppCamera *c, gint64 ts, float cells[48 * 64][3]); void ppp_isp_out(const PppEngine *e, int *w, int *h); void ppp_isp_start(PppCamera *c, int fd, int half); void ppp_isp_free(PppCamera *c); void ppp_isp_follow(PppCamera *c, const View *v); gboolean ppp_isp_draw(PppCamera *c, const View *v, float z, double ev, int w, int h, int part); void ppp_isp_release_gl(PppCamera *c); int ppp_isp_buffer(PppCamera *c, gint64 ts, int *fd, float *bright); void ppp_isp_size(const PppCamera *c, int *w, int *h, int *stride);
+ /* second.c */ gboolean ppp_stream(PppCamera *c, GError **error); gboolean ppp_queue(PppCamera *c, int i); const Model *ppp_second_model(void); SecondCam *ppp_second_new(PppCamera *c); void ppp_second_free(SecondCam *s); gboolean ppp_second_ready(SecondCam *s); guint8 *ppp_second_take(SecondCam *s, gint64 t, int *lens);
+ gboolean ppp_second_range(PppCamera *c, float *lens, float *off); gboolean ppp_portrait_can(void); void ppp_portrait_raw(const Portrait *p, const char *dir); void ppp_portrait_merged(guint16 *q[3], int ref, void *data); int ppp_portrait_again(guint16 *q[3], int ref, void *data); guint8 *ppp_portrait_bytes(const struct DepthMap *m, const PppEngine *e, int w, int h, int *mw, int *mh, float *near, float *far);
+ void ppp_lens_part(const Model *m, float t[289][3]);
+diff --git a/src/camera.c b/src/camera.c
+index 58f5fc5..0e181b3 100644
+--- a/src/camera.c
++++ b/src/camera.c
+@@ -1125,8 +1125,8 @@ static gpointer run(gpointer p)
+ 		if (c->film) ppp_film_path(c);
+ 		g_mutex_lock(&c->lock); meter(c, q); goings_on(c); { const float x = c->px, y = c->py; movement(c, q, ms); if (c->want && c->want->pano && c->want->n) { const int o = c->want->orient; c->want->way += o == 6 ? c->py - y : o == 8 ? y - c->py : o == 3 ? c->px - x : x - c->px; } } lamps(c); if (c->film && c->vb != film_vb(c)) ppp_set_ctrl(c->sfd, V4L2_CID_VBLANK, c->vb = film_vb(c)); /* the film has begun or ended */
+ 		float ox, oy; aside(c, c->zoom, &ox, &oy); g_mutex_lock(&c->vlock); c->view = (View) { TRUE, b.index, q->gain, q->mean, c->level, c->white, c->rg, c->bg, c->step, ox, oy, { c->px, c->py }, { 0 }, t }; if (c->film) ppp_film_view(c, &c->view); g_mutex_unlock(&c->vlock);
+-		/* 4K at 60 a second: the IPE has 16.7 ms of work in 16.7, and reading the ISP's picture for the screen slows its memory. At 30 a second a quarter of the film is lost, at 20 a twentieth, at 15 nothing */
+-		if (!(c->rolling && c->film->fps > 30 && c->film->h > 1080) || c->seq - (guint) c->shown >= 2) g_atomic_int_set(&c->shown, c->seq); if (c->film && (c->film->slow == 1 || ppp_film_store(c, q->raw, t))) ppp_film_push(c, b.index, t, c->view.mean, FALSE);
++		/* 4K at 60 a second: the IPE has 16.7 ms of work in 16.7, and reading the ISP's picture for the screen slows its memory. At 30 a second a quarter of the film is lost, at 20 a twentieth, at 15 nothing. With a small picture from the ISP, all 30 */
++		if (!(c->rolling && c->film->fps > 30 && c->film->h > 1080) || c->seq - (guint) c->shown >= (ppp_isp_small(c) ? 1 : 2)) g_atomic_int_set(&c->shown, c->seq); if (c->film && (c->film->slow == 1 || ppp_film_store(c, q->raw, t))) ppp_film_push(c, b.index, t, c->view.mean, FALSE);
+ 		g_mutex_unlock(&c->lock); if (c->isp) ppp_isp_follow(c, &c->view); g_mutex_lock(&c->lock); cells_probe(c, q); focus(c, q); ppp_faces_look(c, q, t);
+ 		if (c->seq % (c->seq < 40 ? 8 : 6) == 1 && c->us > 200) { /* not from frames without light */
+ 			float rg, bg; c->m->eng->scene(q->gain, c->tev); g_mutex_unlock(&c->lock); float cell[48 * 64][3]; if (ppp_isp_light(c, t, cell)) c->m->eng->light_from_cells(cell, &rg, &bg); else { if (q->raw && !q->whole) light_rows(c, q); c->m->eng->estimate_light(q->map + (size_t) c->m->oy * c->stride + c->m->ox * 2, c->stride, PPP_LIVE, &rg, &bg); } g_mutex_lock(&c->lock);
+diff --git a/src/isp-geometry.h b/src/isp-geometry.h
+index 2ac69e7..cc43a29 100644
+--- a/src/isp-geometry.h
++++ b/src/isp-geometry.h
+@@ -1,7 +1,8 @@
+ /* SPDX-License-Identifier: GPL-2.0 */
+ /*
+  * Geometry of the VFE170 (SDM845) PIX path: CAMIF -> MNDS -> crop -> round/clamp,
+- * Full output (Y + interleaved CbCr 4:2:0), optionally DS4 behind it.
++ * Full output (Y + interleaved CbCr 4:2:0), optionally DS4 behind it and the
++ * same picture made smaller, by the scaler of the FD output.
+  * Offsets are relative to the IFE base. See geometry.md for bit tables.
+  */
+ #ifndef IFE_GEOMETRY_H
+@@ -18,12 +19,13 @@ struct ife_geometry {
+ 	uint32_t bits;				/* 8 (NV12) or 10 (P010/TP10) */
+ 	int ds4;				/* also program DS4 */
+ 	uint32_t ds4_coef[3];			/* 9 bit each, from tuning data */
++	uint32_t small;				/* FD output, 8 bit: its pixels for 8 of Full; 0: off */
+ 
+ 	/* filled by ife_geometry_fill() */
+ 	uint32_t mnds_w, mnds_h, crop_x, crop_y;
+ };
+ 
+-#define IFE_GEOMETRY_MAX_REGS	64
++#define IFE_GEOMETRY_MAX_REGS	96
+ 
+ /* two fields, "hi" in [29:16], "lo" in [13:0] */
+ static inline uint32_t ife_pair(uint32_t hi, uint32_t lo)
+@@ -185,6 +187,25 @@ static inline int ife_geometry_fill(struct ife_geometry *g, struct ife_reg *r)
+ 		zoom |= 1 << 8 | 1 << 10 | 1 << 12 | 1 << 14;
+ 	}
+ 
++	if (g->small) {
++		uint32_t mw = g->mnds_w * g->small / 8 & ~1u, mh = g->mnds_h * g->small / 8 & ~1u;
++		uint32_t sw = w * g->small / 8, sh = h * g->small / 8;
++		uint32_t x = ife_crop_start(g->rect_x, g->rect_w, W, mw, sw);
++		uint32_t y = ife_crop_start(g->rect_y, g->rect_h, H, mh, sh);
++
++		/* 1920x1080 is the most the vendor lets this output write */
++		if (g->small > 4 || (w * g->small | h * g->small) & 7 || sw & 15 || sh & 1 ||
++		    sw > 1920 || sh > 1080 || W * 2 / mw > 63 || H * 2 / mh > 63)
++			return -1;
++		ife_put_mnds(r, &n, 0x9ac, W, H, mw, mh);
++		ife_put_mnds(r, &n, 0x9d8, W, H, mw / 2, mh / 2);
++		ife_put_crop(r, &n, 0xe4c, x, y, sw, sh, 8, 0);
++		ife_put_crop(r, &n, 0xe6c, x, y / 2, sw, sh / 2, 8, 1);
++		ife_put(r, &n, 0xe4c, 7 << 9);
++		ife_put(r, &n, 0xe6c, 7 << 9);
++		zoom |= 1 << 1 | 1 << 2;
++	}
++
+ 	/* enables last; everything is latched by reg_update (0x4ac bit 0) */
+ 	ife_put(r, &n, 0xe0c, 7 << 9);
+ 	ife_put(r, &n, 0xe2c, 7 << 9);
+@@ -209,25 +230,35 @@ static inline int ife_geometry_half(const struct ife_geometry *g, struct ife_reg
+ 	uint32_t half = g->rect_w / 2, w = edge + half + over, out = w / num * 8;
+ 	uint32_t first = right ? g->rect_x + half - over : g->rect_x - edge;
+ 	uint32_t crop = right ? over / num * 8 : edge / num * 8;
+-	int i;
+-
++	/* the scalers with their crops: Full and small, luma and chroma */
++	const struct { uint32_t mnds, crop, eighths, sub; } plane[4] = {
++		{ 0xa3c, 0xe0c, 8, 1 }, { 0xa68, 0xe2c, 8, 2 },
++		{ 0x9ac, 0xe4c, g->small, 1 }, { 0x9d8, 0xe6c, g->small, 2 },
++	};
++	int i, p;
++
++	/* the small one too has to begin at phase 0 and with a whole pair of chroma in both halves */
+ 	if (g->rect_w * 8 % g->out_w || g->out_w & 31 || g->rect_x < edge || w % num ||
+-	    first & 1 || w & 1 || first + w > g->in_w || g->ds4)
++	    first & 1 || w & 1 || first + w > g->in_w || g->ds4 ||
++	    (g->small && (out * g->small % 16 || crop * g->small % 16 || (half - over + edge) % num ||
++			  (half - over + edge) / num * g->small % 2 || g->out_w / 2 * g->small % 128)))
+ 		return -1;
+ 	for (i = 0; i < n; i++) {
+-		uint32_t b = r[i].offset < 0xa68 ? 0xa3c : 0xa68;
+-		uint32_t o = b == 0xa3c ? out : out / 2, k = ife_mnds_interp(w, o);
+-
+ 		if (r[i].offset == 0xce4)
+ 			r[i].value = ife_pair(first, first + w - 1);
+-		else if (r[i].offset == b + 0x4)
+-			r[i].value = ife_pair(o - 1, w - 1);
+-		else if (r[i].offset == b + 0x8)
+-			r[i].value = k << 28 | ((w << (14 + k)) / o & 0x3fffff);
+-		else if (r[i].offset == b + 0x14)
+-			r[i].value = ife_pair(0, w - 1);
+-		else if (r[i].offset == 0xe0c + 0x8 || r[i].offset == 0xe2c + 0x8)
+-			r[i].value = ife_pair(crop, crop + g->out_w / 2 - 1);
++		for (p = 0; p < (g->small ? 4 : 2); p++) {
++			uint32_t b = plane[p].mnds, o = out * plane[p].eighths / 8 / plane[p].sub;
++			uint32_t k = ife_mnds_interp(w, o), c = crop * plane[p].eighths / 8;
++
++			if (r[i].offset == b + 0x4)
++				r[i].value = ife_pair(o - 1, w - 1);
++			else if (r[i].offset == b + 0x8)
++				r[i].value = k << 28 | ((w << (14 + k)) / o & 0x3fffff);
++			else if (r[i].offset == b + 0x14)
++				r[i].value = ife_pair(0, w - 1);
++			else if (r[i].offset == plane[p].crop + 0x8)
++				r[i].value = ife_pair(c, c + g->out_w / 2 * plane[p].eighths / 8 - 1);
++		}
+ 	}
+ 	return first;
+ }
+diff --git a/src/isp.c b/src/isp.c
+index 92c4f05..6123a42 100644
+--- a/src/isp.c
++++ b/src/isp.c
+@@ -17,6 +17,7 @@ struct camss_isp_load { __u64 regs, dmi; __u32 regs_len, dmi_len; };   /* camss-
+ #define BOTH_LESS 4 /* the ratio of the two: light of 1 comes out of the HDR module as that of the long one, a quarter */
+ struct Isp {
+ 	gboolean ten; /* P010 for HDR: the tone is that of HLG, for the screen it is bent back */ int fd, half /* the second IFE, which makes the right half; -1: one makes all */, w, h, stride, dma[NI]; guint8 *map[NI]; gsize size, tail; /* the statistics lie behind the picture: camss-vfe-17x.c */ GThread *thread; GMutex lock; gint quit;
++	int small /* the same picture smaller, eighths of its size, for the screen; 0: none */; gsize at /* where it lies in the buffer */; GMutex setting; const Model *mo; int in_w, in_h;
+ 	struct { int i; gint64 ts; } held[NI]; int nheld;
+ 	struct { gint64 at; float k; } mark[MARKS]; guint nmark;   /* which brightness was set when */
+ 	float k, rg, bg, gain, top; int bank; double rows_us, period, line_us; int spent, loads, again;
+@@ -47,7 +48,7 @@ static gboolean settings(Isp *p, const Model *mo, int in_w, int in_h, float k, f
+ 	struct camisp_bayer y = { .bits = 10, .dgain = early(p, k), .wb = { wb[0] * late, wb[1] * late, wb[2] * late }, .pattern = CAMISP_RGGB, .gain = gain, .noise_a = 4 * e->noise, .noise_b = 16 * (.03 + .0024 * gain * gain), .softness = 1 }; for (int i = 0; i < 4; i++) y.black[i] = e->black10 + o[i];
+ 	if (camisp_linearization(&y, b, r, t)) return FALSE; puts_(p, r, CAMISP_LIN_REGS); table(p, t); if (camisp_demux(&y, r)) return FALSE; puts_(p, r, CAMISP_DEMUX_REGS); if (camisp_wb(&y, r)) return FALSE; puts_(p, r, CAMISP_WB_REGS); camisp_demosaic(CAMISP_DEMOSAIC_START, r); puts_(p, r, CAMISP_DEMOSAIC_REGS);
+ 	/* the very area the engine develops, so both share one set of coordinates; made smaller only where it is wider than the ISP can write */
+-	struct ife_geometry a = { .in_w = in_w, .in_h = in_h, .rect_x = mo->ox, .rect_y = mo->oy, .rect_w = e->w, .rect_h = e->h, .out_w = p->w, .out_h = p->h, .bits = p->ten ? 10 : 8 }; struct ife_reg q[2][IFE_GEOMETRY_MAX_REGS]; const int n = ife_geometry_fill(&a, q[0]); if (n < 0) return FALSE;
++	struct ife_geometry a = { .in_w = in_w, .in_h = in_h, .rect_x = mo->ox, .rect_y = mo->oy, .rect_w = e->w, .rect_h = e->h, .out_w = p->w, .out_h = p->h, .bits = p->ten ? 10 : 8, .small = p->small }; struct ife_reg q[2][IFE_GEOMETRY_MAX_REGS]; const int n = ife_geometry_fill(&a, q[0]); if (n < 0) return FALSE;
+ 	int x[2] = { 0, 0 }; if (p->half >= 0) { memcpy(q[1], q[0], sizeof q[0]); for (int f = 0; f < 2; f++) if ((x[f] = ife_geometry_half(&a, q[f], n, f)) < 0) return FALSE; }
+ 	float part[289][3], lens3[3][289]; ppp_lens_part(mo, part); for (int i = 0; i < 289 * 3; i++) lens3[i % 3][i / 3] = part[i / 3][i % 3];
+ 	const float *g[4] = { lens3[0], lens3[1], lens3[1], lens3[2] }; if (camisp_lsc(g, 17, 17, in_w, in_h, x[0], x[1], b, r, t)) return FALSE; table(p, t); table(p, t + 1);
+@@ -111,13 +112,19 @@ static void tints(PppCamera *c, float k, float real[66], float o[34][2])
+ }
+ static float wanted(const View *v, double ev) { float k = exp2f(ev) / MAX(v->white, .015f); if (v->mean > 0) k *= CLAMP(v->level / v->mean, .4f, 2.5f); return k; }
+ static gboolean give(Isp *p, int i) { struct v4l2_plane l = { 0 }; struct v4l2_buffer b = { .index = i, .type = CAPTURE, .memory = V4L2_MEMORY_MMAP, .length = 1, .m.planes = &l }; return ioctl(p->fd, VIDIOC_QBUF, &b) == 0; }
++/* from the start; what the film still holds stays out. The small picture is left out then: the film goes first */
++static gboolean anew(Isp *p)
++{
++	gboolean out[NI] = { FALSE }; const int t = CAPTURE; ioctl(p->fd, VIDIOC_STREAMOFF, &t); if (p->small) g_message("the ISP goes on without the small picture");
++	g_mutex_lock(&p->setting); g_atomic_int_set(&p->small, 0); settings(p, p->mo, p->in_w, p->in_h, p->k, p->rg, p->bg, p->gain); g_mutex_unlock(&p->setting); /* the driver has forgotten which columns are whose half: without them two ISPs do not start */
++	g_mutex_lock(&p->lock); for (int j = 0; j < p->nheld; j++) out[p->held[j].i] = TRUE; g_mutex_unlock(&p->lock); for (int j = 0; j < NI; j++) if (!out[j]) give(p, j); return !ioctl(p->fd, VIDIOC_STREAMON, &t);
++}
+ static gpointer collect(gpointer d)
+ {
+-	Isp *p = d; while (!g_atomic_int_get(&p->quit)) {
+-		struct pollfd f = { p->fd, POLLIN, 0 }; if (poll(&f, 1, 200) <= 0) continue; struct v4l2_plane l = { 0 }; struct v4l2_buffer b = { .type = CAPTURE, .memory = V4L2_MEMORY_MMAP, .length = 1, .m.planes = &l };
+-		if (ioctl(p->fd, VIDIOC_DQBUF, &b)) { if (errno == EAGAIN || errno == EINTR) continue; const int was = errno, t = CAPTURE; if (was == EIO && p->again++ < 5) { /* it lost its place, as when the memory was slow for a moment: from the start; what the film still holds stays out */
+-				gboolean out[NI] = { FALSE }; ioctl(p->fd, VIDIOC_STREAMOFF, &t); g_mutex_lock(&p->lock); for (int j = 0; j < p->nheld; j++) out[p->held[j].i] = TRUE; g_mutex_unlock(&p->lock); for (int j = 0; j < NI; j++) if (!out[j]) give(p, j);
+-				if (!ioctl(p->fd, VIDIOC_STREAMON, &t)) { g_message("the ISP had stopped, begun again"); continue; } }
++	int silent = 0; Isp *p = d; while (!g_atomic_int_get(&p->quit)) {
++		struct pollfd f = { p->fd, POLLIN, 0 }; if (poll(&f, 1, 200) <= 0) { if (p->small && ++silent == 5) anew(p); /* a frame ends only when both pictures do */ continue; } silent = 0; struct v4l2_plane l = { 0 }; struct v4l2_buffer b = { .type = CAPTURE, .memory = V4L2_MEMORY_MMAP, .length = 1, .m.planes = &l };
++		if (ioctl(p->fd, VIDIOC_DQBUF, &b)) { if (errno == EAGAIN || errno == EINTR) continue; const int was = errno; if (was == EIO && p->again++ < 5) { /* it lost its place, as when the memory was slow for a moment */
++				if (anew(p)) { g_message("the ISP had stopped, begun again"); continue; } }
+ 			g_warning("ISP: %s, back to the GPU", g_strerror(was)); break; }
+ 		if (b.flags & V4L2_BUF_FLAG_ERROR) { give(p, b.index); continue; }
+ 		g_mutex_lock(&p->lock); p->held[p->nheld].i = b.index; p->held[p->nheld++].ts = ppp_stamp(&b); if (p->nheld > KEEP) { give(p, p->held[0].i); memmove(p->held, p->held + 1, --p->nheld * sizeof *p->held); } g_mutex_unlock(&p->lock);
+@@ -127,7 +134,7 @@ static gpointer collect(gpointer d)
+ void ppp_isp_free(PppCamera *c)
+ {
+ 	Isp *p = c->isp; if (!p) return; g_atomic_int_set(&p->quit, 1); if (p->thread) g_thread_join(p->thread); int t = CAPTURE; ioctl(p->fd, VIDIOC_STREAMOFF, &t); if (p->loads) g_debug("ISP: %d changes of the settings, %.1f ms each", p->loads, p->spent / 1e3 / p->loads);
+-	for (int i = 0; i < NI; i++) { if (p->map[i]) munmap(p->map[i], p->size); if (p->dma[i] >= 0) close(p->dma[i]); } close(p->fd); if (p->half >= 0) close(p->half); g_free(p->both); g_byte_array_unref(p->dmi); g_mutex_clear(&p->lock); g_free(p); c->isp = NULL;
++	for (int i = 0; i < NI; i++) { if (p->map[i]) munmap(p->map[i], p->size); if (p->dma[i] >= 0) close(p->dma[i]); } close(p->fd); if (p->half >= 0) close(p->half); g_free(p->both); g_byte_array_unref(p->dmi); g_mutex_clear(&p->lock); g_mutex_clear(&p->setting); g_free(p); c->isp = NULL;
+ }
+ gboolean ppp_isp_ten(const PppCamera *c) { return c->isp && c->isp->ten; }
+ /* size of its pictures */
+@@ -142,17 +149,27 @@ static void both_load(Isp *p)
+ 	g_autofree char *n = both_file(), *t = NULL; if (!g_file_get_contents(n, &t, NULL, NULL)) return; g_auto(GStrv) l = g_strsplit(t, "\n", 64);
+ 	p->both = g_malloc0(64 * sizeof *p->both); for (int i = 0; l[i]; i++) if (sscanf(l[i], "%x %x", &p->both[p->nboth][0], &p->both[p->nboth][1]) == 2) p->nboth++; if (!p->nboth) g_clear_pointer(&p->both, g_free);
+ }
++/* The viewfinder of a film in 4K 60 lives on a picture of its own: reading the big one takes from the IPE the memory it has no time to wait for. The
++ * driver writes it where it is told to (small_out of camss, camera-kernel/0019). PPP_SMALL=2 or 3 eighths of the size, 0: leave it out */
++static int small_one(void)
++{
++	g_autofree char *s = NULL; if (!g_file_get_contents("/sys/module/qcom_camss/parameters/small_out", &s, NULL, NULL) || *s != 'Y') return 0;
++	const char *e = g_getenv("PPP_SMALL"); const int n = e ? atoi(e) : 2; return n == 2 || n == 3 ? n : 0;
++}
++#define CLOSER 1.5f /* zoomed in so far the small one is too coarse, and the part of the big one that is seen is less than half */
++gboolean ppp_isp_small(const PppCamera *c) { return c->isp && g_atomic_int_get(&c->isp->small); }
+ /* RAW already runs; without the ISP everything works as before */
+ void ppp_isp_start(PppCamera *c, int fd, int half)
+ {
+-	Isp *p = c->isp = g_new0(Isp, 1); const char *step = "format"; p->fd = fd; p->half = half; ppp_isp_out(c->m->eng, &p->w, &p->h); p->dmi = g_byte_array_new(); g_mutex_init(&p->lock); for (int i = 0; i < NI; i++) p->dma[i] = -1; p->rows_us = c->rh * c->line_us; p->line_us = c->line_us; p->period = 1e6 / c->film->fps;
++	Isp *p = c->isp = g_new0(Isp, 1); const char *step = "format"; p->fd = fd; p->half = half; ppp_isp_out(c->m->eng, &p->w, &p->h); p->dmi = g_byte_array_new(); g_mutex_init(&p->lock); g_mutex_init(&p->setting); p->mo = c->m; p->in_w = c->rw; p->in_h = c->rh; for (int i = 0; i < NI; i++) p->dma[i] = -1; p->rows_us = c->rh * c->line_us; p->line_us = c->line_us; p->period = 1e6 / c->film->fps;
+ 	struct v4l2_format f = { .type = CAPTURE }; f.fmt.pix_mp.width = p->w; f.fmt.pix_mp.height = p->h; f.fmt.pix_mp.num_planes = 1;
+ 	for (p->ten = c->film->slow == 1 && (c->film->fps <= 30 || c->film->h <= 1080) /* 4K at 60: the IPE takes 17.5 ms for ten bits, not 14.7 */ && (ppp_film_hdr(c->film) || ppp_ipe_ten(c->film->h)) /* plain films gain too: half the noise in the shadows, the light of a window kept */;; p->ten = FALSE) { const guint x = p->ten ? V4L2_PIX_FMT_P010 : V4L2_PIX_FMT_NV12; f.fmt.pix_mp.pixelformat = x; f.fmt.pix_mp.plane_fmt[0].bytesperline = 0; if (!ioctl(fd, VIDIOC_S_FMT, &f) && (int) f.fmt.pix_mp.width == p->w && (int) f.fmt.pix_mp.height == p->h && f.fmt.pix_mp.pixelformat == x) break; if (!p->ten) goto bad; } /* ten bits need P010 in camss, patches/isp */ p->stride = f.fmt.pix_mp.plane_fmt[0].bytesperline;
+-	const gsize tail = (p->stride * p->h * 3 / 2 + 4095) & ~4095; f.fmt.pix_mp.plane_fmt[0].sizeimage = tail + STATS * (half >= 0 ? 2 : 1); if (!ioctl(fd, VIDIOC_S_FMT, &f) && f.fmt.pix_mp.plane_fmt[0].sizeimage >= tail + STATS * (half >= 0 ? 2 : 1)) p->tail = tail; p->size = f.fmt.pix_mp.plane_fmt[0].sizeimage;
++	const gsize tail = (p->stride * p->h * 3 / 2 + 4095) & ~4095; p->at = tail + STATS * (half >= 0 ? 2 : 1); p->small = !p->ten && c->film->fps > 30 && c->film->h > 1080 ? small_one() : 0;
++	const gsize all = p->at + p->w * p->small / 8 * (p->h * p->small / 8) * 3 / 2; f.fmt.pix_mp.plane_fmt[0].sizeimage = all; if (!ioctl(fd, VIDIOC_S_FMT, &f) && f.fmt.pix_mp.plane_fmt[0].sizeimage >= all) p->tail = tail; else p->small = 0; p->size = f.fmt.pix_mp.plane_fmt[0].sizeimage;
+ 	step = "buffers"; struct v4l2_requestbuffers r = { .count = NI, .type = CAPTURE, .memory = V4L2_MEMORY_MMAP }; if (ioctl(fd, VIDIOC_REQBUFS, &r) || r.count < NI) goto bad;
+ 	for (int i = 0; i < NI; i++) { struct v4l2_exportbuffer x = { .type = CAPTURE, .index = i, .flags = O_RDWR | O_CLOEXEC }; if (ioctl(fd, VIDIOC_EXPBUF, &x)) goto bad; p->dma[i] = x.fd; if (p->tail && (p->map[i] = mmap(NULL, p->size, PROT_READ, MAP_SHARED, x.fd, 0)) == MAP_FAILED) { p->map[i] = NULL; goto bad; } if (!give(p, i)) goto bad; }
+ 	if (c->halves) both_load(p); step = "settings"; if (!settings(p, c->m, c->rw, c->rh, 1 / MAX(c->white, .015f), c->rg, c->bg, c->gain)) goto bad;
+-	step = "start"; int t = CAPTURE; if (ioctl(fd, VIDIOC_STREAMON, &t)) goto bad; p->thread = g_thread_new("isp", collect, p); g_message("the hardware ISP gives %dx%d%s", p->w, p->h, half >= 0 ? " by two halves" : ""); return;
++	step = "start"; int t = CAPTURE; if (ioctl(fd, VIDIOC_STREAMON, &t)) { if (!p->small) goto bad; p->small = 0; if (!settings(p, c->m, c->rw, c->rh, p->k, p->rg, p->bg, p->gain) || ioctl(fd, VIDIOC_STREAMON, &t)) goto bad; } if (p->small) g_message("a small picture of %dx%d for the screen", p->w * p->small / 8, p->h * p->small / 8); p->thread = g_thread_new("isp", collect, p); g_message("the hardware ISP gives %dx%d%s", p->w, p->h, half >= 0 ? " by two halves" : ""); return;
+ bad:	g_message("no hardware ISP: %s: %s", step, g_strerror(errno)); ppp_isp_free(c);
+ }
+ /* By the camera thread, after every metered picture. Sensor and ISP take what they are given at the beginning of the same picture, so a new
+@@ -165,7 +182,7 @@ void ppp_isp_follow(PppCamera *c, const View *v)
+ 	if (!us) { if (c->jump > 0 && !ppp_taken(c, v->ts, c->jump_at)) k /= c->jump; /* the pictures these are for already have the new exposure */ if (fabsf(k / p->k - 1) < .03f && fabsf(v->rg - p->rg) + fabsf(v->bg - p->bg) < .004f && fabsf(c->tgain / p->gain - 1) < .05f) return; }
+ 	const double d = fmod(g_get_monotonic_time() - start, p->period), need = us ? 5200 /* the sensor wants it a millisecond before the ISP does, and the writing takes two */ : 1800; if (d > p->period - need) g_usleep(p->period - d + 1000 /* the stamps of the pictures tremble by .7 ms */);
+ 	const gint64 t0 = g_get_monotonic_time(); if (us) { g_mutex_lock(&c->lock); ppp_expose(c, us, c->due_gain); g_mutex_unlock(&c->lock); k /= c->jump; }
+-	if (!settings(p, c->m, c->rw, c->rh, k, v->rg, v->bg, c->tgain)) g_debug("ISP: settings refused: %s", g_strerror(errno)); else if (us) c->jump_at = p->mark[(p->nmark - 1) % MARKS].at; /* one moment for both, or near the edge they were counted for different pictures */ p->spent += g_get_monotonic_time() - t0; p->loads++;
++	g_mutex_lock(&p->setting); const gboolean set = settings(p, c->m, c->rw, c->rh, k, v->rg, v->bg, c->tgain); g_mutex_unlock(&p->setting); if (!set) g_debug("ISP: settings refused: %s", g_strerror(errno)); else if (us) c->jump_at = p->mark[(p->nmark - 1) % MARKS].at; /* one moment for both, or near the edge they were counted for different pictures */ p->spent += g_get_monotonic_time() - t0; p->loads++;
+ }
+ /* the picture of the same exposure as a RAW one, and the brightness it was made with */
+ static int same(Isp *p, gint64 ts, double period, float *k)
+@@ -257,6 +274,8 @@ gboolean ppp_isp_draw(PppCamera *c, const View *v, float z, double ev, int w, in
+ 	glActiveTexture(GL_TEXTURE0); EGLDisplay d = eglGetCurrentDisplay(); if (!c->from && !c->itex[i][1] && (!ppp_plane(d, p->dma[i], p->ten ? 0x20363152 : 0x20203852, p->w, p->h, p->stride, 0, &c->itex[i][0], &c->iimg[i][0]) || !ppp_plane(d, p->dma[i], p->ten ? 0x32335247 : 0x38385247, p->w / 2, p->h / 2, p->stride, p->stride * p->h, &c->itex[i][1], &c->iimg[i][1]))) return FALSE;
+ 	ppp_mapping(c, z, 0, 0, map); ppp_sway(map, v->sway, 1, c->m->eng); const guint g = c->iprog; float place[6]; memcpy(place, map, sizeof map); guint tex[2] = { c->itex[i][0], c->itex[i][1] }; if (c->from) { float m[6]; memcpy(m, map, sizeof m); ppp_ipe_picture(c, m, tex, map); }
+ 	const gboolean quick = part == 2 && !c->native && c->rolling && c->film->fps > 30 && c->film->h > 1080; /* twice smaller than taken: one fetch does, and the memory is wanted elsewhere */
++	const int sm = quick && z < CLOSER ? g_atomic_int_get(&p->small) : 0; if (sm) { const int sw = p->w * sm / 8, sh = p->h * sm / 8; /* the same view, so the same map */
++		if (!c->stex[i][1] && (!ppp_plane(d, p->dma[i], 0x20203852, sw, sh, sw, p->at, &c->stex[i][0], &c->simg[i][0]) || !ppp_plane(d, p->dma[i], 0x38385247, sw / 2, sh / 2, sw, p->at + sw * sh, &c->stex[i][1], &c->simg[i][1]))) return FALSE; tex[0] = c->stex[i][0]; tex[1] = c->stex[i][1]; }
+ 	glUseProgram(g); glBindVertexArray(c->ivao); glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); glDisable(GL_SCISSOR_TEST); glViewport(0, 0, w, h); glBindTexture(GL_TEXTURE_2D, tex[0]); glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, tex[1]); glActiveTexture(GL_TEXTURE0);
+ 	glUniform1i(glGetUniformLocation(g, "ty"), 0); glUniform1i(glGetUniformLocation(g, "tuv"), 1); glUniform1i(glGetUniformLocation(g, "part"), part); glUniformMatrix3x2fv(glGetUniformLocation(g, "map"), 1, GL_FALSE, map); glUniform2f(glGetUniformLocation(g, "full"), w, h); glUniform2f(glGetUniformLocation(g, "size"), p->w, p->h); glUniform1i(glGetUniformLocation(g, "exact"), c->from > 0 || quick); glUniform1i(glGetUniformLocation(g, "hlg"), c->hlg);
+ 	if (p->ten) glUniform4f(glGetUniformLocation(g, "code"), 4096 / 65535.f, 65535 / 56064.f, 32768 / 65535.f, 65535 / 57344.f); else glUniform4f(glGetUniformLocation(g, "code"), 16 / 255.f, 255 / 219.f, 128 / 255.f, 255 / 224.f);
+@@ -272,5 +291,5 @@ gboolean ppp_isp_draw(PppCamera *c, const View *v, float z, double ev, int w, in
+ }
+ void ppp_isp_release_gl(PppCamera *c)
+ {
+-	EGLDisplay d = eglGetCurrentDisplay(); for (int i = 0; i < NI; i++) for (int k = 0; k < 2; k++) if (c->itex[i][k]) { glDeleteTextures(1, &c->itex[i][k]); eglDestroyImageKHR(d, c->iimg[i][k]); c->itex[i][k] = 0; } g_clear_pointer(&c->ground, g_free); if (c->locally) { glDeleteTextures(1, &c->locally); c->locally = 0; } if (c->iprog) { glDeleteProgram(c->iprog); glDeleteVertexArrays(1, &c->ivao); c->iprog = 0; }
++	EGLDisplay d = eglGetCurrentDisplay(); for (int i = 0; i < NI; i++) for (int k = 0; k < 2; k++) if (c->itex[i][k]) { glDeleteTextures(1, &c->itex[i][k]); eglDestroyImageKHR(d, c->iimg[i][k]); c->itex[i][k] = 0; } for (int i = 0; i < NI; i++) for (int k = 0; k < 2; k++) if (c->stex[i][k]) { glDeleteTextures(1, &c->stex[i][k]); eglDestroyImageKHR(d, c->simg[i][k]); c->stex[i][k] = 0; } g_clear_pointer(&c->ground, g_free); if (c->locally) { glDeleteTextures(1, &c->locally); c->locally = 0; } if (c->iprog) { glDeleteProgram(c->iprog); glDeleteVertexArrays(1, &c->ivao); c->iprog = 0; }
+ }
+diff --git a/tools/test-halves.c b/tools/test-halves.c
+index 1d0684d..2e42f97 100644
+--- a/tools/test-halves.c
++++ b/tools/test-halves.c
+@@ -16,23 +16,26 @@ static double mesh(const struct camisp_reg *r, int cell)
+ }
+ int main(void)
+ {
+-	struct ife_geometry g = { .in_w = 4656, .in_h = 2616, .rect_x = 24, .rect_y = 12, .rect_w = 4608, .rect_h = 2592, .out_w = 4096, .out_h = 2304, .bits = 8 };
++	for (int small = 0; small < 4; small += small ? 1 : 2) { /* alone, and with the small picture of 2 and 3 eighths */
++	struct ife_geometry g = { .in_w = 4656, .in_h = 2616, .rect_x = 24, .rect_y = 12, .rect_w = 4608, .rect_h = 2592, .out_w = 4096, .out_h = 2304, .bits = 8, .small = small };
+ 	struct ife_reg q[2][IFE_GEOMETRY_MAX_REGS]; int n = ife_geometry_fill(&g, q[0]), x[2]; assert(n > 0); memcpy(q[1], q[0], sizeof q[0]);
+ 	for (int f = 0; f < 2; f++) { x[f] = ife_geometry_half(&g, q[f], n, f); assert(x[f] >= 0 && !(x[f] & 1)); }
+-	for (int p = 0; p < 2; p++) { /* luma, chroma: the input position of every output column goes on evenly over the seam */
+-		const uint32_t b = p ? 0xa68 : 0xa3c, c = p ? 0xe2c : 0xe0c; double last = -1, step = 0;
++	for (int p = 0; p < (small ? 4 : 2); p++) { /* luma, chroma, the same of the small one: the input position of every output column goes on evenly over the seam */
++		const uint32_t b = (const uint32_t []) { 0xa3c, 0xa68, 0x9ac, 0x9d8 }[p], c = (const uint32_t []) { 0xe0c, 0xe2c, 0xe4c, 0xe6c }[p], part = p < 2 ? 8 : small; double last = -1, step = 0;
+ 		for (int f = 0; f < 2; f++) {
+-			const uint32_t s = reg(q[f], n, b + 8), k = s >> 28, v = s & 0x3fffff, crop = reg(q[f], n, c + 8), wide = reg(q[f], n, b + 4); const int from = crop >> 16, to = crop & 0x3fff, sub = p + 1;
+-			assert(to - from + 1 == 2048 && to < (int) ((wide >> 16) + 1) * sub);
++			const uint32_t s = reg(q[f], n, b + 8), k = s >> 28, v = s & 0x3fffff, crop = reg(q[f], n, c + 8), wide = reg(q[f], n, b + 4); const int from = crop >> 16, to = crop & 0x3fff, sub = p % 2 + 1;
++			assert(to - from + 1 == (int) (256 * part) && from % 2 == 0 && to < (int) ((wide >> 16) + 1) * sub);
+ 			for (int i = from / sub; i <= to / sub; i++) { const double at = x[f] + i * (double) v / (1 << (14 + k)); if (last >= 0) { if (!step) step = at - last; assert(fabs(at - last - step) < 1e-9); } else printf("plane %d begins at column %g", p, at); last = at; }
+ 		}
+-		printf(", step %g, ends at %g\n", step, last); assert(fabs(step - 1.125 * (p + 1)) < 1e-9);
++		printf(", step %g, ends at %g\n", step, last); assert(fabs(step - 9. / part * (p % 2 + 1)) < 1e-9);
+ 	}
++	if (small) continue;
+ 	static float a[289]; for (int i = 0; i < 289; i++) a[i] = 1 + .004f * ((i % 17 - 8) * (i % 17 - 8) + (i / 17 - 8) * (i / 17 - 8)); const float *t[4] = { a, a, a, a };
+ 	static struct camisp_dmi d[3][2]; static struct camisp_reg r[3][CAMISP_LSC_REGS]; assert(!camisp_lsc(t, 17, 17, 4656, 2616, 0, 0, 0, r[2], d[2]));
+ 	for (int f = 0; f < 2; f++) assert(!camisp_lsc(t, 17, 17, 4656, 2616, x[f], x[!f], 0, r[f], d[f]));
+ 	assert(!memcmp(d[0][0].words, d[1][0].words, 4 * d[0][0].n) && !memcmp(d[0][1].words, d[1][1].words, 4 * d[0][1].n));
+ 	for (int col = x[1] / 2; col < (x[0] + 2394) / 2; col++) assert(fabs(mesh(r[0], col - x[0] / 2) - mesh(r[1], col - x[1] / 2)) < 1e-9);
+ 	printf("columns from %d and %d; mesh at the seam %.4f %.4f; whole frame starts %08x %08x\n", x[0], x[1], mesh(r[0], (2328 - x[0]) / 2), mesh(r[1], (2328 - x[1]) / 2), r[2][7].val, r[2][8].val);
++	}
+ 	return 0;
+ }
+-- 
+2.50.1
+

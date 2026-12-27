@@ -1,0 +1,316 @@
+Subject: [PATCH] media: qcom: camss: a small picture beside the full one
+
+Goes on top of 0017.
+
+The ISP has a second output for pictures, "FD": the same frame through a scaler
+of its own, NV12 of at most 1920x1080 from each IFE. It serves whoever only
+looks: while a film of 4096x2304 at 60 a second is made, a viewfinder reading
+the full picture 30 times a second takes from the IPE the memory it can not
+wait for.
+
+There is no second video node. With small_out=1 and the scaler of the output
+switched on by the user's registers (bits 1 and 2 of 0x4c), the picture goes
+behind the room for the statistics in the same buffer: at the next multiple of
+4096 after the full picture, plus 0x1e000 for each IFE; luma, then chroma,
+without padding. Its size is that of its crop (0xe50, 0xe54), of two halves
+twice as wide. sizeimage has to hold it, or the stream does not start. The
+write masters 7 and 8 belong to the composite group of the full picture, so
+one end of frame, one time stamp and one sequence are for both, and a buffer
+goes to the user only when both are written.
+
+Without small_out, or without those bits, every register is written as before.
+Signed-off-by: Anton Palgunov <toxblh@gmail.com>
+---
+diff --git a/drivers/media/platform/qcom/camss/camss-vfe-17x.c b/drivers/media/platform/qcom/camss/camss-vfe-17x.c
+index 62b810c..08f0bf4 100644
+--- a/drivers/media/platform/qcom/camss/camss-vfe-17x.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe-17x.c
+@@ -261,6 +261,27 @@
+ #define VFE_PIX_STATS_SIZE			0x1e000
+ #define VFE_PIX_STATS_ENABLES			(BIT(3) | BIT(4) | BIT(5))
+ 
++/*
++ * The small picture: the "FD" output, the same frame through a scaler of its
++ * own, always NV12 without padding. It goes behind the statistics (or the room
++ * for them), so sizeimage has to hold it too. The user asks for it with the
++ * bits of its scaler in VFE_MODULE_ZOOM_EN, its size is that of its crop.
++ */
++#define		ZOOM_EN_FD			(BIT(1) | BIT(2))	/* luma, chroma */
++#define VFE_FD_CROP_Y				(0xe4c)
++#define VFE_FD_CROP_C				(0xe6c)
++#define		CROP_LINES			(0x4)	/* first << 16 | last */
++#define		CROP_PIXELS			(0x8)
++#define VFE_PIX_WM_FD_Y				7
++#define VFE_PIX_WM_FD_C				8
++/* of one IFE, by the vendor's cam_vfe170.h */
++#define VFE_PIX_FD_MAX_WIDTH			1920
++#define VFE_PIX_FD_MAX_HEIGHT			1080
++
++static bool small_out;
++module_param(small_out, bool, 0644);
++MODULE_PARM_DESC(small_out, "Let the ISP write a small picture beside the full one when asked to (default: no)");
++
+ static const struct vfe_pix_stats {
+ 	u8 wm, enable, packer;
+ 	u32 offset, size;
+@@ -472,6 +493,8 @@ struct vfe_pix {
+ 	bool dirty;
+ 	u32 stats;		/* offset in the buffer, 0: no room for them */
+ 	u32 left;		/* first column in the buffer */
++	u32 small, small_c;	/* the small picture: luma and chroma of this IFE, 0: none */
++	u32 small_w, small_h;	/* what this IFE makes of it */
+ 
+ 	/*
+ 	 * Two IFEs for one frame. The master, IFE0, owns the buffers and the
+@@ -506,7 +529,7 @@ struct vfe_pix {
+ 		u32 sof, eof, epoch, reg_update;
+ 		u32 done, dropped, late, lost, applied, unpaired;
+ 		u32 errors, violations, bus_errors;
+-		u32 status0, status1, bus0, bus2;	/* all seen bits */
++		u32 status0, status1, bus0, bus1, bus2;	/* all seen bits */
+ 		u32 violation, comp_err, comp_ovrwr, bus_debug;	/* last */
+ 	} cnt;
+ };
+@@ -562,6 +585,17 @@ static void vfe_pix_write_dmi(struct vfe_device *vfe, u32 bank)
+ 	writel_relaxed(0, vfe->base + VFE_DMI_CFG);
+ }
+ 
++/* A module without a writer stays off, one with a writer on: the end of the frame waits for it */
++static u32 vfe_pix_reg_value(const struct vfe_pix *pix, unsigned int i)
++{
++	if (i == VFE_MODULE_STATS_EN / 4 && !pix->stats)
++		return 0;
++	if (i == VFE_MODULE_ZOOM_EN / 4)
++		return pix->small ? pix->regs[i] | ZOOM_EN_FD : pix->regs[i] & ~ZOOM_EN_FD;
++
++	return pix->regs[i];
++}
++
+ /* Write the registers and tables which were changed since the last call */
+ static void vfe_pix_apply(struct vfe_device *vfe)
+ {
+@@ -579,8 +613,7 @@ static void vfe_pix_apply(struct vfe_device *vfe)
+ 		/* the CSID has cut the columns of a half */
+ 		if (i == VFE_RAW_CROP_WIDTH_CFG / 4 && (pix->slave || pix->master))
+ 			continue;
+-		writel_relaxed(i == VFE_MODULE_STATS_EN / 4 && !pix->stats ? 0 : pix->regs[i],
+-			       vfe->base + i * 4);
++		writel_relaxed(vfe_pix_reg_value(pix, i), vfe->base + i * 4);
+ 	}
+ 	bitmap_zero(pix->regs_dirty, VFE_PIX_NUM_REGS);
+ 
+@@ -615,6 +648,13 @@ static void vfe_pix_latch(struct vfe_device *vfe)
+ 	vfe_reg_update(vfe, VFE_LINE_PIX);
+ }
+ 
++/* The write masters which end a frame together */
++static u32 vfe_pix_wm_mask(const struct vfe_pix *pix)
++{
++	return VFE_PIX_WM_MASK |
++	       (pix->small ? BIT(VFE_PIX_WM_FD_Y) | BIT(VFE_PIX_WM_FD_C) : 0);
++}
++
+ static void vfe_pix_set_addr(struct vfe_device *vfe, struct camss_buffer *buf)
+ {
+ 	if (vfe->pix->slave)
+@@ -628,6 +668,13 @@ static void vfe_pix_set_addr(struct vfe_device *vfe, struct camss_buffer *buf)
+ 	for (unsigned int i = 0; vfe->pix->stats && i < ARRAY_SIZE(vfe_pix_stats); i++)
+ 		writel_relaxed(buf->addr[0] + vfe->pix->stats + vfe_pix_stats[i].offset,
+ 			       vfe->base + VFE_BUS_WM_IMAGE_ADDR(vfe_pix_stats[i].wm));
++
++	if (vfe->pix->small) {
++		writel_relaxed(buf->addr[0] + vfe->pix->small,
++			       vfe->base + VFE_BUS_WM_IMAGE_ADDR(VFE_PIX_WM_FD_Y));
++		writel_relaxed(buf->addr[0] + vfe->pix->small_c,
++			       vfe->base + VFE_BUS_WM_IMAGE_ADDR(VFE_PIX_WM_FD_C));
++	}
+ }
+ 
+ /* The modules give the size themselves, vfe_pix_check_regs() holds it down */
+@@ -675,8 +722,9 @@ static void vfe_pix_wm_start(struct vfe_device *vfe, u8 wm, u32 width,
+ 	writel_relaxed(stride, vfe->base + VFE_BUS_WM_STRIDE(wm));
+ 	writel_relaxed(stride * height, vfe->base + VFE_BUS_WM_FRAME_INC(wm));
+ 	writel_relaxed(0, vfe->base + VFE_BUS_WM_IMAGE_ADDR_OFFSET(wm));
+-	/* linear, not UBWC */
+-	writel_relaxed(0, vfe->base + VFE_BUS_WM_UBWC_MODE_CFG(wm));
++	/* linear, not UBWC, which the small picture does not know at all */
++	if (BIT(wm) & VFE_PIX_WM_MASK)
++		writel_relaxed(0, vfe->base + VFE_BUS_WM_UBWC_MODE_CFG(wm));
+ 
+ 	/* every frame is written and reported */
+ 	writel_relaxed(0, vfe->base + VFE_BUS_WM_FRAMEDROP_PERIOD(wm));
+@@ -704,6 +752,10 @@ static void vfe_pix_hw_off(struct vfe_device *vfe)
+ 	vfe_wm_stop(vfe, VFE_PIX_WM_C);
+ 	for (unsigned int i = 0; i < ARRAY_SIZE(vfe_pix_stats); i++)
+ 		vfe_wm_stop(vfe, vfe_pix_stats[i].wm);
++	if (vfe->pix->small) {
++		vfe_wm_stop(vfe, VFE_PIX_WM_FD_Y);
++		vfe_wm_stop(vfe, VFE_PIX_WM_FD_C);
++	}
+ 	writel_relaxed(0, vfe->base + VFE_CAMIF_CFG);
+ 	for (reg = VFE_MODULE_LENS_EN; reg <= VFE_MODULE_ZOOM_EN; reg += 4)
+ 		writel_relaxed(0, vfe->base + reg);
+@@ -730,7 +782,7 @@ static void vfe_pix_mask_irqs(struct vfe_device *vfe)
+ 	writel_relaxed(val, vfe->base + VFE_BUS_IRQ_MASK(0));
+ 
+ 	val = readl_relaxed(vfe->base + VFE_BUS_IRQ_MASK(1));
+-	val &= ~VFE_PIX_WM_MASK;
++	val &= ~vfe_pix_wm_mask(vfe->pix);
+ 	writel_relaxed(val, vfe->base + VFE_BUS_IRQ_MASK(1));
+ 
+ 	writel_relaxed(0, vfe->base + VFE_BUS_IRQ_MASK(2));
+@@ -901,7 +953,7 @@ static struct camss_buffer *vfe_pix_isr_half(struct vfe_device *vfe, u32 half, u
+ }
+ 
+ static void vfe_pix_isr(struct vfe_device *vfe, u32 status0, u32 status1,
+-			u32 bus0, u32 bus2)
++			u32 bus0, u32 bus1, u32 bus2)
+ {
+ 	struct camss_buffer *ready = NULL;
+ 	struct vfe_pix *pix = vfe->pix;
+@@ -918,6 +970,7 @@ static void vfe_pix_isr(struct vfe_device *vfe, u32 status0, u32 status1,
+ 	pix->cnt.status0 |= status0;
+ 	pix->cnt.status1 |= status1;
+ 	pix->cnt.bus0 |= bus0;
++	pix->cnt.bus1 |= bus1;
+ 	pix->cnt.bus2 |= bus2;
+ 
+ 	if (status0 & STATUS_0_PIX_ERRORS || status1 & STATUS_1_PIX_ERRORS ||
+@@ -993,6 +1046,67 @@ static bool vfe_pix_columns_ok(struct vfe_device *vfe, u32 width)
+ 	return crop && first < last && last < width && !(first % 2) && last % 2;
+ }
+ 
++/* What a crop leaves, 0: it is not loaded or makes no sense */
++static u32 vfe_pix_crop_size(const struct vfe_pix *pix, u32 reg)
++{
++	u32 val = pix->regs[reg / 4], first = val >> 16 & 0x3fff, last = val & 0x3fff;
++
++	return test_bit(reg / 4, pix->regs_valid) && first <= last ? last - first + 1 : 0;
++}
++
++/* Does the user want the small picture, and can this IFE write its part? 0: not wanted */
++static int vfe_pix_small_size(struct vfe_pix *pix)
++{
++	u32 w = vfe_pix_crop_size(pix, VFE_FD_CROP_Y + CROP_PIXELS);
++	u32 h = vfe_pix_crop_size(pix, VFE_FD_CROP_Y + CROP_LINES);
++
++	if (!READ_ONCE(small_out) || !test_bit(VFE_MODULE_ZOOM_EN / 4, pix->regs_valid) ||
++	    !(pix->regs[VFE_MODULE_ZOOM_EN / 4] & ZOOM_EN_FD))
++		return 0;
++
++	if (!w || !h || w % 16 || h % 2 ||
++	    w > VFE_PIX_FD_MAX_WIDTH || h > VFE_PIX_FD_MAX_HEIGHT ||
++	    vfe_pix_crop_size(pix, VFE_FD_CROP_C + CROP_PIXELS) != w ||
++	    vfe_pix_crop_size(pix, VFE_FD_CROP_C + CROP_LINES) != h / 2)
++		return -EINVAL;
++
++	pix->small_w = w;
++	pix->small_h = h;
++
++	return 1;
++}
++
++/* Find the place of the small picture in the buffer; both halves write lines of the whole */
++static int vfe_pix_small_place(struct vfe_device *vfe, struct vfe_device *slave,
++			       const struct v4l2_plane_pix_format *plane, u32 height)
++{
++	u32 start = VFE_PIX_STATS_OFFSET(plane->bytesperline, height) +
++		    VFE_PIX_STATS_SIZE * (slave ? 2 : 1);
++	struct vfe_pix *pix = vfe->pix;
++	int ret = vfe_pix_small_size(pix);
++	u32 luma;
++
++	if (slave && vfe_pix_small_size(slave->pix) != ret)
++		return -EINVAL;
++	if (ret <= 0)
++		return ret;
++	if (slave && (slave->pix->small_w != pix->small_w || slave->pix->small_h != pix->small_h))
++		return -EINVAL;
++
++	luma = pix->small_w * (slave ? 2 : 1) * pix->small_h;
++	if (plane->sizeimage < start + luma / 2 * 3)
++		return -EINVAL;
++
++	pix->small = start;
++	pix->small_c = start + luma;
++	if (slave) {
++		slave->pix->small = pix->small + pix->small_w;
++		slave->pix->small_c = pix->small_c + pix->small_w;
++	}
++
++	return 0;
++}
++
+ /* Write everything but the address of the buffer, which is @width wide here */
+ static void vfe_pix_program(struct vfe_device *vfe,
+ 			    const struct v4l2_pix_format_mplane *fmt,
+@@ -1031,13 +1145,20 @@ static void vfe_pix_program(struct vfe_device *vfe,
+ 	vfe_pix_apply(vfe);
+ 
+ 	vfe_bus_config(vfe);
+-	writel_relaxed(VFE_PIX_WM_MASK, vfe->base + VFE_BUS_COMP_MASK(VFE_PIX_COMP_GRP));
++	writel_relaxed(vfe_pix_wm_mask(pix), vfe->base + VFE_BUS_COMP_MASK(VFE_PIX_COMP_GRP));
+ 	/* the width is in bytes */
+ 	vfe_pix_wm_start(vfe, VFE_PIX_WM_Y, width << ten, fmt->height, stride,
+ 			 ten ? PACKER_FMT_PLAIN_16_10BPP : pix->packer_y);
+ 	vfe_pix_wm_start(vfe, VFE_PIX_WM_C, width << ten, fmt->height / 2, stride,
+ 			 ten ? PACKER_FMT_PLAIN_16_10BPP : pix->packer_c);
+ 	vfe_pix_stats_start(vfe);
++	if (pix->small) {
++		stride = pix->small_w * (pix->slave || pix->master ? 2 : 1);
++		vfe_pix_wm_start(vfe, VFE_PIX_WM_FD_Y, pix->small_w, pix->small_h, stride,
++				 PACKER_FMT_PLAIN_8_LSB_MSB_10);
++		vfe_pix_wm_start(vfe, VFE_PIX_WM_FD_C, pix->small_w, pix->small_h / 2, stride,
++				 PACKER_FMT_PLAIN_8_LSB_MSB_10);
++	}
+ 
+ 	writel_relaxed(pix->camif_cfg, vfe->base + VFE_CAMIF_CFG);
+ 	writel_relaxed(pix->camif_cmd, vfe->base + VFE_CAMIF_CMD);
+@@ -1109,6 +1230,16 @@ static int vfe_pix_enable(struct vfe_line *line)
+ 		goto out_unlock;
+ 	}
+ 
++	pix->small = 0;
++	if (slave)
++		slave->pix->small = 0;
++	ret = vfe_pix_small_place(vfe, slave, &fmt->plane_fmt[0], fmt->height);
++	if (ret) {
++		dev_err(dev, "VFE%d PIX: no room for the small picture, or its crop is wrong\n",
++			vfe->id);
++		goto out_unlock;
++	}
++
+ 	output->buf[0] = vfe_buf_get_pending(output);
+ 	output->buf[1] = NULL;
+ 	if (!output->buf[0]) {
+@@ -1295,6 +1426,7 @@ static int vfe_disable_170(struct vfe_line *line)
+ 		WRITE_ONCE(slave->pix->master, NULL);
+ 		slave->pix->left = 0;
+ 		slave->pix->stats = 0;
++		slave->pix->small = 0;
+ 		/* one IFE alone would take these for the crop of the whole frame */
+ 		__clear_bit(VFE_RAW_CROP_WIDTH_CFG / 4, vfe->pix->regs_valid);
+ 		__clear_bit(VFE_RAW_CROP_WIDTH_CFG / 4, slave->pix->regs_valid);
+@@ -1613,8 +1745,11 @@ static int status_show(struct seq_file *s, void *unused)
+ 		   pix->err_limit);
+ 	seq_printf(s, "last: violation 0x%08x comp_err 0x%08x comp_ovrwr 0x%08x bus_debug 0x%08x\n",
+ 		   cnt.violation, cnt.comp_err, cnt.comp_ovrwr, cnt.bus_debug);
+-	seq_printf(s, "seen: status0 0x%08x status1 0x%08x bus0 0x%08x bus2 0x%08x\n",
+-		   cnt.status0, cnt.status1, cnt.bus0, cnt.bus2);
++	seq_printf(s, "seen: status0 0x%08x status1 0x%08x bus0 0x%08x bus1 0x%08x bus2 0x%08x\n",
++		   cnt.status0, cnt.status1, cnt.bus0, cnt.bus1, cnt.bus2);
++	if (pix->small)
++		seq_printf(s, "small picture: %ux%u here, at 0x%x and 0x%x\n",
++			   pix->small_w, pix->small_h, pix->small, pix->small_c);
+ 
+ 	return 0;
+ }
+@@ -1802,7 +1937,7 @@ static irqreturn_t vfe_isr(int irq, void *dev)
+ 			vfe->isr_ops.reg_update(vfe, VFE_LINE_PIX);
+ 
+ 		vfe_pix_isr(vfe, status0, status1, vfe_bus_status[0],
+-			    vfe_bus_status[2]);
++			    vfe_bus_status[1], vfe_bus_status[2]);
+ 
+ 		/* reported by the composite group */
+ 		vfe_bus_status[1] &= ~VFE_PIX_WM_MASK;
