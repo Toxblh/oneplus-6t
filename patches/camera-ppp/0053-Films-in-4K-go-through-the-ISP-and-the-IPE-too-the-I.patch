@@ -1,0 +1,994 @@
+From 50c113e1363f093a8b5d529dafa16e9ef54750fa Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sun, 27 Dec 2026 02:18:00 +0000
+Subject: [PATCH] Films in 4K go through the ISP and the IPE too; the ISP's own
+ statistics
+
+4K 60 and 4K 30 are developed by the ISP and cleaned by the IPE, as 1080p was. The ISP takes a pixel per clock, 600 million a second: at 30 the lines are made longer, at 60 the sensor reads its middle 4096x2304, which is 9 to 12 % narrower. Recipes for the IPE: ipe4k-1.bin to ipe4k-32.bin; without them the ISP's picture is written uncleaned. HDR is developed from RAW by the GPU as before, for the ISP gives eight bits. Needs the kernel patches camera-kernel/0014 to 0016.
+
+The white balance comes from the sums the ISP takes itself and not from RAW: steadier, and half the time. Noise cut off at black made dark corners purple, that is taken out of the colour. An ISP that stops with an error is begun again.
+
+The flash and the torch light both LEDs.
+---
+ meson.build               |   2 +-
+ src/camera-private.h      |   3 +-
+ src/camera.c              |  36 ++-
+ src/ipe.c                 |   2 +-
+ src/isp-stats.h           | 596 ++++++++++++++++++++++++++++++++++++++
+ src/isp.c                 |  71 ++++-
+ src/process-imx519-4k.c   |   6 +-
+ src/process-imx519-4k60.c |   4 +
+ src/process.h             |   2 +-
+ src/video.c               |  10 +-
+ tools/test-path.c         |   2 +-
+ 11 files changed, 695 insertions(+), 39 deletions(-)
+ create mode 100644 src/isp-stats.h
+ create mode 100644 src/process-imx519-4k60.c
+
+diff --git a/meson.build b/meson.build
+index 09d8ea7..f7ec8b8 100644
+--- a/meson.build
++++ b/meson.build
+@@ -7,7 +7,7 @@ fast = ['-O3', '-ffast-math', '-Wno-misleading-indentation']
+ if host_machine.cpu_family() == 'aarch64'
+   fast += cc.get_supported_arguments('-mcpu=cortex-a72', '-mlow-precision-div', '-mlow-precision-sqrt')
+ endif
+-engine = static_library('engine', 'src/process.c', 'src/process-front.c', 'src/process-imx519.c', 'src/process-imx519-film.c', 'src/process-imx519-4k.c', 'src/process-imx519-240.c', 'src/process-imx519-480.c', 'src/process-imx376.c', 'src/process-imx371.c', 'src/process-imx371-full.c', 'src/camera.c', 'src/video.c', 'src/isp.c', 'src/ipe.c', 'src/phase.c', 'src/steady.c', 'src/track.c', 'src/astro.c', 'src/darkcal.c', 'src/ultrahdr.c', c_args: fast,
++engine = static_library('engine', 'src/process.c', 'src/process-front.c', 'src/process-imx519.c', 'src/process-imx519-film.c', 'src/process-imx519-4k.c', 'src/process-imx519-4k60.c', 'src/process-imx519-240.c', 'src/process-imx519-480.c', 'src/process-imx376.c', 'src/process-imx371.c', 'src/process-imx371-full.c', 'src/camera.c', 'src/video.c', 'src/isp.c', 'src/ipe.c', 'src/phase.c', 'src/steady.c', 'src/track.c', 'src/astro.c', 'src/darkcal.c', 'src/ultrahdr.c', c_args: fast,
+   dependencies: [dependency('gio-2.0'), dependency('epoxy'), dependency('libjpeg'), dependency('threads'), dependency('gstreamer-app-1.0'), dependency('gstreamer-video-1.0'), cc.find_library('m')])
+ # the interface holds focus and exposure for good as soon as the engine can (see Viewfinder.hold_at)
+ hold = import('fs').read('src/camera.h').contains('ppp_camera_set_lock') ? ['--define=PPP_LOCK'] : []
+diff --git a/src/camera-private.h b/src/camera-private.h
+index 2938df7..a300d1a 100644
+--- a/src/camera-private.h
++++ b/src/camera-private.h
+@@ -109,7 +109,8 @@ extern const char *PPP_RAW;   /* GLSL: P(x,y), a sample of the driver's packed b
+ void ppp_film_new(PppCamera *c); void ppp_film_push(PppCamera *c, int id, gint64 t, float mean, gboolean between); const guint8 *ppp_film_store(PppCamera *c, const guint8 *raw, gint64 t); void ppp_film_path(PppCamera *c); gboolean ppp_film_step(const PppCamera *c, float d[3]); void ppp_film_view(PppCamera *c, View *w); void ppp_film_crop(PppCamera *c);
+ gboolean ppp_import(PppCamera *c, int i, GError **error); void ppp_upload(PppCamera *c, const guint8 *raw); void ppp_look(PppCamera *c, const float m[9]); char *ppp_raw_defines(const PppCamera *c); void ppp_lens_texture(PppCamera *c); void ppp_mapping(const PppCamera *c, float z, float ox, float oy, float m[6]);
+ /* phase.c */ void ppp_phase_start(PppCamera *c, int fd); void ppp_phase_free(PppCamera *c); gboolean ppp_phase_at(PppCamera *c, float x, float y, float near, gboolean wide, float *shift, float *off); void ppp_phase_drain(PppCamera *c); gint64 ppp_phase_time(const PppCamera *c, guint *seq); void ppp_phase_drop(PppCamera *c); gboolean ppp_phase_parse(const guint8 *d, int *phase, int *sure);
+-/* isp.c */ void ppp_isp_start(PppCamera *c, int fd); void ppp_isp_free(PppCamera *c); void ppp_isp_follow(PppCamera *c, const View *v); gboolean ppp_isp_draw(PppCamera *c, const View *v, float z, double ev, int w, int h, int part); void ppp_isp_release_gl(PppCamera *c); int ppp_isp_buffer(PppCamera *c, gint64 ts, int *fd, float *bright); void ppp_isp_size(const PppCamera *c, int *w, int *h, int *stride);
++/* isp.c */ gboolean ppp_isp_light(PppCamera *c, gint64 ts, float cells[48 * 64][3]); void ppp_isp_out(const PppEngine *e, int *w, int *h); void ppp_isp_start(PppCamera *c, int fd); void ppp_isp_free(PppCamera *c); void ppp_isp_follow(PppCamera *c, const View *v); gboolean ppp_isp_draw(PppCamera *c, const View *v, float z, double ev, int w, int h, int part); void ppp_isp_release_gl(PppCamera *c); int ppp_isp_buffer(PppCamera *c, gint64 ts, int *fd, float *bright); void ppp_isp_size(const PppCamera *c, int *w, int *h, int *stride);
++void ppp_lens_part(const Model *m, float t[289][3]);
+ /* ipe.c */ Ipe *ppp_ipe_new(const PppCamera *c, int ow, int oh); void ppp_ipe_free(Ipe *p); int ppp_ipe_frame(Ipe *p, const View *v, float z); void ppp_ipe_picture(const PppCamera *c, const float map[6], guint tex[2], float turn[6]); void ppp_ipe_done(Ipe *p, int o);
+ void ppp_sway(float m[6], const float b[3], float sign, const PppEngine *e); gboolean ppp_plane(EGLDisplay d, int fd, int fourcc, int w, int h, int stride, int off, guint *t, EGLImage *im);
+ /* video.c */
+diff --git a/src/camera.c b/src/camera.c
+index f67e88b..be2c0a5 100644
+--- a/src/camera.c
++++ b/src/camera.c
+@@ -49,11 +49,11 @@ static gboolean is_op6t(void)
+ static const Film FILMS[] = {
+ 	{ "1080p 30", F519(ppp_imx519_film, 2328, 1746, 12, 8, 0), 1920, 1080, 30, 1, 20000000 },
+ 	{ "1080p 60", F519(ppp_imx519_film, 2328, 1746, 12, 8, 0), 1920, 1080, 60, 1, 30000000 },
+-	{ "4K 30", F519(ppp_imx519_4k, 4656, 2616, 8, 12, 0, .1236f, 1, .8719f), 3840, 2160, 30, 1, 35000000 },
++	{ "4K 30", F519(ppp_imx519_4k, 4656, 2616, 24, 12, 0, .1236f, 1, .8719f), 3840, 2160, 30, 1, 35000000 },
+ 	{ "1080p 240", F519(ppp_imx519_240, 1920, 1080, 0, 12, .0464f, .1876f, .9536f, .8124f), 1920, 1080, 240, 8, 160000000 },
+ 	{ "720p 480", F519(ppp_imx519_480, 1288, 726, 4, 10, .0464f, .1876f, .9536f, .8124f), 1280, 720, 480, 16, 160000000 },
+-	{ "4K 60", F519(ppp_imx519_4k, 4656, 2616, 8, 12, 0, .1236f, 1, .8719f), 3840, 2160, 60, 1, 40000000 },
+-	{ "1080p 30 2x", F519(ppp_imx519_4k, 4656, 2616, 8, 12, 0, .1236f, 1, .8719f), 1920, 1080, 30, 1, 20000000 }, /* not in the menu */
++	{ "4K 60", F519(ppp_imx519_4k60, 4096, 2304, 0, 0, .0601f, .1693f, .9399f, .8284f), 3840, 2160, 60, 1, 40000000 }, /* the middle of the sensor: its lines last 7 us and not 6.2, or one ISP does not keep up */
++	{ "1080p 30 2x", F519(ppp_imx519_4k, 4656, 2616, 24, 12, 0, .1236f, 1, .8719f), 1920, 1080, 30, 1, 20000000 }, /* not in the menu */
+ };
+ #define FILMS_GOOD ((int) G_N_ELEMENTS(FILMS) - 1)   /* the slowed ones pass through memory; 4K 60 needs both cores of the encoder */
+ static int film_kind;
+@@ -110,12 +110,14 @@ static gboolean camss_setup(PppCamera *c, int m, struct media_entity_desc *e, in
+ 		g_message("%s: %dx%d binned 2x2 to %dx%d here", k->sensor, c->rw, c->rh, k->w, k->h);
+ 	}
+ 	ok = fmt_set(fp, 0, in, c->rw, c->rh) && fmt_set(fc, 0, in, c->rw, c->rh) && fmt_set(fc, 1, in, c->rw, c->rh) && fmt_set(fr, 0, in, c->rw, c->rh); err = errno;
+-	if (ok && c->film && !k->lens[2] && c->bin == 1 && k->eng == &ppp_imx519_film && !g_getenv("PPP_NO_ISP")) { /* finished pictures beside RAW, uncut */
+-		g_snprintf(name, sizeof name, "msm_vfe%d_pix", K); struct media_entity_desc *pix = find(e, n, name); g_snprintf(name, sizeof name, "msm_vfe%d_video3", K); struct media_entity_desc *vi = find(e, n, name); const int fx = pix && vi ? node(pix) : -1; const struct v4l2_rect all = { 0, 0, k->eng->w, k->eng->h };
++	/* the ISP takes a pixel per clock, 600 million a second: at 30 there is time for longer lines */
++	const gboolean big = ok && c->film && c->film->h > 1080 && c->bin == 1 && !g_getenv("PPP_NO_ISP") && (c->film->fps > 30 || (!ppp_set_ctrl(c->sfd, V4L2_CID_HBLANK, 8256 - c->rw) && ppp_get_ctrl(c->sfd, V4L2_CID_HBLANK) == 8256 - c->rw));
++	if (big || (ok && c->film && c->bin == 1 && k->eng == &ppp_imx519_film && !g_getenv("PPP_NO_ISP"))) { /* finished pictures beside RAW, uncut */
++		g_snprintf(name, sizeof name, "msm_vfe%d_pix", K); struct media_entity_desc *pix = find(e, n, name); g_snprintf(name, sizeof name, "msm_vfe%d_video3", K); struct media_entity_desc *vi = find(e, n, name); const int fx = pix && vi ? node(pix) : -1; int iw, ih; ppp_isp_out(k->eng, &iw, &ih); const struct v4l2_rect all = { 0, 0, iw, ih };
+ 		struct v4l2_subdev_selection a = { .which = V4L2_SUBDEV_FORMAT_ACTIVE, .pad = 0, .target = V4L2_SEL_TGT_COMPOSE, .r = all }, b = { .which = V4L2_SUBDEV_FORMAT_ACTIVE, .pad = 1, .target = V4L2_SEL_TGT_CROP, .r = all };
+ 		if (fx >= 0) { if (link_set(m, csid->id, 4, pix->id, 0, TRUE)) { if (fmt_set(fc, 4, in, c->rw, c->rh) && fmt_set(fx, 0, in, c->rw, c->rh) && !ioctl(fx, VIDIOC_SUBDEV_S_SELECTION, &a) && !ioctl(fx, VIDIOC_SUBDEV_S_SELECTION, &b)) c->ifd = node(vi); else link_set(m, csid->id, 4, pix->id, 0, FALSE); } close(fx); } }
+ 	g_snprintf(name, sizeof name, "msm_vfe%d_rdi1", K); struct media_entity_desc *side = find(e, n, name); if (side) link_set(m, csid->id, 2, side->id, 0, FALSE);
+-	if (ok && c->film && side && c->bin == 1 && (k->eng == &ppp_imx519_film || k->eng == &ppp_imx519_4k) && c->lfd >= 0 && !g_getenv("PPP_NO_PHASE")) { /* the phase statistics beside the picture */
++	if (ok && c->film && side && c->bin == 1 && (k->eng == &ppp_imx519_film || k->eng == &ppp_imx519_4k || k->eng == &ppp_imx519_4k60) && c->lfd >= 0 && !g_getenv("PPP_NO_PHASE")) { /* the phase statistics beside the picture */
+ 		g_snprintf(name, sizeof name, "msm_vfe%d_video1", K); struct media_entity_desc *vp = find(e, n, name); const int fs = vp ? node(side) : -1;
+ 		if (fs >= 0) { if (link_set(m, csid->id, 2, side->id, 0, TRUE)) { if (fmt_set(fc, 2, MEDIA_BUS_FMT_META_10, c->rw, c->rh) && fmt_set(fs, 0, MEDIA_BUS_FMT_META_10, c->rw, c->rh)) c->phfd = node(vp); else link_set(m, csid->id, 2, side->id, 0, FALSE); } close(fs); } }
+ 	close(m); close(fp); close(fc); close(fr); if (!ok) { errno = err ? err : EINVAL; FAIL("Камера не приняла режим %dx%d", c->rw, c->rh); }
+@@ -756,11 +758,11 @@ static void quick(PppCamera *c, const Shot *s, const guint8 *frame, const Buf *b
+ void ppp_camera_set_quick(PppCamera *c, PppQuick fn, gpointer data) { c->quick = fn; c->quick_data = data; }
+ 
+ /* ---- flash ---- */
+-/* The white LED: first a torch, by which exposure, focus and colour are found, then one pulse that lights a whole burst. The exposure
++/* The two LEDs, both of the same cool white though one is called yellow, together: first a torch, by which exposure, focus and colour are found, then one pulse that lights a whole burst. The exposure
+  * under the pulse follows from the light before, the light of the torch and how much stronger the pulse is. The kernel driver and
+  * the chip end the pulse by themselves and lower the current of a hot LED. */
+-#define TORCH 153                /* of 255: 300 mA, as OxygenOS has it */
+-#define FLASH_UA 1000000         /* OxygenOS too; the chip could do half as much again */
++#define TORCH 153                /* of 255: 300 mA each, as OxygenOS has it */
++#define FLASH_UA 1000000         /* each; OxygenOS too, and 2 A is the most for both */
+ #define FLASH_US 280000
+ #define FLASH_FRAMES 4
+ #define FLASH_POWER 3.f          /* pulse over torch, measured 2.9 to 3.3; PPP_FLASH_POWER */
+@@ -768,7 +770,9 @@ void ppp_camera_set_quick(PppCamera *c, PppQuick fn, gpointer data) { c->quick =
+ enum { FLASH_NONE, FLASH_METER, FLASH_SET, FLASH_FIRE, FLASH_LIT, FLASH_LATE };
+ static gboolean led(const char *knob, int v)
+ {
+-	g_autofree char *p = g_strconcat("/sys/class/leds/white:flash/", knob, NULL), *s = g_strdup_printf("%d", v); const int fd = open(p, O_WRONLY | O_CLOEXEC); const gboolean ok = fd >= 0 && write(fd, s, strlen(s)) > 0; if (fd >= 0) close(fd); return ok;
++	static const char *const name[2] = { "white", "yellow" }; gboolean ok = FALSE; for (int i = 0; i < 2; i++) {
++		g_autofree char *p = g_strdup_printf("/sys/class/leds/%s:flash/%s", name[i], knob), *s = g_strdup_printf("%d", v); const int fd = open(p, O_WRONLY | O_CLOEXEC); ok |= fd >= 0 && write(fd, s, strlen(s)) > 0; if (fd >= 0) close(fd); }
++	return ok;
+ }
+ static void flash_off(void) { led("flash_strobe", 0); led("brightness", 0); }
+ /* one step a frame, under the lock; TRUE: this frame is lit from its first row to its last */
+@@ -858,7 +862,7 @@ static gpointer run(gpointer p)
+ 		if (!(c->rolling && c->film->fps > 30 && c->film->h > 1080) || c->seq - (guint) c->shown >= 4) g_atomic_int_set(&c->shown, c->seq); if (c->film && (c->film->slow == 1 || ppp_film_store(c, q->raw, t))) ppp_film_push(c, b.index, t, c->view.mean, FALSE);
+ 		g_mutex_unlock(&c->lock); if (c->isp) ppp_isp_follow(c, &c->view); g_mutex_lock(&c->lock); cells_probe(c, q); focus(c, q);
+ 		if (c->seq % (c->seq < 40 ? 8 : 6) == 1 && c->us > 200) { /* not from frames without light */
+-			float rg, bg; c->m->eng->scene(q->gain, c->tev); g_mutex_unlock(&c->lock); if (q->raw && !q->whole) light_rows(c, q); c->m->eng->estimate_light(q->map + (size_t) c->m->oy * c->stride + c->m->ox * 2, c->stride, PPP_LIVE, &rg, &bg); g_mutex_lock(&c->lock);
++			float rg, bg; c->m->eng->scene(q->gain, c->tev); g_mutex_unlock(&c->lock); float cell[48 * 64][3]; if (ppp_isp_light(c, t, cell)) c->m->eng->light_from_cells(cell, &rg, &bg); else { if (q->raw && !q->whole) light_rows(c, q); c->m->eng->estimate_light(q->map + (size_t) c->m->oy * c->stride + c->m->ox * 2, c->stride, PPP_LIVE, &rg, &bg); } g_mutex_lock(&c->lock);
+ 			const float same = same_light(c); if (same < .2f || c->seq < 40) c->whiten = 5; const gboolean judge = c->whiten > 0, back = !judge && same > .8f; const float a = c->seq < 20 ? 1 : judge ? .6f : back ? .3f : .02f; if (back) { rg = c->white0[0]; bg = c->white0[1]; }
+ 			c->rgoal += a * (rg - c->rgoal); c->bgoal += a * (bg - c->bgoal); if (judge) { c->whiten--; hues(c, c->hue0); c->white0[0] = c->rgoal; c->white0[1] = c->bgoal; } }
+ 		if (c->rgoal > 0) { const float r = c->rgoal - c->rg, g = c->bgoal - c->bg, a = c->seq < 40 ? 1 : MIN(.08f, .02f / MAX(hypotf(r, g), 1e-4f)); /* no steps of colour */ c->rg += a * r; c->bg += a * g; }
+@@ -1029,11 +1033,15 @@ char *ppp_raw_defines(const PppCamera *c)
+ 	return g_strdup_printf("%s%s%s", c->m->camss ? "#define PACKED\n" : "", c->bin > 1 ? "#define BIN\n" : "", wrap);
+ }
+ /* shading of the whole sensor, cut to the part this mode reads */
+-void ppp_lens_texture(PppCamera *c)
++void ppp_lens_part(const Model *m, float t[289][3])
+ {
+-	const float *b = c->m->lens; float t[289][3]; for (int y = 0; y < 17; y++) for (int x = 0; x < 17; x++) {
++	const float *b = m->lens; for (int y = 0; y < 17; y++) for (int x = 0; x < 17; x++) {
+ 		float u = b[2] > 0 ? 16 * (b[0] + (b[2] - b[0]) * x / 16) : x, v = b[2] > 0 ? 16 * (b[1] + (b[3] - b[1]) * y / 16) : y; int i = MIN((int) u, 15), j = MIN((int) v, 15); u -= i; v -= j;
+-		for (int k = 0; k < 3; k++) { const float *l = c->m->eng->lens_table(k) + 17 * j + i; t[17 * y + x][k] = (1 - v) * ((1 - u) * l[0] + u * l[1]) + v * ((1 - u) * l[17] + u * l[18]); } }
++		for (int k = 0; k < 3; k++) { const float *l = m->eng->lens_table(k) + 17 * j + i; t[17 * y + x][k] = (1 - v) * ((1 - u) * l[0] + u * l[1]) + v * ((1 - u) * l[17] + u * l[18]); } }
++}
++void ppp_lens_texture(PppCamera *c)
++{
++	float t[289][3]; ppp_lens_part(c->m, t);
+ 	glGenTextures(1, &c->lens); glBindTexture(GL_TEXTURE_2D, c->lens); glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB16F, 17, 17, 0, GL_RGB, GL_FLOAT, t);
+ 	for (int i = 0; i < 4; i++) glTexParameteri(GL_TEXTURE_2D, (GLenum[]) { GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER, GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T }[i], i < 2 ? GL_LINEAR : GL_CLAMP_TO_EDGE);
+ }
+diff --git a/src/ipe.c b/src/ipe.c
+index 729a59f..cc72d5d 100644
+--- a/src/ipe.c
++++ b/src/ipe.c
+@@ -56,7 +56,7 @@ Ipe *ppp_ipe_new(const PppCamera *c, int ow, int oh)
+ 	if (g_getenv("PPP_NO_IPE")) return NULL; Ipe *p = g_new0(Ipe, 1); p->fd = -1; p->k = -1; p->idle = g_async_queue_new(); p->flat = g_memdup2(c, sizeof *c); p->flat->turn = 1; p->w = w; p->h = h; p->ow = ow; p->oh = oh; for (int i = 0; i < NO; i++) p->dma[i] = -1; const char *step = "recipes"; int got = 0; errno = ENOENT;
+ 	g_autofree char *home = g_build_filename(g_get_user_data_dir(), "camera-ppp", NULL); const char *dir = g_getenv("PPP_IPE_DIR") ?: home;
+ 	for (int i = 0; i < KINDS; i++) {
+-		g_autofree char *f = g_strdup_printf("%s/ipe-%d.bin", dir, 1 << i); char *d = NULL; gsize n = 0; if (!g_file_get_contents(f, &d, &n, NULL)) continue; guint32 *r = (guint32 *) d;
++		g_autofree char *f = g_strdup_printf("%s/ipe%s-%d.bin", dir, oh > 1080 ? "4k" : "", 1 << i); char *d = NULL; gsize n = 0; if (!g_file_get_contents(f, &d, &n, NULL)) continue; guint32 *r = (guint32 *) d;
+ 		if (!sane(r, n) || (int) r[r[3] / 4 + 1] != w || (int) r[r[3] / 4 + 2] != h || (int) r[r[3] / 4 + 169] != ow || (int) r[r[3] / 4 + 170] != oh || !table(r, 10)) { g_warning("IPE: %s is not for films %dx%d", f, ow, oh); g_free(d); continue; } p->kind[i].d = r; p->kind[i].len = n; got++;
+ 	}
+ 	if (!got) goto bad; step = "device"; if ((p->fd = find()) < 0) goto bad;
+diff --git a/src/isp-stats.h b/src/isp-stats.h
+new file mode 100644
+index 0000000..d97dafd
+--- /dev/null
++++ b/src/isp-stats.h
+@@ -0,0 +1,596 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Статистика IFE (VFE170, Snapdragon 845): настройка регистров и разбор буферов.
++ * Описание, доказательства и список предположений: stats.md.
++ *
++ * Функции настройки дописывают пары {offset,value} в out[] и возвращают их число
++ * или -1 при недопустимых параметрах. Смещения от базы IFE (0xacaf000).
++ * Все размеры в пикселях мозаики Bayer. Настройка вступает в силу после
++ * reg_update (0x4ac, бит 0).
++ */
++#ifndef IFE_STATS_H
++#define IFE_STATS_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++struct ife_stat_reg { uint32_t off, val; };
++#define ife_reg ife_stat_reg
++
++#define IFE_R(o, v) (out[n].off = (o), out[n].val = (v), n++)
++
++/* ---- включение модулей: 0x44 ------------------------------------------- */
++#define IFE_STATS_MODULE_EN	0x44
++#define IFE_EN_HDRBE		(1u << 0)
++#define IFE_EN_HDRBHIST		(1u << 1)
++#define IFE_EN_BF		(1u << 2)
++#define IFE_EN_AWB_BG		(1u << 3)
++#define IFE_EN_BHIST		(1u << 4)
++#define IFE_EN_RS		(1u << 5)
++#define IFE_EN_CS		(1u << 6)
++#define IFE_EN_IHIST		(1u << 7)
++#define IFE_EN_TL_BG		(1u << 8)
++
++/* ---- общий регистр статистики: 0xaac ------------------------------------ */
++#define IFE_STATS_CFG		0xaac
++
++/* ColorChannel -> код регистра. Имена GR/GB/G выведены косвенно, см. stats.md */
++enum ife_bhist_chan {
++	IFE_BHIST_Y = 0, IFE_BHIST_R = 1, IFE_BHIST_GR = 2,
++	IFE_BHIST_GB = 3, IFE_BHIST_B = 4,
++};
++
++struct ife_stats_cfg {
++	uint8_t hdrbe_field;	/* 0 = обычный кадр (не HDR) */
++	uint8_t bhist_chan;	/* enum ife_bhist_chan */
++	uint8_t bhist_uniform;	/* 1 = равномерные столбцы */
++	uint8_t hdrbhist_field;	/* 0..2 */
++	uint8_t hdrbhist_green;	/* 0/1: какой зелёный */
++	uint8_t rs_en;
++	uint8_t rs_shift, cs_shift;	/* из ife_rs_config/ife_cs_config */
++	uint8_t ihist_ycc;	/* 0..2 */
++	uint8_t ihist_site;	/* 0..3 */
++	uint8_t ihist_shift;	/* 0..8 */
++};
++
++static inline uint32_t ife_stats_cfg_val(const struct ife_stats_cfg *c)
++{
++	return (c->hdrbe_field & 3u) |
++	       1u << 3 |			/* вендор: 1 по умолчанию */
++	       (c->bhist_uniform & 1u) << 4 |
++	       1u << 6 |			/* вендор ставит всегда */
++	       (c->rs_en & 1u) << 8 |
++	       (c->rs_shift & 0xfu) << 9 |
++	       (c->cs_shift & 0xfu) << 14 |
++	       (c->hdrbhist_field & 3u) << 18 |
++	       (c->hdrbhist_green & 1u) << 20 |
++	       (c->bhist_chan & 7u) << 21 |
++	       (c->ihist_ycc & 3u) << 24 |
++	       (c->ihist_site & 3u) << 26 |
++	       (c->ihist_shift & 0xfu) << 28;
++}
++
++/* ---- шина записи (WM) --------------------------------------------------- */
++enum ife_stats_wm {
++	IFE_WM_HDRBE = 11, IFE_WM_HDRBHIST = 12, IFE_WM_TL_BG = 13,
++	IFE_WM_BF = 14, IFE_WM_AWB_BG = 15, IFE_WM_BHIST = 16,
++	IFE_WM_RS = 17, IFE_WM_CS = 18, IFE_WM_IHIST = 19,
++};
++
++/* Место под один IFE, как его выделяет вендор (выход двух IFE пополам). */
++#define IFE_SZ_HDRBE	0x24000
++#define IFE_SZ_HDRBHIST	0xc00
++#define IFE_SZ_TL_BG	0x24000
++#define IFE_SZ_BF	0x1688
++#define IFE_SZ_AWB_BG	0xa8c00
++#define IFE_SZ_BHIST	0x4000	/* полезны первые 0x1000 */
++#define IFE_SZ_RS	0x8000
++#define IFE_SZ_CS	0x30c0
++#define IFE_SZ_IHIST	0x800
++
++/* addr: адрес для устройства (IOVA), кратный 16; size: полный размер буфера. */
++static inline int ife_stats_wm_config(struct ife_reg *out, int wm,
++				      uint32_t addr, uint32_t size)
++{
++	uint32_t b = 0x2200 + 0x100 * (uint32_t)wm;
++	uint32_t stride = (size + 15) & ~15u;
++	int n = 0;
++
++	if (wm < IFE_WM_HDRBE || wm > IFE_WM_IHIST || !size || (addr & 15))
++		return -1;
++	IFE_R(b + 0x5c, 0xf);		/* burst limit */
++	IFE_R(b + 0x1c, 0);		/* width: размер задаёт сам модуль */
++	IFE_R(b + 0x20, 0);		/* height */
++	/* RS и IHIST: PLAIN16_16 (5), остальные: PLAIN64 (0xa) */
++	IFE_R(b + 0x24, wm == IFE_WM_RS || wm == IFE_WM_IHIST ? 5 : 0xa);
++	IFE_R(b + 0x28, stride);
++	IFE_R(b + 0x48, 0);		/* irq subsample period / pattern */
++	IFE_R(b + 0x4c, 1);
++	IFE_R(b + 0x50, 0);		/* framedrop period / pattern */
++	IFE_R(b + 0x54, 1);
++	IFE_R(b + 0x14, addr);
++	IFE_R(b + 0x58, stride);	/* frame_inc */
++	IFE_R(b + 0x08, 3);		/* включить, режим «по кадру» */
++	return n;
++}
++
++/* ---- сетка BG/BE: AWB BG, HDR BE, Tintless BG ---------------------------- */
++enum ife_bg_kind { IFE_BG_HDRBE, IFE_BG_TINTLESS, IFE_BG_AWB };
++enum { IFE_CH_R, IFE_CH_B, IFE_CH_GR, IFE_CH_GB };	/* порядок в ячейке */
++
++struct ife_bg_cfg {
++	uint32_t x, y, w, h;	/* область */
++	uint32_t hnum, vnum;	/* число ячеек */
++	uint16_t max[4];	/* IFE_CH_*: пиксели ярче не считаются, 14 бит */
++	uint8_t sat_en;		/* ячейка 48 байт вместо 24 */
++	/* результат */
++	uint32_t cell_w, cell_h;
++};
++
++static inline int ife_bg_config(struct ife_reg *out, enum ife_bg_kind k,
++				struct ife_bg_cfg *c)
++{
++	static const uint16_t base[3][3] = {
++		{ 0xab8, 0xc0c, 0xc98 }, { 0xbac, 0xc10, 0xcac },
++		{ 0xbc8, 0xc14, 0xcb0 },
++	};
++	/* пределы, под которые вендор выделяет буфер */
++	uint32_t hmax = k == IFE_BG_AWB ? 160 : 64;
++	uint32_t vmax = k == IFE_BG_AWB ? 90 : 48;
++	const uint16_t *b;
++	int i, n = 0;
++
++	if ((unsigned)k > IFE_BG_AWB || !c->hnum || !c->vnum ||
++	    c->hnum > hmax || c->vnum > vmax || c->x > 0x1fff || c->y > 0x3fff)
++		return -1;
++	for (i = 0; i < 4; i++)
++		if (c->max[i] > 0x3fff)
++			return -1;
++	c->cell_w = c->w / c->hnum & ~1u;
++	c->cell_h = c->h / c->vnum & ~1u;
++	if (c->cell_w < 6 || c->cell_w > 390 || c->cell_h < 2 || c->cell_h > 512)
++		return -1;
++	b = base[k];
++	IFE_R(b[0] + 0x00, (c->x & ~1u) | (c->y & ~1u) << 16);
++	IFE_R(b[0] + 0x04, (c->hnum - 1) | (c->vnum - 1) << 16);
++	IFE_R(b[0] + 0x08, (c->cell_w - 1) | (c->cell_h - 1) << 16);
++	IFE_R(b[0] + 0x0c, c->max[IFE_CH_R] | (uint32_t)c->max[IFE_CH_GR] << 16);
++	IFE_R(b[0] + 0x10, c->max[IFE_CH_B] | (uint32_t)c->max[IFE_CH_GB] << 16);
++	IFE_R(b[0] + 0x14, 0);		/* нижние пороги R, GR */
++	IFE_R(b[0] + 0x18, 0);		/* нижние пороги B, GB */
++	IFE_R(b[1], 0);			/* режим Y выключен */
++	IFE_R(b[2], 0xffff00u | (c->sat_en & 1u));	/* все точки ячейки */
++	return n;
++}
++
++struct ife_bg_cell {		/* 24 байта, little endian */
++	uint32_t sum[4];	/* IFE_CH_* */
++	uint16_t cnt[4];	/* сколько пикселей прошло пороги */
++};
++
++struct ife_bg_cell_sat {	/* 48 байт */
++	struct ife_bg_cell ok;
++	struct ife_bg_cell sat;	/* ПРЕДПОЛОЖЕНИЕ: те же поля для отсечённых */
++};
++
++_Static_assert(sizeof(struct ife_bg_cell) == 24, "bg cell");
++_Static_assert(sizeof(struct ife_bg_cell_sat) == 48, "bg sat cell");
++
++/* Ячейки идут подряд: строка за строкой, без шапки и выравнивания строк. */
++static inline const struct ife_bg_cell *
++ife_bg_cell_at(const void *buf, const struct ife_bg_cfg *c, uint32_t col,
++	       uint32_t row)
++{
++	size_t sz = c->sat_en ? sizeof(struct ife_bg_cell_sat)
++			      : sizeof(struct ife_bg_cell);
++
++	return (const struct ife_bg_cell *)((const uint8_t *)buf +
++					    (row * c->hnum + col) * sz);
++}
++
++/*
++ * Суммы по всей сетке. min_cnt: ячейка с меньшим числом годных пикселей в
++ * любом канале пропускается (пересвет). Возвращает число принятых ячеек.
++ * Среднее канала: sum[i] / cnt[i], шкала 14 бит.
++ */
++static inline uint32_t ife_bg_total(const void *buf, const struct ife_bg_cfg *c,
++				    uint16_t min_cnt, uint64_t sum[4],
++				    uint64_t cnt[4])
++{
++	uint32_t used = 0, row, col;
++	int i;
++
++	for (i = 0; i < 4; i++)
++		sum[i] = cnt[i] = 0;
++	for (row = 0; row < c->vnum; row++) {
++		for (col = 0; col < c->hnum; col++) {
++			const struct ife_bg_cell *p =
++				ife_bg_cell_at(buf, c, col, row);
++
++			if (p->cnt[0] < min_cnt || p->cnt[1] < min_cnt ||
++			    p->cnt[2] < min_cnt || p->cnt[3] < min_cnt)
++				continue;
++			for (i = 0; i < 4; i++) {
++				sum[i] += p->sum[i];
++				cnt[i] += p->cnt[i];
++			}
++			used++;
++		}
++	}
++	return used;
++}
++
++/* ---- гистограммы --------------------------------------------------------- */
++static inline int ife_hist_region(struct ife_reg *out, uint32_t base,
++				  uint32_t x, uint32_t y, uint32_t w, uint32_t h,
++				  uint32_t align, uint32_t min_w, uint32_t min_h)
++{
++	uint32_t hn = w / 2, vn = h / 2;
++	int n = 0;
++
++	if (hn < min_w || vn < min_h || hn > 0x1000 || vn > 0x2000 ||
++	    x > 0x1fff || y > 0x3fff)
++		return -1;
++	IFE_R(base, (x & ~(align - 1)) | (y & ~(align - 1)) << 16);
++	IFE_R(base + 4, (hn - 1) | (vn - 1) << 16);
++	return n;
++}
++
++/* BHist: один канал, 1024 столбца u32 (25 бит). */
++static inline int ife_bhist_config(struct ife_reg *out, uint32_t x, uint32_t y,
++				   uint32_t w, uint32_t h)
++{
++	return ife_hist_region(out, 0xbe4, x, y, w, h, 2, 2, 1);
++}
++
++/* HDRBHist: 256 троек u32 (25 бит): R, G, B. */
++static inline int ife_hdrbhist_config(struct ife_reg *out, uint32_t x, uint32_t y,
++				      uint32_t w, uint32_t h)
++{
++	return ife_hist_region(out, 0xad4, x, y, w, h, 4, 4, 2);
++}
++
++/* IHist: 4 гистограммы по 256 u16, значения >> *shift. */
++static inline int ife_ihist_config(struct ife_reg *out, uint32_t x, uint32_t y,
++				   uint32_t w, uint32_t h, uint8_t *shift)
++{
++	/* вендор считает, что в одном столбце не больше 1/4 точек */
++	uint64_t m = (uint64_t)(w / 2) * (h / 2) * 2 / 8;
++	int bits = 0;
++
++	for (; m; m >>= 1)
++		bits++;
++	*shift = bits <= 16 ? 0 : bits - 16 > 8 ? 8 : bits - 16;
++	return ife_hist_region(out, 0xc04, x, y, w, h, 1, 2, 1);
++}
++
++#define IFE_BHIST_BINS		1024
++#define IFE_HDRBHIST_BINS	256
++#define IFE_HIST_MASK		0x1ffffffu
++
++static inline uint32_t ife_bhist_bin(const void *buf, uint32_t bin)
++{
++	return ((const uint32_t *)buf)[bin] & IFE_HIST_MASK;
++}
++
++/* ch: 0 = R, 1 = G, 2 = B */
++static inline uint32_t ife_hdrbhist_bin(const void *buf, uint32_t bin, int ch)
++{
++	return ((const uint32_t *)buf)[bin * 3 + (uint32_t)ch] & IFE_HIST_MASK;
++}
++
++/* ---- профили строк (RS) и столбцов (CS) ----------------------------------- */
++struct ife_prof {
++	uint32_t x, y;
++	uint32_t hnum, vnum;	/* ячеек в строке буфера, строк в буфере */
++	uint32_t cw, ch;	/* размер ячейки в пикселях */
++	uint8_t shift;		/* значение = сумма >> shift, в 0xaac */
++};
++
++static inline uint8_t ife_prof_shift(uint32_t pixels)
++{
++	int bits = 0;
++
++	for (; pixels; pixels >>= 1)
++		bits++;
++	return bits > 4 ? (uint8_t)(bits - 4) : 0;	/* 12 бит вход, 16 выход */
++}
++
++/*
++ * RS: суммы по строкам. columns 1..16 вертикальных полос, строк не больше 1024.
++ * При высоте 3000 получается 1000 отсчётов по 3 строки.
++ */
++static inline int ife_rs_config(struct ife_reg *out, uint32_t w, uint32_t h,
++				uint32_t columns, struct ife_prof *p)
++{
++	int n = 0;
++
++	if (!columns || columns > 16 || w < columns || w / columns > 0x2000 ||
++	    !h || h > 16 * 1024)
++		return -1;
++	p->x = p->y = 0;
++	p->hnum = columns;
++	p->cw = w / columns;
++	p->ch = (h + 1023) / 1024;
++	p->vnum = h / p->ch;
++	p->shift = ife_prof_shift(p->cw * p->ch);
++	IFE_R(0xbec, p->x | p->y << 16);
++	IFE_R(0xbf0, (p->hnum - 1) | (p->vnum - 1) << 16);
++	IFE_R(0xbf4, (p->cw - 1) | (p->ch - 1) << 16);
++	return n;
++}
++
++/* CS: суммы по столбцам. rows 1..4 горизонтальных полос, столбцов до 1560. */
++static inline int ife_cs_config(struct ife_reg *out, uint32_t w, uint32_t h,
++				uint32_t rows, struct ife_prof *p)
++{
++	uint32_t last;
++	int n = 0;
++
++	if (!rows || rows > 4 || h < rows || h / rows > 0x4000)
++		return -1;
++	p->x = p->y = 0;
++	p->cw = (w + 1559) / 1560;
++	if (p->cw < 2)
++		p->cw = 2;
++	if (p->cw > 4 || w / p->cw < 5)
++		return -1;
++	/* вендор не допускает остаток 0..3 от деления (hnum - 1) на 8 */
++	last = w / p->cw - 1;
++	if (last > 4 && last % 8 < 4)
++		last -= last % 8 + 1;
++	p->hnum = last + 1;
++	p->vnum = rows;
++	p->ch = h / rows;
++	p->shift = ife_prof_shift(p->cw * p->ch);
++	IFE_R(0xbf8, p->x | p->y << 16);
++	IFE_R(0xbfc, (p->hnum - 1) | (p->vnum - 1) << 16);
++	IFE_R(0xc00, (p->cw - 1) | (p->ch - 1) << 16);
++	return n;
++}
++
++/* Буфер RS и CS одинаков: u16 [vnum][hnum] подряд. */
++static inline uint32_t ife_prof_at(const void *buf, const struct ife_prof *p,
++				   uint32_t col, uint32_t row)
++{
++	return ((const uint16_t *)buf)[row * p->hnum + col];
++}
++
++/* ---- BF: резкость для автофокуса ------------------------------------------ */
++#define IFE_BF_MAX_ROI		180
++#define IFE_BF_TABLE_LEN	(IFE_BF_MAX_ROI + 2)
++#define IFE_BF_GAMMA_LEN	32
++
++#define IFE_DMI_CFG		0xc24	/* +8 старшее слово, +12 младшее */
++#define IFE_DMI_BF_ROI(bank)	(0x40 + ((bank) & 1))	/* 64 бита */
++#define IFE_DMI_BF_GAMMA(bank)	(0x42 + ((bank) & 1))	/* 32 бита */
++
++struct ife_bf_iir { float b10, b11, b12, a11, a12, b20, b21, b22, a21, a22; };
++
++struct ife_bf_cfg {
++	uint32_t img_w, img_h;
++	uint8_t use_y;		/* 0: зелёный канал, 1: яркость по y[] */
++	uint8_t green_sel;	/* 0/1: GR или GB */
++	uint8_t gamma_en;
++	uint8_t roi_bank, gamma_bank;	/* чередовать 0/1 от кадра к кадру */
++	uint8_t h_fir_en, h_iir_en, v_iir_en;
++	float y[3];		/* R, G, B; каждый < 1, сумма <= 1 */
++	int8_t h_fir[13];	/* -32..31 */
++	struct ife_bf_iir h_iir, v_iir;
++	int8_t h_shift, v_shift;	/* -8..7 */
++	uint32_t h_core_thr, v_core_thr;	/* 17 бит */
++	uint8_t h_core[17], v_core[17];		/* 5 бит, 16 = единица? */
++	uint16_t h_b8c, v_b90;	/* 10 бит, смысл неизвестен, вендор: 16 */
++};
++
++/* Значения по умолчанию из вендорского HardcodeSettings*. */
++static inline void ife_bf_defaults(struct ife_bf_cfg *c, uint32_t w, uint32_t h)
++{
++	static const int8_t fir[13] = { -1, -2, -1, 1, 5, 8, 10, 8, 5, 1, -1, -2, -1 };
++	static const struct ife_bf_iir hi = {
++		0.0923460f, 0, -0.0923460f, 1.7121580f, -0.8153080f,
++		0.1129761f, 0, -0.1129761f, 1.8696899f, -0.8987430f,
++	};
++	static const struct ife_bf_iir vi = {
++		0.8948970f, -1.7896729f, 0.8948970f, 1.7786250f, -0.8007810f,
++		0.1129761f, 0, -0.1129761f, 1.8696899f, -0.8987430f,
++	};
++	struct ife_bf_cfg z = { 0 };
++	int i;
++
++	*c = z;
++	c->img_w = w;
++	c->img_h = h;
++	c->h_fir_en = c->h_iir_en = c->v_iir_en = 1;
++	for (i = 0; i < 13; i++)
++		c->h_fir[i] = fir[i];
++	c->h_iir = hi;
++	c->v_iir = vi;
++	c->h_shift = -3;
++	c->h_core_thr = c->v_core_thr = 0x10000;
++	for (i = 1; i < 17; i++)
++		c->h_core[i] = c->v_core[i] = 16;
++	c->h_b8c = c->v_b90 = 16;
++}
++
++static inline uint32_t ife_sfix(float v, int frac, int bits)
++{
++	float s = v * (float)(1 << frac);
++	int32_t lim = (int32_t)1 << (bits - 1);
++	int32_t i = (int32_t)(s < 0 ? s - 0.5f : s + 0.5f);
++
++	if (i > lim - 1)
++		i = lim - 1;
++	if (i < -lim)
++		i = -lim;
++	return (uint32_t)i & ((1u << bits) - 1);
++}
++
++static inline void ife_bf_iir_pack(const struct ife_bf_iir *f, uint32_t r[5])
++{
++#define IFE_Q14(v) ife_sfix((v), 14, 16)
++	r[0] = IFE_Q14(f->b10) | IFE_Q14(f->b11) << 16;
++	r[1] = IFE_Q14(f->b12) | IFE_Q14(f->b22) << 16;	/* именно b22 */
++	r[2] = IFE_Q14(f->a11) | IFE_Q14(f->a12) << 16;
++	r[3] = IFE_Q14(f->b20) | IFE_Q14(f->b21) << 16;
++	r[4] = IFE_Q14(f->a21) | IFE_Q14(f->a22) << 16;
++#undef IFE_Q14
++}
++
++static inline int ife_bf_core_pack(struct ife_reg *out, uint32_t base,
++				   uint32_t thr, const uint8_t g[17])
++{
++	uint32_t r[4] = { 0 };
++	int i, n = 0;
++
++	for (i = 0; i < 17; i++)
++		r[i / 5] |= (g[i] & 0x1fu) << (i % 5 * 6);
++	IFE_R(base, thr & 0x1ffff);
++	for (i = 0; i < 4; i++)
++		IFE_R(base + 4 + 4 * (uint32_t)i, r[i]);
++	return n;
++}
++
++/* Всегда 32 пары. Масштабирование перед фильтром (бит 4) не включается. */
++static inline int ife_bf_config(struct ife_reg *out, const struct ife_bf_cfg *c)
++{
++	uint32_t fir[4] = { 0 }, iir[5], i;
++	int n = 0;
++
++	if (c->img_w <= 0x80 || c->img_h <= 0x40 || c->img_w > 0x203f ||
++	    c->img_h > 0x401f)
++		return -1;
++	for (i = 0; i < 13; i++)
++		fir[i / 4] |= ((uint32_t)c->h_fir[i] & 0x3f) << (i % 4 * 8);
++
++	IFE_R(0xae4, (c->green_sel & 1u) | (c->gamma_en & 1u) << 1 |
++		     (c->gamma_bank & 1u) << 2 | (c->use_y & 1u) << 3 |
++		     (c->h_fir_en & 1u) << 8 | (c->h_iir_en & 1u) << 9 |
++		     (c->v_iir_en & 1u) << 13 | (c->roi_bank & 1u) << 16);
++	IFE_R(0xae8, ife_sfix(c->y[0], 11, 12) | ife_sfix(c->y[1], 11, 12) << 16);
++	IFE_R(0xaec, ife_sfix(c->y[2], 11, 12));
++	for (i = 0; i < 4; i++)
++		IFE_R(0xaf0 + 4 * i, fir[i]);
++	ife_bf_iir_pack(&c->h_iir, iir);
++	for (i = 0; i < 5; i++)
++		IFE_R(0xb00 + 4 * i, iir[i]);
++	ife_bf_iir_pack(&c->v_iir, iir);
++	for (i = 0; i < 3; i++)
++		IFE_R(0xb40 + 4 * i, iir[i]);
++	IFE_R(0xc9c, iir[3]);
++	IFE_R(0xca0, iir[4]);
++	IFE_R(0xca4, 0x40 | 0x20 << 16);	/* рабочее окно фильтров */
++	IFE_R(0xca8, (c->img_w - 0x40) | (c->img_h - 0x20) << 16);
++	IFE_R(0xb4c, ((uint32_t)c->h_shift & 0xf) | ((uint32_t)c->v_shift & 0xf) << 16);
++	n += ife_bf_core_pack(out + n, 0xb50, c->h_core_thr, c->h_core);
++	n += ife_bf_core_pack(out + n, 0xb78, c->v_core_thr, c->v_core);
++	IFE_R(0xb8c, c->h_b8c & 0x3ffu);
++	IFE_R(0xb90, c->v_b90 & 0x3ffu);
++	return n;
++}
++
++struct ife_bf_roi {
++	uint16_t x, y, w, h;	/* чётные, в пикселях */
++	uint8_t index;		/* 0..179, вернётся в буфере */
++	uint8_t sel;		/* бит 63 записи, вендор по умолчанию 0 */
++};
++
++static inline uint64_t ife_bf_roi_entry(const struct ife_bf_roi *r)
++{
++	return (uint64_t)(r->sel & 1u) << 63 | (uint64_t)r->index << 54 |
++	       (uint64_t)(r->x & 0x1fffu) << 41 | (uint64_t)(r->y & 0x3fffu) << 27 |
++	       (uint64_t)((r->w - 1u) & 0xfffu) << 14 | ((r->h - 1u) & 0x1fffu);
++}
++
++/*
++ * Таблица областей для DMI: нулевая запись, области, нулевая запись.
++ * roi[] сортируется на месте по концу области (порядок строчной развёртки).
++ * Возвращает число 64-битных записей или -1.
++ *
++ * Порядок слов: через регистры младшее слово пишется в 0xc30, старшее в 0xc2c;
++ * для команды CDM DMI_64 слова в памяти надо поменять местами (старшее первым),
++ * вендор обходит так ошибку железа.
++ *
++ * ponytail: ограничения «не более 21 области в строке» и «концы в одной строке
++ * дальше 5 пикселей» не проверяются; обычной сетке без перекрытий они не мешают.
++ */
++static inline int ife_bf_roi_table(uint64_t tbl[IFE_BF_TABLE_LEN],
++				   struct ife_bf_roi *roi, int count,
++				   uint32_t img_w, uint32_t img_h)
++{
++	int i, j;
++
++	if (count < 1 || count > IFE_BF_MAX_ROI)
++		return -1;
++	for (i = 0; i < count; i++) {
++		const struct ife_bf_roi *r = &roi[i];
++
++		if (((r->x | r->y | r->w | r->h) & 1) || r->x < 76 || r->y < 36 ||
++		    r->w < 6 || r->w > 4096 || r->h < 8 || r->h > 8192 ||
++		    r->x + r->w + 12u > img_w || r->y + r->h + 4u > img_h ||
++		    r->index >= IFE_BF_MAX_ROI)
++			return -1;
++	}
++	for (i = 1; i < count; i++) {
++		struct ife_bf_roi t = roi[i];
++		uint32_t key = ((uint32_t)t.y + t.h) << 16 | (uint32_t)(t.x + t.w);
++
++		for (j = i; j > 0 && (((uint32_t)roi[j - 1].y + roi[j - 1].h) << 16 |
++				      (uint32_t)(roi[j - 1].x + roi[j - 1].w)) > key; j--)
++			roi[j] = roi[j - 1];
++		roi[j] = t;
++	}
++	tbl[0] = 0;
++	for (i = 0; i < count; i++)
++		tbl[i + 1] = ife_bf_roi_entry(&roi[i]);
++	tbl[count + 1] = 0;
++	return count + 2;
++}
++
++/* Гамма BF: 32 точки по 14 бит -> слова DMI (точка | наклон << 14). */
++static inline void ife_bf_gamma_table(uint32_t lut[IFE_BF_GAMMA_LEN],
++				      const uint16_t pt[IFE_BF_GAMMA_LEN])
++{
++	int i;
++
++	for (i = 0; i < IFE_BF_GAMMA_LEN; i++) {
++		int32_t next = i < IFE_BF_GAMMA_LEN - 1 ? pt[i + 1] : 0x4000;
++		int32_t d = next - pt[i];
++
++		if (d > 0x1fff)
++			d = 0x1fff;
++		if (d < -0x2000)
++			d = -0x2000;
++		lut[i] = pt[i] | ((uint32_t)d & 0x3fff) << 14;
++	}
++}
++
++struct ife_bf_axis {
++	uint64_t acc37;		/* накопитель 37 бит */
++	uint64_t acc40;		/* накопитель 40 бит */
++	uint32_t num;		/* 23 бита */
++};
++
++struct ife_bf_result {
++	struct ife_bf_axis h, v;
++	uint8_t index, sel;
++};
++
++/* Шапка 8 байт, затем 32 байта на область в порядке таблицы областей. */
++static inline void ife_bf_parse(const void *buf, int i, struct ife_bf_result *r)
++{
++	const uint32_t *w = (const uint32_t *)buf + 2 + 8 * i;
++
++	r->h.acc37 = (uint64_t)(w[1] & 0x1f) << 32 | w[0];
++	r->h.num = w[1] >> 7 & 0x7fffff;
++	r->sel = w[1] >> 31;
++	r->h.acc40 = (uint64_t)(w[3] & 0xff) << 32 | w[2];
++	r->index = w[3] >> 22 & 0xff;
++	r->v.acc37 = (uint64_t)(w[5] & 0x1f) << 32 | w[4];
++	r->v.num = w[5] >> 7 & 0x7fffff;
++	r->v.acc40 = (uint64_t)(w[7] & 0xff) << 32 | w[6];
++}
++
++#undef IFE_R
++#undef ife_reg
++#endif
+diff --git a/src/isp.c b/src/isp.c
+index e7ad6c4..317841d 100644
+--- a/src/isp.c
++++ b/src/isp.c
+@@ -6,6 +6,7 @@
+ #include "isp-bayer.h"
+ #include "isp-color.h"
+ #include "isp-geometry.h"
++#include "isp-stats.h"
+ #define NI 24
+ #define KEEP (NI - 6)
+ #define MARKS 64   /* a film's picture waits for a dozen of the next ones before it is drawn, and in changing light each brings its own settings */
+@@ -13,10 +14,10 @@
+ struct camss_isp_load { __u64 regs, dmi; __u32 regs_len, dmi_len; };   /* camss-video.h */
+ #define VIDIOC_CAMSS_ISP_LOAD _IOW('V', BASE_VIDIOC_PRIVATE, struct camss_isp_load)
+ struct Isp {
+-	int fd, w, h, stride, dma[NI]; GThread *thread; GMutex lock; gint quit;
++	int fd, w, h, stride, dma[NI]; guint8 *map[NI]; gsize size, tail; /* the statistics lie behind the picture: camss-vfe-17x.c */ GThread *thread; GMutex lock; gint quit;
+ 	struct { int i; gint64 ts; } held[NI]; int nheld;
+ 	struct { gint64 at; float k; } mark[MARKS]; guint nmark;   /* which brightness was set when */
+-	float k, rg, bg, gain, top; int bank; double rows_us, period, line_us; int spent, loads;
++	float k, rg, bg, gain, top; int bank; double rows_us, period, line_us; int spent, loads, again;
+ 	guint32 regs[512][2]; int nr; GByteArray *dmi; float o[16385];
+ };
+ static void put(Isp *p, guint32 o, guint32 v) { g_assert(p->nr < 512); p->regs[p->nr][0] = o; p->regs[p->nr++][1] = v; }
+@@ -34,27 +35,50 @@ static gboolean settings(Isp *p, const Model *mo, int in_w, int in_h, float k, f
+ 	const float dg = MAX(k / HEAD, 1), top = dg > 1 ? HEAD : k; /* the tables see light 0..top as 0..1 */ p->nr = 0; g_byte_array_set_size(p->dmi, 0);
+ 	struct camisp_bayer y = { .bits = 10, .dgain = dg, .wb = { wb[0], wb[1], wb[2] }, .pattern = CAMISP_RGGB, .gain = gain, .noise_a = 4 * e->noise, .noise_b = 16 * (.03 + .0024 * gain * gain), .softness = 1 }; for (int i = 0; i < 4; i++) y.black[i] = e->black10 + o[i];
+ 	if (camisp_linearization(&y, b, r, t)) return FALSE; puts_(p, r, CAMISP_LIN_REGS); table(p, t); if (camisp_demux(&y, r)) return FALSE; puts_(p, r, CAMISP_DEMUX_REGS); if (camisp_wb(&y, r)) return FALSE; puts_(p, r, CAMISP_WB_REGS); camisp_demosaic(CAMISP_DEMOSAIC_START, r); puts_(p, r, CAMISP_DEMOSAIC_REGS);
+-	const float *g[4] = { e->lens_table(0), e->lens_table(1), e->lens_table(1), e->lens_table(2) }; if (camisp_lsc(g, 17, 17, in_w, in_h, b, r, t)) return FALSE; puts_(p, r, CAMISP_LSC_REGS); table(p, t); table(p, t + 1);
++	float part[289][3], lens3[3][289]; ppp_lens_part(mo, part); for (int i = 0; i < 289 * 3; i++) lens3[i % 3][i / 3] = part[i / 3][i % 3];
++	const float *g[4] = { lens3[0], lens3[1], lens3[1], lens3[2] }; if (camisp_lsc(g, 17, 17, in_w, in_h, b, r, t)) return FALSE; puts_(p, r, CAMISP_LSC_REGS); table(p, t); table(p, t + 1);
+ 	if (camisp_cc((const float (*)[3]) m, NULL, r)) return FALSE; puts_(p, r, CAMISP_CC_REGS);
+ 	guint32 lens = CAMISP_LENS_MINIMAL | CAMISP_LENS_LSC; /* ABF is left out: the past pictures clean better, and beside them it adds nothing */
+ 	/* tone by luminance, which leaves the colours alone, then a plain curve; the first bends for what the second's straight pieces do near black */
+ 	float c[65]; for (int i = 0; i <= 64; i++) c[i] = powf(i / 64.f, 1 / 1.8f); const float *cc[3] = { c, c, c }; if (camisp_gamma(cc, 65, b, r, t)) return FALSE; puts_(p, r, 1); for (int i = 0; i < 3; i++) table(p, t + i);
+ 	if (top != p->top) { for (int i = 0, j = 0; i <= 16384; i++) { const float d = shown(i / 16384.f * top); while (j < 63 && c[j + 1] < d) j++; p->o[i] = (j + CLAMP((d - c[j]) / (c[j + 1] - c[j]), 0, 1)) / 64; } p->top = top; }
+ 	if (camisp_gtm(p->o, 16385, b, r, t)) return FALSE; puts_(p, r, 1); table(p, t); if (camisp_cst_bt709_limited(r)) return FALSE; puts_(p, r, CAMISP_CST_REGS);
+-	/* no scaling: the very area the engine develops, so both share one set of coordinates */
+-	struct ife_geometry a = { .in_w = in_w, .in_h = in_h, .rect_x = mo->ox, .rect_y = mo->oy, .rect_w = p->w, .rect_h = p->h, .out_w = p->w, .out_h = p->h, .bits = 8 }; struct ife_reg q[IFE_GEOMETRY_MAX_REGS]; const int n = ife_geometry_fill(&a, q); if (n < 0) return FALSE;
++	/* the very area the engine develops, so both share one set of coordinates; made smaller only where it is wider than the ISP can write */
++	struct ife_geometry a = { .in_w = in_w, .in_h = in_h, .rect_x = mo->ox, .rect_y = mo->oy, .rect_w = e->w, .rect_h = e->h, .out_w = p->w, .out_h = p->h, .bits = 8 }; struct ife_reg q[IFE_GEOMETRY_MAX_REGS]; const int n = ife_geometry_fill(&a, q); if (n < 0) return FALSE;
+ 	for (int i = 0; i < n; i++) if (q[i].offset < 0x478 || q[i].offset > 0x4ac) /* CAMIF is the driver's */ put(p, q[i].offset, q[i].value | (q[i].offset == 0x4c ? CAMISP_ZOOM_CST : 0));
+-	put(p, 0x44, 0); put(p, 0x48, CAMISP_COLOR_CC | CAMISP_COLOR_GAMMA | CAMISP_COLOR_GTM); put(p, 0x40, lens);
++	if (p->tail) { /* sums of the colours by 64x48 cells, a histogram of the greens, sums of the rows */
++		struct ife_stat_reg s[32]; struct ife_bg_cfg bg = { mo->ox, mo->oy, e->w, e->h, 64, 48, { 0x3ffe, 0x3ffe, 0x3ffe, 0x3ffe } /* burnt out: not counted */ }; struct ife_prof rs; const int na = ife_bg_config(s, IFE_BG_AWB, &bg), nh = na < 0 ? -1 : ife_bhist_config(s + na, mo->ox, mo->oy, e->w, e->h), nr = nh < 0 ? -1 : ife_rs_config(s + na + nh, e->w, e->h, 1, &rs); if (nr < 0) return FALSE;
++		for (int i = 0; i < na + nh + nr; i++) put(p, s[i].off, s[i].val); put(p, IFE_STATS_CFG, ife_stats_cfg_val(&(struct ife_stats_cfg) { .bhist_chan = IFE_BHIST_GR, .bhist_uniform = 1, .rs_en = 1, .rs_shift = rs.shift })); }
++	put(p, 0x44, p->tail ? IFE_EN_AWB_BG | IFE_EN_BHIST | IFE_EN_RS : 0); put(p, 0x48, CAMISP_COLOR_CC | CAMISP_COLOR_GAMMA | CAMISP_COLOR_GTM); put(p, 0x40, lens);
+ 	struct camss_isp_load l = { (guintptr) p->regs, (guintptr) p->dmi->data, p->nr * 8, p->dmi->len }; if (ioctl(p->fd, VIDIOC_CAMSS_ISP_LOAD, &l)) return FALSE; const gint64 at = g_get_monotonic_time(); /* only now does the driver have them: 0.7 ms on the way made some a picture late */
+ 	p->k = k; p->rg = rg; p->bg = bg; p->gain = gain; g_mutex_lock(&p->lock); p->mark[p->nmark % MARKS].at = at; p->mark[p->nmark++ % MARKS].k = k; g_mutex_unlock(&p->lock); return TRUE;
+ }
++/* how much of the noise deviation models hold in this mode: 2328x1746 has a tenth of the variance, the sensor blurs there (neighbours correlate at .47) */
++#define CALMER(e) ((e)->w < 4000 ? .1f : 1)
++/* The linearization cuts the noise off at black. That makes the dark brighter, red and blue more than green for the white balance and the lens
++ * multiply it: purple corners at night. What a grey gets by it, in the ISP's own Cb and Cr for 17 steps of its luma; in the middle and in a corner.
++ * PART of it is what the picture really has, against the means of RAW at gain 16, the same in the middle and in the corners. */
++static const float PART[2] = { .5f, .34f };
++static float cut(float x, float s) { const float z = x / s; return s * .39894f * expf(-.5f * z * z) - x * .5f * erfcf(z * (float) M_SQRT1_2); }
++static void tints(const PppCamera *c, float k, float o[34][2])
++{
++	const PppEngine *e = c->m->eng; const float a = CALMER(e) * e->noise * c->isp->gain, f = CALMER(e) * NOISE_FLOOR(c, c->isp->gain); float m[9], wb[3], part[289][3]; e->color(c->isp->rg, c->isp->bg, m, wb); ppp_lens_part(c->m, part);
++	for (int w = 0; w < 2; w++) { const float *l = part[w ? 0 : 144]; float was[3] = { 0 }; int q = 0;
++		for (int j = 0; j <= 96 && q <= 16; j++) { float s[3], v[3], g[3]; const float x = j ? exp2f(-8 + j / 8.f) : 0; /* grey behind the lens, 8 bits */ for (int n = 0; n < 3; n++) { const float u = x / (wb[n] * l[n]); s[n] = x + wb[n] * l[n] * cut(u, sqrtf(a * u + f)); }
++			for (int n = 0; n < 3; n++) v[n] = MAX(m[3 * n] * s[0] + m[3 * n + 1] * s[1] + m[3 * n + 2] * s[2], 0) * k / 239; const float y = MAX(.2126f * v[0] + .7152f * v[1] + .0722f * v[2], 1e-6f), up = powf(shown(y), 1.8f) / y; for (int n = 0; n < 3; n++) g[n] = powf(CLAMP(v[n] * up, 0, 1), 1 / 1.8f);
++			const float Y = .2126f * g[0] + .7152f * g[1] + .0722f * g[2], now[3] = { Y, PART[0] * (g[2] - Y) / 1.8556f, PART[1] * (g[0] - Y) / 1.5748f };
++			for (; q <= 16 && (Y * 16 >= q || j == 96); q++) { const float t = Y > was[0] ? CLAMP((q / 16.f - was[0]) / (Y - was[0]), 0, 1) : 1; for (int n = 0; n < 2; n++) o[17 * w + q][n] = was[n + 1] + t * (now[n + 1] - was[n + 1]); } memcpy(was, now, sizeof was); } }
++}
+ static float wanted(const View *v, double ev) { float k = exp2f(ev) / MAX(v->white, .015f); if (v->mean > 0) k *= CLAMP(v->level / v->mean, .4f, 2.5f); return k; }
+ static gboolean give(Isp *p, int i) { struct v4l2_plane l = { 0 }; struct v4l2_buffer b = { .index = i, .type = CAPTURE, .memory = V4L2_MEMORY_MMAP, .length = 1, .m.planes = &l }; return ioctl(p->fd, VIDIOC_QBUF, &b) == 0; }
+ static gpointer collect(gpointer d)
+ {
+ 	Isp *p = d; while (!g_atomic_int_get(&p->quit)) {
+ 		struct pollfd f = { p->fd, POLLIN, 0 }; if (poll(&f, 1, 200) <= 0) continue; struct v4l2_plane l = { 0 }; struct v4l2_buffer b = { .type = CAPTURE, .memory = V4L2_MEMORY_MMAP, .length = 1, .m.planes = &l };
+-		if (ioctl(p->fd, VIDIOC_DQBUF, &b)) { if (errno == EAGAIN || errno == EINTR) continue; g_warning("ISP: %s, back to the GPU", g_strerror(errno)); break; }
++		if (ioctl(p->fd, VIDIOC_DQBUF, &b)) { if (errno == EAGAIN || errno == EINTR) continue; const int was = errno, t = CAPTURE; if (was == EIO && p->again++ < 5) { /* it lost its place, as when the memory was slow for a moment: from the start; what the film still holds stays out */
++				gboolean out[NI] = { FALSE }; ioctl(p->fd, VIDIOC_STREAMOFF, &t); g_mutex_lock(&p->lock); for (int j = 0; j < p->nheld; j++) out[p->held[j].i] = TRUE; g_mutex_unlock(&p->lock); for (int j = 0; j < NI; j++) if (!out[j]) give(p, j);
++				if (!ioctl(p->fd, VIDIOC_STREAMON, &t)) { g_message("the ISP had stopped, begun again"); continue; } }
++			g_warning("ISP: %s, back to the GPU", g_strerror(was)); break; }
+ 		if (b.flags & V4L2_BUF_FLAG_ERROR) { give(p, b.index); continue; }
+ 		g_mutex_lock(&p->lock); p->held[p->nheld].i = b.index; p->held[p->nheld++].ts = ppp_stamp(&b); if (p->nheld > KEEP) { give(p, p->held[0].i); memmove(p->held, p->held + 1, --p->nheld * sizeof *p->held); } g_mutex_unlock(&p->lock);
+ 	}
+@@ -63,15 +87,18 @@ static gpointer collect(gpointer d)
+ void ppp_isp_free(PppCamera *c)
+ {
+ 	Isp *p = c->isp; if (!p) return; g_atomic_int_set(&p->quit, 1); if (p->thread) g_thread_join(p->thread); int t = CAPTURE; ioctl(p->fd, VIDIOC_STREAMOFF, &t); if (p->loads) g_debug("ISP: %d changes of the settings, %.1f ms each", p->loads, p->spent / 1e3 / p->loads);
+-	for (int i = 0; i < NI; i++) if (p->dma[i] >= 0) close(p->dma[i]); close(p->fd); g_byte_array_unref(p->dmi); g_mutex_clear(&p->lock); g_free(p); c->isp = NULL;
++	for (int i = 0; i < NI; i++) { if (p->map[i]) munmap(p->map[i], p->size); if (p->dma[i] >= 0) close(p->dma[i]); } close(p->fd); g_byte_array_unref(p->dmi); g_mutex_clear(&p->lock); g_free(p); c->isp = NULL;
+ }
++/* size of its pictures */
++void ppp_isp_out(const PppEngine *e, int *w, int *h) { *w = MIN(e->w, 4096); *h = e->h * *w / e->w & ~1; }
+ /* RAW already runs; without the ISP everything works as before */
+ void ppp_isp_start(PppCamera *c, int fd)
+ {
+-	Isp *p = c->isp = g_new0(Isp, 1); const char *step = "format"; p->fd = fd; p->w = c->m->eng->w; p->h = c->m->eng->h; p->dmi = g_byte_array_new(); g_mutex_init(&p->lock); for (int i = 0; i < NI; i++) p->dma[i] = -1; p->rows_us = c->rh * c->line_us; p->line_us = c->line_us; p->period = 1e6 / c->film->fps;
++	Isp *p = c->isp = g_new0(Isp, 1); const char *step = "format"; p->fd = fd; ppp_isp_out(c->m->eng, &p->w, &p->h); p->dmi = g_byte_array_new(); g_mutex_init(&p->lock); for (int i = 0; i < NI; i++) p->dma[i] = -1; p->rows_us = c->rh * c->line_us; p->line_us = c->line_us; p->period = 1e6 / c->film->fps;
+ 	struct v4l2_format f = { .type = CAPTURE }; f.fmt.pix_mp.width = p->w; f.fmt.pix_mp.height = p->h; f.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12; f.fmt.pix_mp.num_planes = 1; if (ioctl(fd, VIDIOC_S_FMT, &f) || (int) f.fmt.pix_mp.width != p->w || (int) f.fmt.pix_mp.height != p->h || f.fmt.pix_mp.pixelformat != V4L2_PIX_FMT_NV12) goto bad; p->stride = f.fmt.pix_mp.plane_fmt[0].bytesperline;
++	const gsize tail = (p->stride * p->h * 3 / 2 + 4095) & ~4095; f.fmt.pix_mp.plane_fmt[0].sizeimage = tail + 0x1e000; if (!ioctl(fd, VIDIOC_S_FMT, &f) && f.fmt.pix_mp.plane_fmt[0].sizeimage >= tail + 0x1e000) p->tail = tail; p->size = f.fmt.pix_mp.plane_fmt[0].sizeimage;
+ 	step = "buffers"; struct v4l2_requestbuffers r = { .count = NI, .type = CAPTURE, .memory = V4L2_MEMORY_MMAP }; if (ioctl(fd, VIDIOC_REQBUFS, &r) || r.count < NI) goto bad;
+-	for (int i = 0; i < NI; i++) { struct v4l2_exportbuffer x = { .type = CAPTURE, .index = i, .flags = O_RDWR | O_CLOEXEC }; if (ioctl(fd, VIDIOC_EXPBUF, &x)) goto bad; p->dma[i] = x.fd; if (!give(p, i)) goto bad; }
++	for (int i = 0; i < NI; i++) { struct v4l2_exportbuffer x = { .type = CAPTURE, .index = i, .flags = O_RDWR | O_CLOEXEC }; if (ioctl(fd, VIDIOC_EXPBUF, &x)) goto bad; p->dma[i] = x.fd; if (p->tail && (p->map[i] = mmap(NULL, p->size, PROT_READ, MAP_SHARED, x.fd, 0)) == MAP_FAILED) { p->map[i] = NULL; goto bad; } if (!give(p, i)) goto bad; }
+ 	step = "settings"; if (!settings(p, c->m, c->rw, c->rh, 1 / MAX(c->white, .015f), c->rg, c->bg, c->gain)) goto bad;
+ 	step = "start"; int t = CAPTURE; if (ioctl(fd, VIDIOC_STREAMON, &t)) goto bad; p->thread = g_thread_new("isp", collect, p); g_message("the hardware ISP gives %dx%d", p->w, p->h); return;
+ bad:	g_message("no hardware ISP: %s: %s", step, g_strerror(errno)); ppp_isp_free(c);
+@@ -96,17 +123,34 @@ static int same(Isp *p, gint64 ts, double period, float *k)
+ 	const gint64 from = ts - p->rows_us - p->period + 20 * p->line_us; *k = 0; for (guint n = p->nmark; n-- > 0 && n + MARKS >= p->nmark;) { *k = p->mark[n % MARKS].k; if (p->mark[n % MARKS].at < from) break; }
+ 	g_mutex_unlock(&p->lock); return i;
+ }
+-static const char *IFS = "#version 310 es\nprecision highp float;out vec4 o;uniform sampler2D ty,tuv;uniform mat3x2 map;uniform vec2 full,size;uniform float bend[33],grain[17];uniform int part;uniform bool exact;"
++static const char *IFS = "#version 310 es\nprecision highp float;out vec4 o;uniform sampler2D ty,tuv;uniform mat3x2 map;uniform vec2 full,size;uniform float bend[33],grain[17];uniform vec2 tint[34];uniform int part;uniform bool exact;"
+ 	/* a cubic of five fetches: cut, turned and scaled by nearly one a linear one would blur now more, now less */
+ 	"float Y(vec2 u){vec2 s=u*size,t=floor(s-.5)+.5,f=s-t,a=f*(-.5+f*(1.-.5*f)),b=1.+f*f*(-2.5+1.5*f),c=f*(.5+f*(2.-1.5*f)),d=f*f*(-.5+.5*f),m=b+c;vec2 p0=(t-1.)/size,p3=(t+2.)/size,p1=(t+c/m)/size;"
+ 	"vec4 w=vec4(m.x*a.y,a.x*m.y,d.x*m.y,m.x*d.y);float k=m.x*m.y;return(texture(ty,vec2(p1.x,p0.y)).r*w.x+texture(ty,vec2(p0.x,p1.y)).r*w.y+texture(ty,p1).r*k+texture(ty,vec2(p3.x,p1.y)).r*w.z+texture(ty,vec2(p1.x,p3.y)).r*w.w)/(w.x+w.y+w.z+w.w+k);}"
+ 	"void main(){vec2 q=gl_FragCoord.xy/full;if(part==2)q.y=1.-q.y;vec2 u=clamp(map*vec3(q,1.),0.,1.);"
+-	"float y=((part==1||exact?texture(ty,u).r:Y(u))*255.-16.)/219.,x=clamp(y,0.,1.)*32.;int j=min(int(x),31);x=mix(bend[j],bend[j+1],x-float(j));float up=x/max(y,.004);y=x;if(part==0){o=vec4((16.+219.*clamp(y,0.,1.))/255.,0.,0.,1.);return;}"
+-	"vec2 c=(texture(tuv,u).rg*255.-128.)/224.*up;c*=1.16;" /* as vivid as ppp_look, fitted over all colours */
++	"float y=((part==1||exact?texture(ty,u).r:Y(u))*255.-16.)/219.,yy=y,x=clamp(y,0.,1.)*32.;int j=min(int(x),31);x=mix(bend[j],bend[j+1],x-float(j));float up=x/max(y,.004);y=x;if(part==0){o=vec4((16.+219.*clamp(y,0.,1.))/255.,0.,0.,1.);return;}"
++	"vec2 c=(texture(tuv,u).rg*255.-128.)/224.;"
++	/* the colour that noise cut off at black has got */
++	"vec2 a=2.*u-1.;float r=min(.5*dot(a,a),1.),t=clamp(yy,0.,1.)*16.;int i=min(int(t),15);t-=float(i);c-=mix(mix(tint[i],tint[i+1],t),mix(tint[i+17],tint[i+18],t),r);c*=1.16*up;" /* as vivid as ppp_look, fitted over all colours */
+ 	"o=part==1?vec4((128.+224.*c)/255.,0.,1.):vec4(y+1.5748*c.y,y-.1873*c.x-.4681*c.y,y+1.8556*c.x,0.);if(part==2){float g=clamp(y,0.,1.)*16.;int n=min(int(g),15);o.a=clamp(mix(grain[n],grain[n+1],g-float(n))*4.,0.,1.);}}";
+ /* the ISP's picture of the same exposure as a RAW one: buffer and its memory, how much it was brightened; -1: none */
+ int ppp_isp_buffer(PppCamera *c, gint64 ts, int *fd, float *bright) { Isp *p = c->isp; const int i = same(p, ts, 1e6 / c->film->fps, bright); if (i >= 0) *fd = p->dma[i]; return i; }
+ void ppp_isp_size(const PppCamera *c, int *w, int *h, int *stride) { *w = c->isp->w; *h = c->isp->h; *stride = c->isp->stride; }
++/* What estimate_light finds in RAW, from the ISP's own sums over every pixel: 64x48 cells of r, g, b, lens not corrected. The ISP sums after the black
++ * level, the common gain and the lens, before the white balance. It cuts the noise off at black, which makes dark cells brighter and paler: undone. */
++gboolean ppp_isp_light(PppCamera *c, gint64 ts, float cells[48 * 64][3])
++{
++	Isp *p = c->isp; float k, off[4], part[289][3]; const int b = p && p->tail ? same(p, ts, 1e6 / c->film->fps, &k) : -1; if (b < 0 || k <= 0) return FALSE;
++	const PppEngine *e = c->m->eng; const struct ife_bg_cell *s = (gpointer) (p->map[b] + p->tail); const int full = (e->w / 64 & ~1) * (e->h / 48 & ~1) / 4; const float dg = MAX(k / HEAD, 1), a = CALMER(e) * e->noise * c->gain, f = CALMER(e) * NOISE_FLOOR(c, c->gain); e->black_sites(c->gain, off); ppp_lens_part(c->m, part);
++	static const int from[3][2] = { { 0, 0 }, { 2, 3 }, { 1, 1 } }; const float black[3] = { e->black10 + off[0], e->black10 + .5f * (off[1] + off[2]), e->black10 + off[3] };
++	for (int j = 0; j < 48 * 64; j++, s++) {
++		const int li = (j / 64 * 16 / 48) * 17 + j % 64 * 16 / 64; const gboolean whole = MIN(MIN(s->cnt[0], s->cnt[1]), MIN(s->cnt[2], s->cnt[3])) > full * 98 / 100;
++		for (int q = 0; q < 3; q++) { if (!whole) { cells[j][q] = 0; continue; } const float lens = part[li][q], y = .5f * (s->sum[from[q][0]] / (float) s->cnt[from[q][0]] + s->sum[from[q][1]] / (float) s->cnt[from[q][1]]) / (64 * dg * lens) * (1023 - black[q]) / 1023; float x = y;
++			if (y > 9 * (a + sqrtf(f))) /* far from black */; else for (int n = 0; n < 3; n++) { const float sg = sqrtf(a * MAX(x, 0) + f), z = x / sg; if (z > 3) break; const float P = .5f * erfcf(-z * (float) M_SQRT1_2); x -= (x * P + sg * .39894f * expf(-.5f * z * z) - y) / MAX(P, .1f); }
++			cells[j][q] = x * lens / e->lens_table(q)[li]; }
++	}
++	return TRUE;
++}
+ /* part 0 luma, 1 chroma for the encoder, 2 the screen, upside down and with the noise to expect in alpha, into the framebuffer that is bound. FALSE: no such picture, the RAW one must do */
+ gboolean ppp_isp_draw(PppCamera *c, const View *v, float z, double ev, int w, int h, int part)
+ {
+@@ -118,6 +162,7 @@ gboolean ppp_isp_draw(PppCamera *c, const View *v, float z, double ev, int w, in
+ 	glUniform1i(glGetUniformLocation(g, "ty"), 0); glUniform1i(glGetUniformLocation(g, "tuv"), 1); glUniform1i(glGetUniformLocation(g, "part"), part); glUniformMatrix3x2fv(glGetUniformLocation(g, "map"), 1, GL_FALSE, map); glUniform2f(glGetUniformLocation(g, "full"), w, h); glUniform2f(glGetUniformLocation(g, "size"), p->w, p->h); glUniform1i(glGetUniformLocation(g, "exact"), c->from > 0); 
+ 	/* what the curve would have made of the brightness wanted now, for every one it gave */
+ 	float bend[33] = { 0 }; const float want = CLAMP(wanted(v, ev) / k, .3f, 3); for (int j = 1; j <= 32; j++) { float lo = -12, hi = 1; for (int n = 0; n < 12; n++) { const float mid = .5f * (lo + hi); if (shown(exp2f(mid)) < j / 32.f) lo = mid; else hi = mid; } bend[j] = shown(exp2f(hi) * want); } glUniform1fv(glGetUniformLocation(g, "bend"), 33, bend);
++	float tint[34][2] = { { 0 } }; if (part && !g_getenv("PPP_NO_TINT")) tints(c, k, tint); glUniform2fv(glGetUniformLocation(g, "tint"), 34, tint[0]);
+ 	if (part == 2) { /* noise after the curve, by brightness; the measure of PPP_DEVELOP */
+ 		float n[17] = { 0 }, was = 0, wasn = 0; const float gain = v->gain, a = c->m->eng->noise * gain, f = NOISE_FLOOR(c, gain), kk = wanted(v, ev); for (int j = 0, q = 0; j <= 64 && q <= 16; j++) { const float sg = exp2f(-3 + j * 11 / 64.f), s = shown(sg / 239 * kk), dy = s * sqrtf(a * MAX(sg, 1) + f) / MAX(sg, 1) * .6f; for (; q <= 16 && (s * 16 >= q || j == 64); q++) n[q] = s > was ? wasn + (dy - wasn) * CLAMP((q / 16.f - was) / (s - was), 0, 1) : dy; was = s; wasn = dy; }
+ 		glUniform1fv(glGetUniformLocation(g, "grain"), 17, n); }
+diff --git a/src/process-imx519-4k.c b/src/process-imx519-4k.c
+index d6f4ebe..598ed40 100644
+--- a/src/process-imx519-4k.c
++++ b/src/process-imx519-4k.c
+@@ -1,5 +1,7 @@
+-#define W 4640
++#ifndef W
++#define W 4608     /* 9/8 of what the ISP gives */
+ #define H 2592
+-#define OP_BLACKS { { -.47f, -.26f, -.26f, .02f }, { -.60f, -.34f, -.38f, -.02f }, { -.67f, -.39f, -.43f, -.02f }, { -.91f, -.59f, -.60f, -.11f }, { -1.30f, -.88f, -.93f, -.24f } }   /* every pixel is read, as in photos */
+ #define OP_ENGINE ppp_imx519_4k
++#endif
++#define OP_BLACKS { { -.47f, -.26f, -.26f, .02f }, { -.60f, -.34f, -.38f, -.02f }, { -.67f, -.39f, -.43f, -.02f }, { -.91f, -.59f, -.60f, -.11f }, { -1.30f, -.88f, -.93f, -.24f } }   /* every pixel is read, as in photos */
+ #include "process-imx519-film.c"
+diff --git a/src/process-imx519-4k60.c b/src/process-imx519-4k60.c
+new file mode 100644
+index 0000000..d330987
+--- /dev/null
++++ b/src/process-imx519-4k60.c
+@@ -0,0 +1,4 @@
++#define W 4096
++#define H 2304
++#define OP_ENGINE ppp_imx519_4k60
++#include "process-imx519-4k.c"
+diff --git a/src/process.h b/src/process.h
+index 765a21d..0c638f4 100644
+--- a/src/process.h
++++ b/src/process.h
+@@ -49,7 +49,7 @@ typedef struct {
+ 	void (*plain)(int on);  /* front: the sensor's pixel filter is off, for black_sites */
+ 	float read[2], focal;   /* for the stars: the read noise, constant and by gain^2, in 8-bit units; focal length in pixels, 0: those of the IMX258 */
+ } PppEngine;
+-extern const PppEngine ppp_rear, ppp_front, ppp_imx519, ppp_imx519_film, ppp_imx519_4k, ppp_imx519_240, ppp_imx519_480, ppp_imx376, ppp_imx371, ppp_imx371_full;   /* PinePhone Pro; OnePlus 6T */
++extern const PppEngine ppp_rear, ppp_front, ppp_imx519, ppp_imx519_film, ppp_imx519_4k, ppp_imx519_4k60, ppp_imx519_240, ppp_imx519_480, ppp_imx376, ppp_imx371, ppp_imx371_full;   /* PinePhone Pro; OnePlus 6T */
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/video.c b/src/video.c
+index 6da39fe..7860a81 100644
+--- a/src/video.c
++++ b/src/video.c
+@@ -460,7 +460,7 @@ static gpointer film_raw(gpointer p)
+ 	EGLDisplay d = eglGetPlatformDisplayEXT(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL); eglInitialize(d, NULL, NULL); eglBindAPI(EGL_OPENGL_ES_API);
+ 	EGLint ca[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE }; EGLContext cx = eglCreateContext(d, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, ca); eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, cx);
+ 	/* a second camera with only what the drawing needs; the GL objects in it belong to this thread */
+-	g->m = c->m; g->w = c->w; g->h = c->h; g->rw = c->rw; g->rh = c->rh; g->stride = c->stride; g->rstride = c->rstride; g->bin = c->bin; g->bx = c->bx; g->by = c->by; g->film = f; g->native = TRUE; g->turn = v->orient; g->crop = c->crop; g->isp = c->isp; for (int i = 0; i < NBUF; i++) g->b[i].fd = c->b[i].fd;
++	g->m = c->m; g->w = c->w; g->h = c->h; g->rw = c->rw; g->rh = c->rh; g->stride = c->stride; g->rstride = c->rstride; g->bin = c->bin; g->bx = c->bx; g->by = c->by; g->film = f; g->native = TRUE; g->turn = v->orient; g->crop = c->crop; const gboolean hard = c->isp && !(r && r->ten); /* the ISP gives eight bits, already without the brightest: HDR is developed from RAW */ g->isp = hard ? c->isp : NULL; for (int i = 0; i < NBUF; i++) g->b[i].fd = c->b[i].fd;
+ 	const PppEngine *eng = c->m->eng; const int cw = eng->w / 2, ch = eng->h / 2; const char *vs = "#version 310 es\nvoid main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.-1.,0,1);}";
+ 	g_autofree char *defs = ppp_raw_defines(c), *cs = g_strconcat("#version 310 es\nprecision highp float;precision highp int;\n", eng == &ppp_imx376 ? "#define PHASE\n" : "", defs, PPP_RAW, PPP_CELLS, NULL), *ds = g_strconcat("#version 310 es\n", r && r->ten ? "#define TEN\n" : "", PPP_DEVELOP, NULL); g->hlg = r && r->ten;
+ 	guint pc = ppp_program_gl(vs, cs, &e), pd = pc ? ppp_program_gl(vs, ds, &e) : 0, vao, cells, cfb, fb[2 * NF][2] = { { 0 } }, tg[2 * NF][2] = { { 0 } }; EGLImage ig[2 * NF][2]; if (!pd) { g_warning("film: %s", e->message); g_clear_error(&e); }
+@@ -478,7 +478,7 @@ static gpointer film_raw(gpointer p)
+ #define UC(n) glGetUniformLocation(pc, n)
+ #define UD(n) glGetUniformLocation(pd, n)
+ 	if (pd) { glUseProgram(pc); glUniform1i(UC("raw"), 0); glUniform1i(UC("lens"), 1); glUniform2i(UC("org"), c->m->ox + c->bx, c->m->oy + c->by); glUniform2f(UC("size"), eng->w, eng->h); glUseProgram(pd); glUniform1i(UD("cells"), 0); glUniform1i(UD("look"), 2); glUniform2f(UD("size"), eng->w, eng->h); glUniform2f(UD("half1"), 1.f / cw, 1.f / ch); }
+-	Second s2 = { ready && c->isp && CALM(c) ? g->ipe = ppp_ipe_new(g, MAX(w, h), MIN(w, h)) : NULL, v->jobs, v->jobs }; GThread *aside = NULL; if (s2.ipe) { s2.out = g_async_queue_new(); aside = g_thread_new("ipe", second, &s2); }
++	Second s2 = { ready && hard ? g->ipe = ppp_ipe_new(g, MAX(w, h), MIN(w, h)) : NULL, v->jobs, v->jobs }; GThread *aside = NULL; if (s2.ipe) { s2.out = g_async_queue_new(); aside = g_thread_new("ipe", second, &s2); }
+ 	const int uf = UD("full"), uk = UD("chroma"); glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); g_atomic_int_set(&v->ready, 1);
+ 	Late late = { 0 }; for (;;) {
+ 		RawJob *j = late.drawn ? g_async_queue_try_pop(s2.out) : NULL; if (!j) { late_give(v, &late); j = g_async_queue_pop(s2.out); } if (j->last) { late_give(v, &late); g_free(j); break; } int o = nf; const View *q = &j->view;
+@@ -487,9 +487,9 @@ static gpointer film_raw(gpointer p)
+ 		gint64 t0 = g_get_monotonic_time(); GstClockTime base = gst_element_get_base_time(v->pipe), now = (GstClockTime) j->ts * 1000; if (!base || now <= base) { if (j->from) ppp_ipe_done(g->ipe, j->from); if (j->raw) g_atomic_int_inc(&v->read); g_free(j); continue; }
+ 		if (ready && j->raw && o == nf) for (int k = 0; k < 50 && o == nf; k++) { enc_drain(r, GST_APP_SRC(v->src), 40); for (o = 0; o < nf && r->busy[o]; o++); } /* in memory nothing hurries */
+ 		glActiveTexture(GL_TEXTURE0); if (j->raw) ppp_upload(g, j->raw);
+-		/* the IPE's picture is ready; the ISP's in good light goes straight to the encoder, else through the viewfinder's cleaning */
+-		g->from = j->from; gboolean done = o < nf && c->isp && (g->from || q->gain < 1.5f); for (int l = 0; l < 2 && done; l++) { glBindFramebuffer(GL_FRAMEBUFFER, fb[side * nf + o][l]); done = ppp_isp_draw(g, q, j->zoom, j->ev, w >> l, h >> l, l); }
+-		if (o < nf && (done || c->isp || g->tex[q->id] || ppp_import(g, q->id, &e))) {
++		/* the IPE's picture is ready; the ISP's in good light goes straight to the encoder, else through the viewfinder's cleaning, for which 4K has no time */
++		g->from = j->from; gboolean done = o < nf && hard && (g->from || !py || q->gain < 1.5f); for (int l = 0; l < 2 && done; l++) { glBindFramebuffer(GL_FRAMEBUFFER, fb[side * nf + o][l]); done = ppp_isp_draw(g, q, j->zoom, j->ev, w >> l, h >> l, l); }
++		if (o < nf && (done || (hard && py) || g->tex[q->id] || ppp_import(g, q->id, &e))) {
+ 			if (done) ; else if (py) { g->view = *q; g->zoom = j->zoom; g->ev = j->ev; glBindFramebuffer(GL_FRAMEBUFFER, pfb); if (!ppp_camera_render(g, w, h, &e)) { g_warning("film: %s", e->message); g_clear_error(&e); }
+ 				glBindVertexArray(vao); glDisable(GL_SCISSOR_TEST); glUseProgram(py); glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, pic); glUniform1i(glGetUniformLocation(py, "pic"), 0);
+ 				for (int l = 0; l < 2; l++) { glBindFramebuffer(GL_FRAMEBUFFER, fb[side * nf + o][l]); glViewport(0, 0, w >> l, h >> l); glUniform1i(glGetUniformLocation(py, "chroma"), l); glUniform2f(glGetUniformLocation(py, "full"), w >> l, h >> l); glDrawArrays(GL_TRIANGLES, 0, 3); }
+diff --git a/tools/test-path.c b/tools/test-path.c
+index 57df64b..f9d2f3b 100644
+--- a/tools/test-path.c
++++ b/tools/test-path.c
+@@ -19,4 +19,4 @@ static int run(const char *name, const PppEngine *eng, int w, int h, int fps, do
+ 	}
+ 	const double k = left / shake; printf("%s: shake %.1f px a picture, left %.1f (%.0f %%)\n", name, shake / n, left / n, 100 * k); return k > most;
+ }
+-int main(void) { int bad = run("1080p", &ppp_imx519_film, 1920, 1080, 30, .3) + run("4K", &ppp_imx519_4k, 3840, 2160, 30, .3); puts(bad ? "BAD" : "ok"); return bad; }
++int main(void) { int bad = run("1080p", &ppp_imx519_film, 1920, 1080, 30, .3) + run("4K", &ppp_imx519_4k60, 3840, 2160, 30, .3); puts(bad ? "BAD" : "ok"); return bad; }
+-- 
+2.50.1
+

@@ -33,7 +33,7 @@ static int __init icp_node_init(void)
 		"ipe1_ahb", "ipe1_areg", "ipe1_axi", "ipe1"
 	};
 	static const char * const pd_names[] = { "top", "bps", "ipe0", "ipe1", "cx" };
-	static const char * const icc_names[] = { "mem", "cfg" };
+	static const char * const icc_names[] = { "mem", "cfg", "camnoc" };
 	static const u32 reg[] = {
 		0, 0x0ac10000, 0, 0x8000, 0, 0x0ac40000, 0, 0x1000,
 		0, 0x0ac87000, 0, 0x3000, 0, 0x0ac91000, 0, 0x3000
@@ -61,7 +61,8 @@ static int __init icp_node_init(void)
 	};
 	const u32 icc[] = {
 		mmss, MASTER_CAMNOC_SF, 0, mem, SLAVE_EBI1, 0,
-		gladiator, MASTER_APPSS_PROC, 0, cnoc, SLAVE_CAMERA_CFG, 0
+		gladiator, MASTER_APPSS_PROC, 0, cnoc, SLAVE_CAMERA_CFG, 0,
+		mmss, MASTER_CAMNOC_SF_UNCOMP, 0, mmss, SLAVE_CAMNOC_UNCOMP, 0
 	};
 	struct device_node *soc, *np;
 	int ret;

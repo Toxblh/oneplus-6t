@@ -163,6 +163,7 @@ struct ipe_cdm_prog {
 
 /* where the parts of a frame request live, addresses as the firmware sees them */
 struct ipe_layout {
+	__u32 cores;			/* 1 or 2 */
 	__u32 frame, recipe, array, scratch, scratch_size, cdm, cdm_size;
 };
 
@@ -342,7 +343,7 @@ static inline void ipe_frame_build(void *frame, void *array, void *recipe,
 	f[0x0c / 4] = l->scratch_size;
 	f[0x18 / 4] = l->cdm;
 	f[0x1c / 4] = l->cdm_size;
-	f[0x20 / 4] = 1;		/* cores; ponytail: IPE1 stays idle, 2 for more speed */
+	f[0x20 / 4] = l->cores;		/* the firmware shares the stripes of a frame among them */
 	f[0x28 / 4] = l->array;
 	f[0x54 / 4] = id;
 	f[0x58 / 4] = 1;		/* one set of images */

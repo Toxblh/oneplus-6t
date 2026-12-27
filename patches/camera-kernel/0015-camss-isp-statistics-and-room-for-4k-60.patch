@@ -1,0 +1,318 @@
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sun, 27 Dec 2026 01:45:00 +0000
+Subject: [PATCH] media: qcom: camss: statistics of the ISP, and what it needs for 4096x2304 at 60 fps
+
+Goes on top of patches/isp/camss-pix.patch.
+
+Statistics: when the buffer of the PIX line has 0x1e000 bytes to spare behind
+the picture (at the next multiple of 4096), the ISP puts there the sums of the
+colours by cells (0x0, 24 bytes a cell), a histogram (0x12000) and the sums of
+the rows (0x16000). Userspace asks for a bigger sizeimage and switches the
+modules on in register 0x44; without the room they stay off.
+
+Voltage: vote on CX for the clock of the ISP, by the vendor's tables.
+
+Bandwidth: above 404 MHz ask for a peak of 7.3 GB/s. The memory stands still
+while it changes its frequency and the ISP has no room to wait: a trace shows
+it overflow 0.2 ms after cpufreq moved the vote of the CPU. More than the CPU
+ever asks keeps the frequency where it is. One film of about 8 had overflowed,
+then none of 50. pix_mbps= changes it.
+
+Priority: write the vendor's settings of the camera bus (CAMNOC), which are
+zero after power up. bus_priority=0 leaves them alone.
+
+Signed-off-by: Anton Palgunov <toxblh@gmail.com>
+---
+diff --git a/drivers/media/platform/qcom/camss/camss-vfe-17x.c b/drivers/media/platform/qcom/camss/camss-vfe-17x.c
+index a6605bf..5038f86 100644
+--- a/drivers/media/platform/qcom/camss/camss-vfe-17x.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe-17x.c
+@@ -13,6 +13,7 @@
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
+ #include <linux/kref.h>
++#include <linux/moduleparam.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/seq_file.h>
+ #include <linux/slab.h>
+@@ -246,6 +247,27 @@
+ #define VFE_PIX_ERR_LIMIT			20
+ #define VFE_PIX_RECYCLE				3
+ 
++/*
++ * Statistics. They go behind the picture, if the user has asked for a buffer
++ * with room for them: sizeimage of VFE_PIX_STATS_OFFSET() + VFE_PIX_STATS_SIZE.
++ * Which modules count is told by VFE_MODULE_STATS_EN of the user's registers.
++ */
++#define VFE_MODULE_STATS_EN			(0x044)
++#define VFE_PIX_STATS_AWB_NUM			(0xbcc)	/* columns - 1, rows - 1 */
++#define VFE_PIX_STATS_AWB_SAT			(0xcb0)
++#define VFE_PIX_STATS_OFFSET(stride, height)	ALIGN((stride) * (height) / 2 * 3, SZ_4K)
++#define VFE_PIX_STATS_SIZE			0x1e000
++#define VFE_PIX_STATS_ENABLES			(BIT(3) | BIT(4) | BIT(5))
++
++static const struct vfe_pix_stats {
++	u8 wm, enable, packer;
++	u32 offset, size;
++} vfe_pix_stats[] = {
++	{ 15, BIT(3), 0xa, 0x00000, 0x12000 },	/* sums of the colours by cells, 24 bytes each */
++	{ 16, BIT(4), 0xa, 0x12000, 0x04000 },	/* histogram */
++	{ 17, BIT(5), 0x5, 0x16000, 0x08000 },	/* sums of the rows, 2 bytes each */
++};
++
+ /* registers of the modules, which may be written through debugfs */
+ #define VFE_PIX_REGS_START			(0x4b0)
+ #define VFE_PIX_REGS_END			(0x1000)
+@@ -437,6 +459,8 @@ struct vfe_pix_dmi {
+ };
+ 
+ struct vfe_pix {
++	void __iomem *camnoc;	/* the bus of the camera, shared with CPAS */
++
+ 	/* Stored configuration of the modules, under output_lock */
+ 	u32 regs[VFE_PIX_NUM_REGS];
+ 	DECLARE_BITMAP(regs_valid, VFE_PIX_NUM_REGS);
+@@ -444,6 +468,7 @@ struct vfe_pix {
+ 	struct vfe_pix_dmi dmi[VFE_PIX_NUM_DMI];
+ 	DECLARE_BITMAP(dmi_dirty, VFE_PIX_NUM_DMI);
+ 	bool dirty;
++	u32 stats;		/* offset in the buffer, 0: no room for them */
+ 
+ 	/* Values which are not certain, tunable through debugfs */
+ 	u32 camif_cmd;
+@@ -538,7 +563,8 @@ static void vfe_pix_apply(struct vfe_device *vfe)
+ 	bitmap_zero(pix->dmi_dirty, VFE_PIX_NUM_DMI);
+ 
+ 	for_each_set_bit(i, pix->regs_dirty, VFE_PIX_NUM_REGS)
+-		writel_relaxed(pix->regs[i], vfe->base + i * 4);
++		writel_relaxed(i == VFE_MODULE_STATS_EN / 4 && !pix->stats ? 0 : pix->regs[i],
++			       vfe->base + i * 4);
+ 	bitmap_zero(pix->regs_dirty, VFE_PIX_NUM_REGS);
+ 
+ 	pix->dirty = false;
+@@ -549,6 +575,32 @@ static void vfe_pix_set_addr(struct vfe_device *vfe, struct camss_buffer *buf)
+ {
+ 	writel_relaxed(buf->addr[0], vfe->base + VFE_BUS_WM_IMAGE_ADDR(VFE_PIX_WM_Y));
+ 	writel_relaxed(buf->addr[1], vfe->base + VFE_BUS_WM_IMAGE_ADDR(VFE_PIX_WM_C));
++
++	for (unsigned int i = 0; vfe->pix->stats && i < ARRAY_SIZE(vfe_pix_stats); i++)
++		writel_relaxed(buf->addr[0] + vfe->pix->stats + vfe_pix_stats[i].offset,
++			       vfe->base + VFE_BUS_WM_IMAGE_ADDR(vfe_pix_stats[i].wm));
++}
++
++/* The modules give the size themselves, vfe_pix_check_regs() holds it down */
++static void vfe_pix_stats_start(struct vfe_device *vfe)
++{
++	for (unsigned int i = 0; vfe->pix->stats && i < ARRAY_SIZE(vfe_pix_stats); i++) {
++		const struct vfe_pix_stats *s = &vfe_pix_stats[i];
++
++		writel_relaxed(0xf, vfe->base + VFE_BUS_WM_BURST_LIMIT(s->wm));
++		writel_relaxed(0, vfe->base + VFE_BUS_WM_BUFFER_WIDTH_CFG(s->wm));
++		writel_relaxed(0, vfe->base + VFE_BUS_WM_BUFFER_HEIGHT_CFG(s->wm));
++		writel_relaxed(s->packer, vfe->base + VFE_BUS_WM_PACKER_CFG(s->wm));
++		writel_relaxed(s->size, vfe->base + VFE_BUS_WM_STRIDE(s->wm));
++		writel_relaxed(s->size, vfe->base + VFE_BUS_WM_FRAME_INC(s->wm));
++		writel_relaxed(0, vfe->base + VFE_BUS_WM_IMAGE_ADDR_OFFSET(s->wm));
++		writel_relaxed(0, vfe->base + VFE_BUS_WM_FRAMEDROP_PERIOD(s->wm));
++		writel_relaxed(1, vfe->base + VFE_BUS_WM_FRAMEDROP_PATTERN(s->wm));
++		writel_relaxed(0, vfe->base + VFE_BUS_WM_IRQ_SUBSAMPLE_PERIOD(s->wm));
++		writel_relaxed(1, vfe->base + VFE_BUS_WM_IRQ_SUBSAMPLE_PATTERN(s->wm));
++		writel_relaxed(1 << WM_CFG_EN | 1 << WM_CFG_MODE,
++			       vfe->base + VFE_BUS_WM_CFG(s->wm));
++	}
+ }
+ 
+ /* Program the buffer of the next frame, the caller does the register update */
+@@ -594,6 +646,8 @@ static void vfe_pix_hw_off(struct vfe_device *vfe)
+ 
+ 	vfe_wm_stop(vfe, VFE_PIX_WM_Y);
+ 	vfe_wm_stop(vfe, VFE_PIX_WM_C);
++	for (unsigned int i = 0; i < ARRAY_SIZE(vfe_pix_stats); i++)
++		vfe_wm_stop(vfe, vfe_pix_stats[i].wm);
+ 	writel_relaxed(0, vfe->base + VFE_CAMIF_CFG);
+ 	for (reg = VFE_MODULE_LENS_EN; reg <= VFE_MODULE_ZOOM_EN; reg += 4)
+ 		writel_relaxed(0, vfe->base + reg);
+@@ -890,6 +944,9 @@ static int vfe_pix_enable(struct vfe_line *line)
+ 	output->sequence = 0;
+ 	output->wait_reg_update = 0;
+ 	memset(&pix->cnt, 0, sizeof(pix->cnt));
++	pix->stats = VFE_PIX_STATS_OFFSET(stride, fmt->height);
++	if (fmt->plane_fmt[0].sizeimage < pix->stats + VFE_PIX_STATS_SIZE)
++		pix->stats = 0;
+ 	pix->err_score = 0;
+ 	pix->stopping = false;
+ 	pix->dead = false;
+@@ -927,6 +984,7 @@ static int vfe_pix_enable(struct vfe_line *line)
+ 			 pix->packer_y);
+ 	vfe_pix_wm_start(vfe, VFE_PIX_WM_C, fmt->width, fmt->height / 2, stride,
+ 			 pix->packer_c);
++	vfe_pix_stats_start(vfe);
+ 	vfe_pix_set_addr(vfe, output->buf[0]);
+ 
+ 	writel_relaxed(pix->camif_cfg, vfe->base + VFE_CAMIF_CFG);
+@@ -1079,6 +1137,20 @@ static int vfe_pix_check_regs(struct vfe_device *vfe, const u32 *buf, size_t len
+ 		return -EINVAL;
+ 
+ 	for (i = 0; i < len / sizeof(u32); i += 2) {
++		u32 val = buf[i + 1], cells = ((val & 0xff) + 1) * ((val >> 16 & 0x7f) + 1);
++
++		/* the write masters of the statistics know no end of the buffer */
++		if (buf[i] == VFE_MODULE_STATS_EN && val & ~VFE_PIX_STATS_ENABLES) {
++			dev_err_ratelimited(vfe->camss->dev, "ISP: statistics 0x%x have no writer\n", val);
++			return -EINVAL;
++		}
++		if (buf[i] == VFE_PIX_STATS_AWB_NUM && cells * 24 > 0x12000) {
++			dev_err_ratelimited(vfe->camss->dev, "ISP: too many cells: 0x%x\n", val);
++			return -EINVAL;
++		}
++		/* cells of twice the size */
++		if (buf[i] == VFE_PIX_STATS_AWB_SAT && val & BIT(0))
++			return -EINVAL;
+ 		if (buf[i] == ~0u || vfe_pix_reg_allowed(buf[i]))
+ 			continue;
+ 
+@@ -1376,6 +1448,36 @@ static void vfe_debugfs_init(struct vfe_device *vfe, struct dentry *root)
+ 	debugfs_create_u32("clk_min", 0600, dir, &vfe->pix_clk_min);
+ }
+ 
++static bool bus_priority = true;
++module_param(bus_priority, bool, 0644);
++MODULE_PARM_DESC(bus_priority, "Let the ISP go first on the bus of the camera (default: yes)");
++
++/*
++ * Priorities of the write ports of IFE0 and IFE1 in CAMNOC, the values of
++ * the vendor's cpastop_v170_110.h. After power up all of them are zero. With
++ * four threads copying memory the ISP lost 14 frames of 600 on average at
++ * 4096x2304 60 fps, with these 8 (8 runs each). They are lost with the power
++ * of the camera, so every stream writes them.
++ */
++static void vfe_camnoc_priority(struct vfe_device *vfe)
++{
++	static const struct { u16 off; u32 val; } qos[] = {
++		{ 0x30, 0x66666543 },	/* priority by urgency, low half */
++		{ 0x34, 0x66666666 },	/* high half */
++		{ 0x38, 0x30 },		/* urgency of reads, bits 6:4 */
++		{ 0x40, 0xffffff00 },	/* danger */
++		{ 0x48, 0x1 },		/* safe */
++	};
++	void __iomem *port;
++
++	if (!vfe->pix || !vfe->pix->camnoc || !READ_ONCE(bus_priority))
++		return;
++
++	port = vfe->pix->camnoc + (vfe->id ? 0x800 : 0x400);
++	for (unsigned int i = 0; i < ARRAY_SIZE(qos); i++)
++		writel_relaxed(qos[i].val, port + qos[i].off);
++}
++
+ static void vfe_pix_init(struct device *dev, struct vfe_device *vfe)
+ {
+ 	struct vfe_pix *pix;
+@@ -1387,6 +1489,9 @@ static void vfe_pix_init(struct device *dev, struct vfe_device *vfe)
+ 	if (!pix)
+ 		return;
+ 
++	/* ponytail: the address belongs into the device tree, with a binding */
++	pix->camnoc = devm_ioremap(dev, 0xac42000, 0x1000);
++
+ 	init_completion(&pix->idle);
+ 	pix->camif_cmd = CMD_CLEAR_CAMIF_STATUS;
+ 	pix->camif_cfg = CFG_VFE_OUTPUT_EN | CFG_BUS_OUTPUT_EN | CFG_RAW_CROP_EN;
+@@ -1490,6 +1595,8 @@ static int vfe_enable(struct vfe_line *line)
+ 	struct vfe_device *vfe = to_vfe(line);
+ 	int ret;
+ 
++	vfe_camnoc_priority(vfe);
++
+ 	if (vfe_is_pix_line(vfe, line->id))
+ 		return vfe_pix_enable(line);
+ 
+diff --git a/drivers/media/platform/qcom/camss/camss-vfe.c b/drivers/media/platform/qcom/camss/camss-vfe.c
+index b5b4a82..c07129e 100644
+--- a/drivers/media/platform/qcom/camss/camss-vfe.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe.c
+@@ -9,6 +9,7 @@
+  */
+ #include <linux/clk.h>
+ #include <linux/completion.h>
++#include <linux/interconnect.h>
+ #include <linux/interrupt.h>
+ #include <linux/iommu.h>
+ #include <linux/mutex.h>
+@@ -18,6 +19,7 @@
+ #include <linux/pm_runtime.h>
+ #include <linux/spinlock_types.h>
+ #include <linux/spinlock.h>
++#include <dt-bindings/power/qcom,rpmhpd.h>
+ #include <media/media-entity.h>
+ #include <media/v4l2-device.h>
+ #include <media/v4l2-subdev.h>
+@@ -1006,6 +1008,43 @@ static u32 vfe_pix_line_rate(struct vfe_device *vfe, struct camss_clock *clock,
+ 	return min_t(u64, pixel_clock, clock->freq[clock->nfreqs - 1] / 10 * 9);
+ }
+ 
++/*
++ * The voltage the ISP of the SDM845 needs for its clock, by the vendor's
++ * tables. It gets to CX when the clock controller stands in that domain.
++ */
++static int vfe_vote_level(struct vfe_device *vfe, unsigned long rate)
++{
++	if (!vfe->pix || !vfe->genpd)
++		return 0;
++
++	return dev_pm_genpd_set_performance_state(vfe->genpd,
++			rate <= 404000000 ? RPMH_REGULATOR_LEVEL_SVS :
++			rate <= 480000000 ? RPMH_REGULATOR_LEVEL_SVS_L1 :
++					    RPMH_REGULATOR_LEVEL_TURBO);
++}
++
++static uint pix_mbps;
++module_param(pix_mbps, uint, 0644);
++MODULE_PARM_DESC(pix_mbps, "Peak bandwidth asked of the memory while the ISP runs above 404 MHz, MB/s (default 7300: the memory keeps its highest frequency)");
++
++/*
++ * The memory stands still while it changes its frequency, and above 404 MHz
++ * the ISP of the SDM845 has no room to wait: a trace shows it overflow 0.2 ms
++ * after cpufreq moved the vote of the CPU. More than the 7.2 GB/s the CPU ever
++ * asks keeps the frequency where it is. Suspend and resume put the old vote back.
++ */
++static void vfe_vote_bandwidth(struct vfe_device *vfe, unsigned long rate)
++{
++	struct camss *camss = vfe->camss;
++	u32 peak = (READ_ONCE(pix_mbps) ?: 7300) * 1000;
++
++	if (!vfe->pix || rate <= 404000000 || camss->res->icc_path_num < 2)
++		return;
++
++	if (icc_set_bw(camss->icc_path[1], camss->res->icc_res[1].icc_bw_tbl.avg, peak))
++		dev_warn(camss->dev, "no more bandwidth for the ISP\n");
++}
++
+ /*
+  * vfe_set_clock_rates - Calculate and set clock rates on VFE module
+  * @vfe: VFE device
+@@ -1032,6 +1071,7 @@ static int vfe_set_clock_rates(struct vfe_device *vfe)
+ 		if (vfe_match_clock_names(vfe, clock) && vfe_check_clock_levels(clock)) {
+ 			u64 min_rate = 0;
+ 			long rate;
++			bool up;
+ 
+ 			for (j = VFE_LINE_RDI0; j < vfe->res->line_num; j++) {
+ 				u32 tmp;
+@@ -1077,7 +1117,15 @@ static int vfe_set_clock_rates(struct vfe_device *vfe)
+ 				return -EINVAL;
+ 			}
+ 
+-			ret = clk_set_rate(clock->clk, rate);
++			/* up: the voltage first, down: the clock */
++			up = rate > clk_get_rate(clock->clk);
++			ret = up && !strncmp(clock->name, "vfe", 3) ?
++				vfe_vote_level(vfe, rate) : 0;
++			ret = ret ?: clk_set_rate(clock->clk, rate);
++			if (!ret && !up && !strncmp(clock->name, "vfe", 3))
++				ret = vfe_vote_level(vfe, rate);
++			if (!ret && !strncmp(clock->name, "vfe", 3))
++				vfe_vote_bandwidth(vfe, rate);
+ 			if (ret < 0) {
+ 				dev_err(dev, "clk set rate failed: %d\n", ret);
+ 				return ret;

@@ -1,0 +1,222 @@
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sun, 27 Dec 2026 01:45:00 +0000
+Subject: [PATCH] media: i2c: imx519: 4096x2304 at 60 fps, writable HBLANK, right OIS state
+
+Four changes:
+
+A mode of the middle 4096x2304 pixels at 60 fps. In 4656x2616 at 60 fps a line
+lasts 6.2 us, and one ISP of the SDM845 takes one pixel per clock, 600 MHz at
+most. Here a line lasts 7 us. The first row must be a multiple of 8, or some
+rows of every 8 have a wrong exposure.
+
+HBLANK can be made longer than the mode has it, for the same reason: at 30 fps
+there is time to spare in 4656x2616.
+
+The state of the stabiliser is read byte by byte. In a longer reading the chip
+gives the first byte twice and moves the others up, so the numbers were wrong.
+
+With pdaf_photo=1 the 16 MP mode gives phase statistics and not the phase
+pixels. Off, not tried with a photo yet.
+
+Signed-off-by: Anton Palgunov <toxblh@gmail.com>
+---
+diff --git a/drivers/media/i2c/imx519.c b/drivers/media/i2c/imx519.c
+index 3644ec1..61a9ec6 100644
+--- a/drivers/media/i2c/imx519.c
++++ b/drivers/media/i2c/imx519.c
+@@ -208,12 +208,17 @@ enum pad_types {
+  * Areas of the statistics: 0 is a grid of up to 16x12, 2 is windows. The grid
+  * is given by its corner and the size of a cell, in pixels of the output.
+  */
++#define IMX519_REG_LINE_LENGTH		CCI_REG16(0x0342)
+ #define IMX519_REG_PD_AREAS		CCI_REG8(0x38a3)
+ #define IMX519_REG_PD_X			CCI_REG16(0x38a4)
+ #define IMX519_REG_PD_Y			CCI_REG16(0x38a6)
+ #define IMX519_REG_PD_WIDTH		CCI_REG16(0x38a8)
+ #define IMX519_REG_PD_HEIGHT		CCI_REG16(0x38aa)
+ 
++static bool pdaf_photo;
++module_param(pdaf_photo, bool, 0644);
++MODULE_PARM_DESC(pdaf_photo, "phase statistics in the 16 MP mode too, instead of the phase pixels themselves (default: off)");
++
+ static bool pdaf_grid = true;
+ module_param(pdaf_grid, bool, 0644);
+ MODULE_PARM_DESC(pdaf_grid, "phase statistics over a 16x12 grid, not the vendor's window (default: on)");
+@@ -243,6 +248,7 @@ struct imx519_mode {
+ 	struct v4l2_fract timeperframe_min;
+ 	struct v4l2_fract timeperframe_default;
+ 	struct imx519_reg_list reg_list;
++	struct imx519_reg_list more;	/* what differs from reg_list */
+ 	u8 pdaf_dt;			/* 0: no phase detection data */
+ };
+ 
+@@ -827,6 +833,33 @@ static const struct cci_reg_sequence mode_4656x2616_60_regs[] = {
+ 	{ CCI_REG8(0x3f7d), 0x00 },
+ };
+ 
++/*
++ * The middle 4096x2304 of it. The lines are fewer and so can be longer: 7 us
++ * rather than 6.2, which one ISP of the SDM845 just manages at 600 MHz.
++ */
++static const struct cci_reg_sequence mode_4096x2304_60_regs[] = {
++	{ CCI_REG16(0x0342), 7232 },
++	{ CCI_REG16(0x0340), 2378 },
++	{ CCI_REG16(0x0346), 592 },	/* rows come in groups of 8: from 588 every group had two or three lit wrong */
++	{ CCI_REG16(0x034a), 592 + 2304 - 1 },
++	{ CCI_REG16(0x0408), 280 },
++	{ CCI_REG16(0x040c), 4096 },
++	{ CCI_REG16(0x040e), 2304 },
++	{ CCI_REG16(0x034c), 4096 },
++	{ CCI_REG16(0x034e), 2304 },
++};
++
++/* The sensor counts the phase itself: from the mode above, for 4656x3496 */
++static const struct cci_reg_sequence pdaf_stats_regs[] = {
++	{ CCI_REG8(0x3e20), 0x01 },
++	{ CCI_REG8(0x3e37), 0x01 },
++	{ CCI_REG8(0x3e3b), 0x00 },
++	{ CCI_REG8(0x3f78), 0x01 },
++	{ CCI_REG8(0x3f79), 0x54 },
++	{ CCI_REG8(0x3c06), 0x00 },
++	{ CCI_REG8(0x3c07), 0x80 },
++};
++
+ /* 2328x1746 at 60 fps, 2x2 binned; vendor (CamX) table */
+ static const struct cci_reg_sequence mode_2328x1746_60_regs[] = {
+ 	{ CCI_REG8(0x0111), 0x03 },
+@@ -1163,6 +1196,31 @@ static const struct imx519_mode imx519_modes_cphy[] = {
+ 		},
+ 		.pdaf_dt = IMX519_DT_PD_STATS,
+ 	},
++	{
++		/* 60 fps, the middle of the above, slow enough for the ISP */
++		.width = 4096,
++		.height = 2304,
++		.line_length_pix = 7232,
++		.pixel_rate = 1032000000LL,
++		.link_freq_index = 2,
++		.crop = {
++			.left = IMX519_PIXEL_ARRAY_LEFT + 280,
++			.top = IMX519_PIXEL_ARRAY_TOP + 592,
++			.width = 4096,
++			.height = 2304,
++		},
++		.timeperframe_min = { .numerator = 100, .denominator = 6000 },
++		.timeperframe_default = { .numerator = 100, .denominator = 6000 },
++		.reg_list = {
++			.num_of_regs = ARRAY_SIZE(mode_4656x2616_60_regs),
++			.regs = mode_4656x2616_60_regs,
++		},
++		.more = {
++			.num_of_regs = ARRAY_SIZE(mode_4096x2304_60_regs),
++			.regs = mode_4096x2304_60_regs,
++		},
++		.pdaf_dt = IMX519_DT_PD_STATS,
++	},
+ 	{
+ 		/* 60 fps, 2x2 binned */
+ 		.width = 2328,
+@@ -1604,12 +1662,17 @@ static int imx519_get_volatile_ctrl(struct v4l2_ctrl *ctrl)
+ 	if (!imx519->ois_ready)
+ 		return 0;
+ 
++	/*
++	 * One byte at a time: in a longer reading of these addresses the chip
++	 * gives the first byte twice and moves the others up.
++	 */
+ 	start = ktime_get();
+-	ret = bu24218_read(imx519, BU24218_ADDR, BU24218_GYRO, gyro,
+-			   sizeof(gyro));
+-	if (!ret)
+-		ret = bu24218_read(imx519, BU24218_ADDR, BU24218_LENS, lens,
+-				   sizeof(lens));
++	for (i = 0, ret = 0; !ret && i < sizeof(gyro); i++)
++		ret = bu24218_read(imx519, BU24218_ADDR, BU24218_GYRO + i,
++				   gyro + i, 1);
++	for (i = 0; !ret && i < sizeof(lens); i++)
++		ret = bu24218_read(imx519, BU24218_ADDR, BU24218_LENS + i,
++				   lens + i, 1);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -1809,6 +1872,9 @@ static int imx519_set_ctrl(struct v4l2_ctrl *ctrl)
+ 					    imx519->ois_mode->val);
+ 		break;
+ 	case V4L2_CID_HBLANK:
++		cci_write(imx519->regmap, IMX519_REG_LINE_LENGTH,
++			  imx519->mode->width + ctrl->val, &ret);
++		break;
+ 	case V4L2_CID_LINK_FREQ:
+ 	case V4L2_CID_PIXEL_RATE:
+ 		ret = 0;
+@@ -2013,12 +2079,13 @@ static void imx519_set_framing_limits(struct imx519 *imx519)
+ 	__v4l2_ctrl_s_ctrl(imx519->vblank, frm_length_default - mode->height);
+ 
+ 	/*
+-	 * Currently PPL is fixed to the mode specified value, so hblank
+-	 * depends on mode->width only, and is not changeable in any
+-	 * way other than changing the mode.
++	 * A line can be longer than the mode has it: the ISP takes one pixel
++	 * per clock and may need the time.
+ 	 */
+ 	hblank = mode->line_length_pix - mode->width;
+-	__v4l2_ctrl_modify_range(imx519->hblank, hblank, hblank, 1, hblank);
++	__v4l2_ctrl_modify_range(imx519->hblank, hblank,
++				 hblank + mode->line_length_pix, 16, hblank);
++	__v4l2_ctrl_s_ctrl(imx519->hblank, hblank);
+ 
+ 	__v4l2_ctrl_s_ctrl(imx519->link_freq, mode->link_freq_index);
+ 	__v4l2_ctrl_s_ctrl_int64(imx519->pixel_rate,
+@@ -2073,6 +2140,12 @@ static int imx519_set_pad_format(struct v4l2_subdev *sd,
+ 	return 0;
+ }
+ 
++static u8 imx519_pdaf_dt(const struct imx519 *imx519)
++{
++	return imx519->mode->pdaf_dt == IMX519_DT_PD_PIXELS && pdaf_photo ?
++		IMX519_DT_PD_STATS : imx519->mode->pdaf_dt;
++}
++
+ static int imx519_get_frame_desc(struct v4l2_subdev *sd, unsigned int pad,
+ 				 struct v4l2_mbus_frame_desc *fd)
+ {
+@@ -2091,7 +2164,7 @@ static int imx519_get_frame_desc(struct v4l2_subdev *sd, unsigned int pad,
+ 	fd->num_entries = 2;
+ 	if (imx519->mode->pdaf_dt) {
+ 		fd->entry[2].pixelcode = MEDIA_BUS_FMT_META_10;
+-		fd->entry[2].bus.csi2.dt = imx519->mode->pdaf_dt;
++		fd->entry[2].bus.csi2.dt = imx519_pdaf_dt(imx519);
+ 		fd->num_entries = 3;
+ 	}
+ 
+@@ -2187,7 +2260,18 @@ static int imx519_start_streaming(struct imx519 *imx519)
+ 		dev_err(&client->dev, "%s failed to set mode\n", __func__);
+ 		return ret;
+ 	}
+-	if (imx519->mode->pdaf_dt == IMX519_DT_PD_STATS && pdaf_grid) {
++	reg_list = &imx519->mode->more;
++	if (reg_list->num_of_regs)
++		ret = cci_multi_reg_write(imx519->regmap, reg_list->regs,
++					  reg_list->num_of_regs, NULL);
++	if (!ret && imx519_pdaf_dt(imx519) != imx519->mode->pdaf_dt)
++		ret = cci_multi_reg_write(imx519->regmap, pdaf_stats_regs,
++					  ARRAY_SIZE(pdaf_stats_regs), NULL);
++	if (ret) {
++		dev_err(&client->dev, "%s failed to change the mode\n", __func__);
++		return ret;
++	}
++	if (imx519_pdaf_dt(imx519) == IMX519_DT_PD_STATS && pdaf_grid) {
+ 		/* 16x12 cells over the whole frame; the vendor's give 4x3 */
+ 		unsigned int w = round_down(imx519->mode->width / 16, 8);
+ 		unsigned int h = round_down(imx519->mode->height / 12, 8);
+@@ -2493,10 +2577,6 @@ static int imx519_init_controls(struct imx519 *imx519)
+ 	imx519->hblank = v4l2_ctrl_new_std(ctrl_hdlr, &imx519_ctrl_ops,
+ 					   V4L2_CID_HBLANK, 0, 0xffff, 1, 0);
+ 
+-	/* HBLANK is read-only for now, but does change with mode. */
+-	if (imx519->hblank)
+-		imx519->hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+-
+ 	if (imx519->vois) {
+ 		imx519->ois = v4l2_ctrl_new_std(ctrl_hdlr, &imx519_ctrl_ops,
+ 						V4L2_CID_IMAGE_STABILIZATION,

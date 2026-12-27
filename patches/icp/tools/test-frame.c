@@ -13,7 +13,7 @@
 #include "../icp-ipe.h"
 
 static const struct ipe_layout L = {
-	.frame = 0x7a00000, .array = 0x7a10000, .recipe = 0x7a40000,
+	.cores = 2, .frame = 0x7a00000, .array = 0x7a10000, .recipe = 0x7a40000,
 	.scratch = 0x7b00000, .scratch_size = 0x10000, .cdm = 0x7c00000, .cdm_size = IPE_CDM_MAX
 };
 

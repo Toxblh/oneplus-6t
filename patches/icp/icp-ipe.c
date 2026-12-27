@@ -40,9 +40,15 @@
 static bool fw_in_ram = true;
 module_param(fw_in_ram, bool, 0644);
 MODULE_PARM_DESC(fw_in_ram, "Firmware in ordinary memory (default) or in the reserved area at 0x8bf00000");
-static uint ipe_mhz = 404;
+static uint ipe_mhz;
 module_param(ipe_mhz, uint, 0644);
-MODULE_PARM_DESC(ipe_mhz, "IPE clock: 404, 480, 538 or 600");
+MODULE_PARM_DESC(ipe_mhz, "IPE clock: 404, 480, 538 or 600 (default: 404, 600 for 4K)");
+static uint mem_mbps;
+module_param(mem_mbps, uint, 0644);
+MODULE_PARM_DESC(mem_mbps, "Bandwidth asked of the memory and of the bus of the camera, MB/s (default: by the size of the picture)");
+static uint ipe_cores = 2;
+module_param(ipe_cores, uint, 0644);
+MODULE_PARM_DESC(ipe_cores, "IPEs that share the work on a frame: 1 or 2 (default)");
 static uint fw_debug = 0x18;
 module_param(fw_debug, uint, 0644);
 MODULE_PARM_DESC(fw_debug, "Firmware messages to log: 1 low, 2 medium, 4 high, 8 error, 0x10 fatal, 0x20 perf");
@@ -174,8 +180,8 @@ struct icp {
 	void __iomem *csr, *cpas, *ipe[2];
 	struct clk_bulk_data clk[ARRAY_SIZE(icp_clocks)];
 	struct dev_pm_domain_list *domains, *cores;
-	unsigned int cores_on;
-	struct icc_path *path_mem, *path_cfg;
+	unsigned int cores_on, pixels;	/* pixels: of a frame, for the clock and the bus */
+	struct icc_path *path_mem, *path_noc, *path_cfg;
 	int irq;
 	struct iommu_domain *iommu;
 	struct icp_mem fw, shared, heap, qdss;
@@ -325,6 +331,7 @@ static void icp_power_off(struct icp *icp)
 		pm_runtime_put_sync(icp->cores->pd_devs[--icp->cores_on]);
 	clk_bulk_disable_unprepare(CLK_CORES, icp->clk);
 	icc_set_bw(icp->path_mem, 0, 0);
+	icc_set_bw(icp->path_noc, 0, 0);
 	icc_set_bw(icp->path_cfg, 0, 0);
 	dev_pm_genpd_set_performance_state(icp->domains->pd_devs[1], 0);
 	pm_runtime_put_sync(icp->dev);
@@ -332,13 +339,17 @@ static void icp_power_off(struct icp *icp)
 
 static int icp_power_on(struct icp *icp)
 {
+	/* 1080p60 with one reference takes 0.75 GB/s, 4K60 twice that and is late by a third at 1.5 */
+	const bool big = icp->pixels > 2304 * 1728;
+	const uint mhz = READ_ONCE(ipe_mhz) ?: big ? 600 : 404;
+	const uint mbps = READ_ONCE(mem_mbps) ?: big ? 4000 : 1500;
 	struct { u16 clk; ulong rate; } rates[] = {
 		{ CLK_FAST_AHB, 200000000 }, { CLK_ICP, 400000000 }, { CLK_BPS, 404000000 },
-		{ CLK_IPE0, ipe_mhz * 1000000UL }, { CLK_IPE1, ipe_mhz * 1000000UL },
+		{ CLK_IPE0, mhz * 1000000UL }, { CLK_IPE1, mhz * 1000000UL },
 	};
-	unsigned int i, level = ipe_mhz <= 404 ? RPMH_REGULATOR_LEVEL_SVS :
-				ipe_mhz <= 480 ? RPMH_REGULATOR_LEVEL_SVS_L1 :
-				ipe_mhz <= 538 ? RPMH_REGULATOR_LEVEL_NOM : RPMH_REGULATOR_LEVEL_TURBO;
+	unsigned int i, level = mhz <= 404 ? RPMH_REGULATOR_LEVEL_SVS :
+				mhz <= 480 ? RPMH_REGULATOR_LEVEL_SVS_L1 :
+				mhz <= 538 ? RPMH_REGULATOR_LEVEL_NOM : RPMH_REGULATOR_LEVEL_TURBO;
 	int ret;
 
 	icp->cores_on = 0;
@@ -347,10 +358,9 @@ static int icp_power_on(struct icp *icp)
 		return ret;
 	ret = dev_pm_genpd_set_performance_state(icp->domains->pd_devs[1], level);
 	ret = ret ?: icc_set_bw(icp->path_cfg, 0, MBps_to_icc(80));
-	/*
-	 * ponytail: a fixed vote. 1080p60 with one reference is about 0.75 GB/s; 4K needs a formula.
-	 */
-	ret = ret ?: icc_set_bw(icp->path_mem, MBps_to_icc(1500), MBps_to_icc(3000));
+	ret = ret ?: icc_set_bw(icp->path_mem, MBps_to_icc(mbps), MBps_to_icc(2 * mbps));
+	/* the bus inside the camera has a clock of its own, set by this vote alone */
+	ret = ret ?: icc_set_bw(icp->path_noc, MBps_to_icc(mbps), MBps_to_icc(2 * mbps));
 	/* shared with the camera: never slow it down */
 	if (!ret && clk_get_rate(icp->clk[CLK_SLOW_AHB].clk) < 80000000)
 		ret = clk_set_rate(icp->clk[CLK_SLOW_AHB].clk, 80000000);
@@ -777,6 +787,7 @@ static int icp_stream_on(struct icp_ctx *ctx)
 		ret = icp_refs_alloc(ctx);
 		if (ret)
 			return ret;
+		icp->pixels = ctx->fmt[0].width * ctx->fmt[0].height;
 		ret = icp_start(icp);
 		if (ret)
 			goto refs;
@@ -846,7 +857,8 @@ static void icp_watchdog(struct work_struct *work)
 
 static void icp_device_run(void *priv)
 {
-	static const struct ipe_layout l = {
+	const struct ipe_layout l = {
+		.cores = clamp(READ_ONCE(ipe_cores), 1, 2),
 		.frame = IOVA_SHARED + SH_FRAME, .recipe = IOVA_SHARED + SH_RECIPE,
 		.array = IOVA_SHARED + SH_ARRAY,
 		.scratch = IOVA_SHARED + SH_SCRATCH, .scratch_size = SCRATCH_SIZE,
@@ -1316,7 +1328,10 @@ static int icp_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	icp->path_mem = devm_of_icc_get(dev, "mem");
+	icp->path_noc = devm_of_icc_get(dev, "camnoc");
 	icp->path_cfg = devm_of_icc_get(dev, "cfg");
+	if (IS_ERR(icp->path_noc))
+		return dev_err_probe(dev, PTR_ERR(icp->path_noc), "interconnect of the camera\n");
 	if (IS_ERR(icp->path_mem) || IS_ERR(icp->path_cfg))
 		return dev_err_probe(dev, IS_ERR(icp->path_mem) ? PTR_ERR(icp->path_mem) :
 				     PTR_ERR(icp->path_cfg), "interconnect\n");
