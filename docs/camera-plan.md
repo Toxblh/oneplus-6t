@@ -50,7 +50,7 @@ ISP это блок, который превращает сырые отсчёт
 | Что | Состояние | Польза нам |
 |---|---|---|
 | CAMSS для SDM845 | Готовы CSIPHY, CSID и RDI. PIX «не поддержан», BPS и IPE «за рамками», одна из причин юридическая [П: [письмо 2021](https://lwn.net/Articles/849150/)]. Сейчас список форматов PIX для 845 это копия RDI с пометкой `TODO: Replace with pix formats` [П: [camss-vfe.c](https://github.com/torvalds/linux/blob/master/drivers/media/platform/qcom/camss/camss-vfe.c)] | PIX в основном ядре для нас пуст |
-| C-PHY для SDM845 | v9, июнь 2026, проверено на OnePlus 6/6T с IMX519, помечено как незаконченное [П: [письмо](https://lkml.indiana.edu/2606.2/02435.html)] | Следить: это наша камера |
+| C-PHY для SDM845 | v9, июль 2026, проверено на OnePlus 6/6T с IMX519, помечено как незаконченное [П: [письмо](https://lkml.indiana.edu/2606.2/02435.html)] | Следить: это наша камера |
 | Автономный ISP «OPE» | v5, июль 2026, только Agatti (QCM2290), около 67 к/с в 4K RGGB→NV12 [П: [v5](https://lkml.iu.edu/2607.3/00915.html)]. Слияния не нашёл [В] | Другой блок, на SDM845 не переносится; образец интерфейса |
 | ICP + BPS/IPE | RFC от июля 2026 для x1e80100: прошивка грузится, сеанс закрывается с ошибкой [П: [LWN](https://lwn.net/Articles/1081331/)] | Ближайший родственник нашего блока. Автор называет там временной фильтр, стабилизацию, местный тон |
 | Драйверы Qualcomm | В ядре LineageOS для sdm845 есть `cam_isp`, `cam_icp`, `cam_req_mgr`, `cam_ois` [П: [каталог](https://github.com/LineageOS/android_kernel_oneplus_sdm845/tree/lineage-20/drivers/media/platform/msm/camera)]; для новых SoC [camera-driver](https://github.com/qualcomm-linux/camera-driver), GPL-2.0 [П] | Справочник по адресам и пакетам. Сами настройки собирает закрытое пространство пользователя |
