@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * SDM845 camera second stage: the ICP processor (Cortex-A5) and the IPE it drives, as a V4L2
- * memory-to-memory device (NV12 in, NV12 out).
+ * memory-to-memory device (NV12 or P010 in and out).
  *
  * The firmware does the hardware work: it splits a frame into stripes and feeds the IPE. The host
  * loads the ELF, talks to it over HFI queues and hands over addresses. What to do with the frame
@@ -212,6 +212,7 @@ struct icp {
 struct icp_fmt {
 	u32 width, height, stride;
 	u32 colorspace, xfer, ycbcr, quant;
+	bool ten;			/* P010, not NV12 */
 };
 
 struct icp_ctx {
@@ -731,7 +732,8 @@ static int icp_apply_formats(struct icp_ctx *ctx, void *recipe)
 		struct ipe_image *im = ipe_port(recipe, i ? IPE_PORT_OUT : IPE_PORT_IN);
 		struct icp_fmt *f = &ctx->fmt[i];
 
-		if (im->width > f->width || im->height > f->height)
+		if (im->width > f->width || im->height > f->height ||
+		    f->ten != (im->format == IPE_FMT_LINEAR_P010))
 			return -EINVAL;
 		im->plane[0].stride = im->plane[1].stride = f->stride;
 		im->plane[0].height = f->height;
@@ -1027,9 +1029,9 @@ static int icp_querycap(struct file *file, void *priv, struct v4l2_capability *c
 
 static int icp_enum_fmt(struct file *file, void *priv, struct v4l2_fmtdesc *f)
 {
-	if (f->index)
+	if (f->index > 1)
 		return -EINVAL;
-	f->pixelformat = V4L2_PIX_FMT_NV12;
+	f->pixelformat = f->index ? V4L2_PIX_FMT_P010 : V4L2_PIX_FMT_NV12;
 	return 0;
 }
 
@@ -1037,7 +1039,7 @@ static void icp_fill_fmt(const struct icp_fmt *s, struct v4l2_pix_format *p)
 {
 	p->width = s->width;
 	p->height = s->height;
-	p->pixelformat = V4L2_PIX_FMT_NV12;
+	p->pixelformat = s->ten ? V4L2_PIX_FMT_P010 : V4L2_PIX_FMT_NV12;
 	p->field = V4L2_FIELD_NONE;
 	p->bytesperline = s->stride;
 	p->sizeimage = s->stride * s->height * 3 / 2;
@@ -1061,10 +1063,11 @@ static int icp_try_fmt(struct file *file, void *priv, struct v4l2_format *f)
 		.height = clamp(p->height, 64, 3456) & ~1,
 		.colorspace = p->colorspace, .xfer = p->xfer_func,
 		.ycbcr = p->ycbcr_enc, .quant = p->quantization,
+		.ten = p->pixelformat == V4L2_PIX_FMT_P010,
 	};
 
 	/* a longer line is fine, buffers come from the camera or the encoder */
-	s.stride = ALIGN(clamp(p->bytesperline, s.width, 8192), 64);
+	s.stride = ALIGN(clamp(p->bytesperline, s.width << s.ten, 8192u << s.ten), 64);
 	icp_fill_fmt(&s, p);
 	return 0;
 }
@@ -1078,7 +1081,8 @@ static int icp_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
 		return -EBUSY;
 	icp_try_fmt(file, priv, f);
 	ctx->fmt[!V4L2_TYPE_IS_OUTPUT(f->type)] = (struct icp_fmt){
-		p->width, p->height, p->bytesperline, p->colorspace, p->xfer_func, p->ycbcr_enc, p->quantization
+		p->width, p->height, p->bytesperline, p->colorspace, p->xfer_func, p->ycbcr_enc, p->quantization,
+		p->pixelformat == V4L2_PIX_FMT_P010
 	};
 	return 0;
 }

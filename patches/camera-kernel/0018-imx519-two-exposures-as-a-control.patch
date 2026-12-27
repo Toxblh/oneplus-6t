@@ -1,0 +1,68 @@
+Subject: [PATCH] media: i2c: imx519: two exposures in one picture as a control
+
+The sensor can expose every other pixel four times shorter; so far that was a
+module parameter (hdr_ratio) for all streams. V4L2_CID_WIDE_DYNAMIC_RANGE
+turns it on for the next stream, off by default, full-size modes only. The
+HDR module of the ISP makes one picture of the two.
+
+--- a/drivers/media/i2c/imx519.c	2026-12-27 10:51:58.265128001 +0000
++++ b/drivers/media/i2c/imx519.c	2026-12-27 10:51:58.269128065 +0000
+@@ -1393,6 +1393,7 @@
+ 	struct v4l2_ctrl *dgain;
+ 	struct v4l2_ctrl *vflip;
+ 	struct v4l2_ctrl *hflip;
++	struct v4l2_ctrl *wdr;
+ 	struct v4l2_ctrl *vblank;
+ 	struct v4l2_ctrl *hblank;
+ 
+@@ -1871,6 +1872,9 @@
+ 			ret = bu24218_apply(imx519, imx519->ois->val,
+ 					    imx519->ois_mode->val);
+ 		break;
++	case V4L2_CID_WIDE_DYNAMIC_RANGE:
++		/* Taken when the stream starts */
++		break;
+ 	case V4L2_CID_HBLANK:
+ 		cci_write(imx519->regmap, IMX519_REG_LINE_LENGTH,
+ 			  imx519->mode->width + ctrl->val, &ret);
+@@ -2229,6 +2233,7 @@
+ {
+ 	struct i2c_client *client = v4l2_get_subdevdata(&imx519->sd);
+ 	const struct imx519_reg_list *reg_list;
++	unsigned int ratio;
+ 	int ret;
+ 
+ 	if (!imx519->common_regs_written) {
+@@ -2289,10 +2294,11 @@
+ 	}
+ 
+ 	/* The modes with HDR on are the ones which are not binned */
+-	if (hdr_ratio > 1 && hdr_ratio <= 16 && is_power_of_2(hdr_ratio) &&
++	ratio = imx519->wdr && imx519->wdr->val ? 4 : hdr_ratio;
++	if (ratio > 1 && ratio <= 16 && is_power_of_2(ratio) &&
+ 	    imx519->mode->width == IMX519_PIXEL_ARRAY_WIDTH) {
+ 		ret = cci_write(imx519->regmap, IMX519_REG_EXPOSURE_RATIO,
+-				hdr_ratio, NULL);
++				ratio, NULL);
+ 		if (ret)
+ 			return ret;
+ 	}
+@@ -2366,6 +2372,7 @@
+ 	/* vflip and hflip cannot change during streaming */
+ 	__v4l2_ctrl_grab(imx519->vflip, enable);
+ 	__v4l2_ctrl_grab(imx519->hflip, enable);
++	__v4l2_ctrl_grab(imx519->wdr, enable);
+ 
+ 	mutex_unlock(&imx519->mutex);
+ 
+@@ -2617,6 +2624,10 @@
+ 	if (imx519->vflip)
+ 		imx519->vflip->flags |= V4L2_CTRL_FLAG_MODIFY_LAYOUT;
+ 
++	/* Two exposures, four times apart, in one picture; full-size modes only */
++	imx519->wdr = v4l2_ctrl_new_std(ctrl_hdlr, &imx519_ctrl_ops,
++					V4L2_CID_WIDE_DYNAMIC_RANGE, 0, 1, 1, 0);
++
+ 	v4l2_ctrl_new_std_menu_items(ctrl_hdlr, &imx519_ctrl_ops,
+ 				     V4L2_CID_TEST_PATTERN,
+ 				     ARRAY_SIZE(imx519_test_pattern_menu) - 1,
