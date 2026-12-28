@@ -7,9 +7,10 @@
 #include <math.h>
 #include <sys/ioctl.h>
 enum { MW = 320, MH = 240, BW = (MW + 11) / 12, BH = MH / 8, QW = 648, QH = 484, PUSH = 7 /* the search sees 11 px each way: from 17 cm to beyond the farthest */, OW = 480, OH = 640 };
+#define STAND .18 /* of the way from far to near: place 175, half a metre */
 #define PER 2.76f	/* px a dioptre: 2.69 by the calibration, 2.76 measured */
 #define TEN(v) (((v) & 255) << 2 | (v) >> 14)
-static PppCamera *cam[2]; static DepthPair pair; static int dev; static volatile gboolean quit_; static gboolean all_, bare; static GtkWidget *view_, *text_, *top_; static GMutex out_lock; static guint8 *ready; static char said[200];
+static PppCamera *cam[2]; static DepthPair pair; static int dev; static volatile gboolean quit_; static gboolean all_, bare, seek; /* seek: each camera looks for its focus. Otherwise the lenses stand: a picture 320 px wide loses .6 px to a dioptre of blur, a moving lens shifts more */ static GtkWidget *view_, *text_, *top_; static GMutex out_lock; static guint8 *ready; static char said[200];
 static float now_ms(void) { return g_get_monotonic_time() % 1000000000 / 1e3; }
 /* where each point of the small main picture lies in the quarter-size second one, were it far away: depth.c, view() and to_second() */
 static float grid[MH][MW][2];
@@ -57,7 +58,9 @@ static gpointer work(gpointer data)
 	const int test = g_getenv("SELFTEST") ? atoi(g_getenv("SELFTEST")) : 0; GError *e = NULL; static float s0[MW * MH], s2[QW * QH], r[MW * MH]; static guint8 t8[MW * MH], r8[MW * MH], res[LRME_RES_MAX]; static struct lrme_run run; float up = 0, far_ = 0, took = 0, ms[5] = { 0 }; int l0 = -99, l2 = -99, maps = 0; guint was = 0; gboolean known = FALSE;
 	if (dev < 0) { fail("Блок LRME не загружен: после перезагрузки телефона его надо включить заново"); return NULL; }
 	for (int i = 0; i < 2 && !quit_; i++) if (!(cam[i] = ppp_camera_new(2 * i, FALSE, &e))) { g_autofree char *t = g_strdup_printf("Камера %s не открылась: %s", i ? "вторая" : "основная", e->message); fail(t); goto end; }
+	gboolean led = seek = g_getenv("SEEK") != NULL;
 	while (!quit_) {
+		if (led == seek) { led = !seek; for (int i = 0; i < 2; i++) ppp_camera_set_manual(cam[i], 0, 0, 0, 0, led ? STAND : -1); maps = 0; }
 		if (cam[0]->seq == was || cam[0]->nheld < 1 || cam[1]->nheld < 1) { g_usleep(2000); continue; }
 		const float t0 = now_ms(); double at[2]; int lens[2]; was = cam[0]->seq;
 		for (int i = 0; i < 2; i++) { PppCamera *c = cam[i]; g_mutex_lock(&c->lock); const Buf *b = &c->b[c->held[c->nheld - 1]]; if (i) shrink(c, b, s2, QW, QH, 1); else shrink(c, b, s0, MW, MH, 3); at[i] = c->last / 1e3; lens[i] = b->focus; g_mutex_unlock(&c->lock); }
@@ -71,13 +74,14 @@ static gpointer work(gpointer data)
 		guint8 *o = g_malloc(OW * OH * 3); static float bright = 100; float light[64]; for (int i = 0; i < 64; i++) light[i] = s0[(i / 8 * 28 + 20) * MW + i % 8 * 38 + 20]; qsort(light, 64, 4, by); bright += .2f * (light[58] - bright); float tint[BW * BH][3]; for (int i = 0; i < BW * BH; i++) colour((d[i] - far_) / 4.2f, tint[i]);
 		for (int y = 0; y < OH; y++) for (int x = 0; x < OW; x++) { /* the sensor lies on its side */ const int sx = y / 2, sy = MH - 1 - x / 2, i = sy / 8 * BW + sx / 12; const float g = bare ? 40 : 255 * sqrtf(MIN(s0[sy * MW + sx] / MAX(bright * 1.2f, 1), 1)); guint8 *p = o + (y * OW + x) * 3; if (all_ || ok[i]) for (int k = 0; k < 3; k++) p[k] = bare ? tint[i][k] : tint[i][k] * (.3f + .7f * g / 255); else p[0] = p[1] = p[2] = g * .6f; }
 		const float t4 = now_ms(), now[5] = { t1 - t0, t2 - t1, t3 - t2, t4 - t3, t4 - t0 }; for (int k = 0; k < 5; k++) ms[k] += (maps ? .1f : 1) * (now[k] - ms[k]); static float last; if (maps) took += (maps > 1 ? .1f : 1) * (t0 - last - took); last = t0; maps++;
-		g_mutex_lock(&out_lock); g_free(ready); ready = o; g_snprintf(said, sizeof said, "%.0f карт в секунду · карта за %.0f мс\nкадры %.0f · выпрямить %.0f · LRME %.0f (сам блок %.1f)\nуверен в %d %% · между кадрами %.0f мс", took > 0 ? 1000 / took : 0, ms[4], ms[0], ms[1], ms[2], run.us / 1e3, 100 * n / (BW * BH), fabs(at[1] - at[0])); if (test && maps % 15 == 0) g_print("%d: %s | far %.2f up %.1f lens %d %d mean %.0f\n", maps, said, far_, up, l0, l2, bright); g_mutex_unlock(&out_lock);
+		g_mutex_lock(&out_lock); g_free(ready); ready = o; g_snprintf(said, sizeof said, "%.0f карт в секунду · карта за %.0f мс\nкадры %.0f · выпрямить %.0f · LRME %.0f (сам блок %.1f)\nуверен в %d %% · между кадрами %.0f мс", took > 0 ? 1000 / took : 0, ms[4], ms[0], ms[1], ms[2], run.us / 1e3, 100 * n / (BW * BH), fabs(at[1] - at[0])); if (maps % (test ? 15 : 40) == 0) g_print("%s ", seek ? "seek" : "stand"), g_print("%d: %s | far %.2f up %.1f lens %d %d mean %.0f\n", maps, said, far_, up, l0, l2, bright); g_mutex_unlock(&out_lock);
 		if (test) { if (maps >= test) { FILE *f = fopen("/home/toxblh/depth-live.rgb", "wb"); if (f) { fwrite(o, 1, OW * OH * 3, f); fclose(f); } break; } } else g_idle_add(show, NULL);
 	}
 end:	for (int i = 0; i < 2; i++) if (cam[i]) ppp_camera_free(cam[i]); return NULL;
 }
 static void on_all(GtkToggleButton *b, gpointer d) { all_ = gtk_toggle_button_get_active(b); }
 static void on_bare(GtkToggleButton *b, gpointer d) { bare = gtk_toggle_button_get_active(b); }
+static void on_seek(GtkToggleButton *b, gpointer d) { seek = gtk_toggle_button_get_active(b); }
 static void on_hidden(GObject *o, GParamSpec *p, gpointer app) { gboolean s = FALSE; g_object_get(o, "suspended", &s, NULL); if (s) g_application_quit(app); }
 static GThread *worker;
 static void start(GtkApplication *app, gpointer d)
@@ -85,7 +89,7 @@ static void start(GtkApplication *app, gpointer d)
 	if (top_) { gtk_window_present(GTK_WINDOW(top_)); return; }
 	top_ = gtk_application_window_new(app); gtk_window_set_title(GTK_WINDOW(top_), "Глубина"); gtk_window_set_default_size(GTK_WINDOW(top_), 360, 700); GtkWidget *b = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6), *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
 	view_ = gtk_picture_new(); gtk_widget_set_vexpand(view_, TRUE); gtk_widget_set_hexpand(view_, TRUE); text_ = gtk_label_new("Включаю обе камеры…"); gtk_label_set_justify(GTK_LABEL(text_), GTK_JUSTIFY_CENTER); gtk_label_set_wrap(GTK_LABEL(text_), TRUE);
-	GtkWidget *x = gtk_toggle_button_new_with_label("Все квадраты"), *y = gtk_toggle_button_new_with_label("Без картинки"); g_signal_connect(x, "toggled", G_CALLBACK(on_all), NULL); g_signal_connect(y, "toggled", G_CALLBACK(on_bare), NULL); gtk_box_set_homogeneous(GTK_BOX(row), TRUE); gtk_box_append(GTK_BOX(row), x); gtk_box_append(GTK_BOX(row), y);
+	GtkWidget *x = gtk_toggle_button_new_with_label("Все"), *y = gtk_toggle_button_new_with_label("Без фото"); g_signal_connect(x, "toggled", G_CALLBACK(on_all), NULL); g_signal_connect(y, "toggled", G_CALLBACK(on_bare), NULL); gtk_box_set_homogeneous(GTK_BOX(row), TRUE); gtk_box_append(GTK_BOX(row), x); gtk_box_append(GTK_BOX(row), y); GtkWidget *z = gtk_toggle_button_new_with_label("Автофокус"); g_signal_connect(z, "toggled", G_CALLBACK(on_seek), NULL); gtk_box_append(GTK_BOX(row), z);
 	gtk_widget_set_margin_start(row, 12); gtk_widget_set_margin_end(row, 12); gtk_widget_set_margin_bottom(row, 12); gtk_box_append(GTK_BOX(b), view_); gtk_box_append(GTK_BOX(b), text_); gtk_box_append(GTK_BOX(b), row); gtk_window_set_child(GTK_WINDOW(top_), b);
 	GSimpleAction *q = g_simple_action_new("quit", NULL); g_signal_connect_swapped(q, "activate", G_CALLBACK(g_application_quit), app); g_action_map_add_action(G_ACTION_MAP(app), G_ACTION(q));
 	gtk_window_present(GTK_WINDOW(top_)); g_signal_connect(top_, "notify::suspended", G_CALLBACK(on_hidden), app); worker = g_thread_new("depth", work, NULL);
