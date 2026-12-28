@@ -1,0 +1,1213 @@
+From ea02396d21612f8c681897d77a7dbc0adb8d6c26 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Mon, 28 Dec 2026 01:47:51 +0000
+Subject: [PATCH] The camera waits hidden and opens at once, over the lock
+ screen too; the last picture can be opened from the moment it is taken
+
+One process with two windows: one of the session, one for above the lock screen, which forgets everything when it is closed.
+The camera is opened and closed beside the interface, one at a time in all windows; until it is there the last view is shown blurred, from memory.
+The gallery is asked over the bus and gets the name of the file that is still being written; the camera makes room at the tap.
+---
+ src/camera.c        |   5 +
+ src/camera.h        |   1 +
+ src/main.vala       | 165 ++++++++++++++-
+ src/ppp.vapi        |   2 +
+ src/review.vala     |  50 ++++-
+ src/viewfinder.vala |  88 ++++++--
+ src/window.vala     | 476 ++++++++++++++++++++++++++++++++++++++------
+ 7 files changed, 700 insertions(+), 87 deletions(-)
+
+diff --git a/src/camera.c b/src/camera.c
+index 9cad03c..28107d2 100644
+--- a/src/camera.c
++++ b/src/camera.c
+@@ -1305,6 +1305,11 @@ static const char *CSRC = "#version 300 es\n%s\nprecision mediump float;in highp
+ 	/* What stands still is cleaned by time alone, its neighbours would only blur it; and is shown a little crisper than it is kept, by the
+ 	 * edges of the clean past, not by the noise of now. */
+ 	"o=vec4(mix(b,mix(a.rgb,c,smoothstep(.17,.45,take)),take),1.);vec3 h=b-.25*(b0+texture(before,q1.xy+went).rgb+texture(before,q1.zw+went).rgb);seen=vec4(o.rgb+crisp*(1.-take)*dot(h,Y),1.);}";
++void ppp_gl_tidy(void)
++{
++	guint b; glGenBuffers(1, &b); glBindBuffer(GL_ARRAY_BUFFER, b); glBufferData(GL_ARRAY_BUFFER, 65536, NULL, GL_STREAM_DRAW); void *p = glMapBufferRange(GL_ARRAY_BUFFER, 0, 65536, GL_MAP_WRITE_BIT); if (p) glUnmapBuffer(GL_ARRAY_BUFFER);
++	glBindBuffer(GL_ARRAY_BUFFER, 0); glDeleteBuffers(1, &b); glFinish(); ppp_mark("view: tidy");
++}
+ /* The clock of the processor follows the work a few hundredths of a second late: an opening is over by then. Asked for here (utilisation clamp) it is there at once */
+ void ppp_hurry(gboolean on)
+ {
+diff --git a/src/camera.h b/src/camera.h
+index 5b6fcc0..05f7b35 100644
+--- a/src/camera.h
++++ b/src/camera.h
+@@ -65,6 +65,7 @@ char *ppp_camera_describe(PppCamera *c);
+ void ppp_camera_shoot(PppCamera *c, const char *path, int orientation, PppMode mode, gboolean keep_raw, PppDone done, gpointer data);
+ /* Lens covered: 16 dark frames at full gain, whatever shines is a defect. path in done: summary text. */
+ void ppp_camera_calibrate(PppCamera *c, PppDone done, gpointer data);
++void ppp_gl_tidy(void);                               /* have the GL driver give back what it no longer uses */
+ void ppp_hurry(gboolean on);                           /* this thread runs at the full pace of the big cores, those it starts do not */
+ void ppp_mark(const char *what);                      /* PPP_MARK=1: says when, on stderr */
+ gboolean ppp_camera_is_taking(PppCamera *c);          /* a photo whose pictures are not all there yet */
+diff --git a/src/main.vala b/src/main.vala
+index b2b014e..88963f8 100644
+--- a/src/main.vala
++++ b/src/main.vala
+@@ -1,6 +1,53 @@
++/* What the lock screen talks to, by way of camera-ppp-over-lock: the window above it goes when the one who asked for it is gone. */
++[DBus (name = "ru.toxblh.CameraPPP.Lock")]
++public class CameraPpp.Lock : Object {
++	private weak App app;
++	private string? asked_by;
++	private uint watch;
++	public bool asked { get { return asked_by != null; } }
++	private SourceFunc? waiting;
++
++	public Lock (App app) {
++		this.app = app;
++	}
++
++	public void show (BusName sender) throws Error {
++		if (asked_by != null)
++			throw new IOError.BUSY ("it is there already");
++		asked_by = sender;
++		watch = Bus.watch_name (BusType.SESSION, sender, BusNameWatcherFlags.NONE, null, () => app.leave_lock ());
++		app.over_lock ();
++	}
++
++	/* answers when the window is closed */
++	public async void wait (BusName sender) throws Error {
++		if (asked_by != sender)
++			return;
++		waiting = wait.callback;
++		yield;
++	}
++
++	internal void closed () {
++		if (watch != 0)
++			Bus.unwatch_name (watch);
++		watch = 0;
++		asked_by = null;
++		var go = (owned) waiting;
++		waiting = null;
++		if (go != null)
++			go ();
++	}
++}
++
++/* One process stays from the first start on, or from `--gapplication-service` a while after the login, with its windows built and hidden:
++ * no sensor, no timers. A window for the unlocked session and one for above the lock screen, which forgets everything when it is
++ * closed (Window.forget): each has its own list of what was taken, nothing of the session ever gets there. */
+ public class CameraPpp.App : Adw.Application {
+-	/* opened over the lock screen: takes pictures and shows only those, see Window.over_lock */
++	/* the camera over the lock screen in a process of its own: when there is none that waits */
+ 	private bool locked;
++	private Lock service;
++	private Window? normal;
++	private Window? above;
+ 
+ 	public App (bool locked) {
+ 		/* the camera of the unlocked session may still be there: never hand over to it */
+@@ -8,6 +55,16 @@ public class CameraPpp.App : Adw.Application {
+ 		this.locked = locked;
+ 	}
+ 
++	protected override bool dbus_register (DBusConnection connection, string object_path) throws Error {
++		if (!base.dbus_register (connection, object_path))
++			return false;
++		if (!locked) {
++			service = new Lock (this);
++			connection.register_object (object_path + "/lock", service);
++		}
++		return true;
++	}
++
+ 	protected override void startup () {
+ 		Ppp.mark ("app: starts");
+ 		base.startup ();
+@@ -17,14 +74,102 @@ public class CameraPpp.App : Adw.Application {
+ 		css.load_from_resource ("/ru/toxblh/CameraPPP/style.css");
+ 		Gtk.StyleContext.add_provider_for_display (Gdk.Display.get_default (), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
+ 		var quit = new SimpleAction ("quit", null);
+-		quit.activate.connect (() => active_window?.close ());
++		quit.activate.connect (leave);
+ 		add_action (quit);
+ 		set_accels_for_action ("app.quit", { "<primary>q" });
+ 		set_accels_for_action ("win.shoot", { "space", "Return", "AudioRaiseVolume", "AudioLowerVolume" });
++		if (locked)
++			return;
++		hold ();
++		/* the end of the session: a film is finished first */
++		Unix.signal_add (Posix.Signal.TERM, () => {
++			leave ();
++			return Source.CONTINUE;
++		});
++		if (ApplicationFlags.IS_SERVICE in flags)
++			warm_up ();
++		/* a hidden camera is the first thing to go when memory runs out; the next start brings it back */
++		memory = MemoryMonitor.dup_default ();
++		memory.low_memory_warning.connect ((level) => {
++			if (level >= MemoryMonitorWarningLevel.CRITICAL && (above == null || !above.up) && (normal == null || !normal.up) && Ppp.pending () == 0)
++				leave ();
++		});
++	}
++
++	private MemoryMonitor memory;
++
++	/* Mesa keeps freed buffers for a second and gives them back with the next one that is freed. That was in the first frame of the next
++	 * opening, 25 of them at 2 ms each: do it now. */
++	private uint tidying;
++	public void tidy_later () {
++		if (tidying != 0)
++			Source.remove (tidying);
++		tidying = Timeout.add (3000, () => {
++			tidying = 0;
++			if (normal != null && !normal.up && (above == null || !above.up))
++				normal.tidy ();
++			else if (normal == null && above != null && !above.up)
++				above.tidy ();
++			return Source.REMOVE;
++		});
++	}
++
++	/* everything that can be done before a window is asked for */
++	private void warm_up () {
++		if (normal == null) {
++			normal = new Window (this, false);
++			((Gtk.Widget) normal).realize ();
++		}
++		if (above == null && GtkLayerShell.is_supported ()) {
++			above = new Window (this, true);
++			((Gtk.Widget) above).realize ();
++			above.warm_up ();
++		}
++	}
++
++	public void over_lock () throws Error {
++		if (!GtkLayerShell.is_supported ())
++			throw new IOError.NOT_SUPPORTED ("no layer shell: no camera over the lock screen");
++		Ppp.mark ("app: over the lock");
++		Ppp.hurry (true);
++		if (normal != null)
++			normal.covered = true; /* one sensor: the window below the lock gives it up */
++		if (above == null)
++			above = new Window (this, true);
++		above.cool_down ();
++		above.present ();
++	}
++
++	/* the shell takes the camera away: the screen is dark, there is a call, or it was unlocked. A film gets finished */
++	public void leave_lock () {
++		if (above != null && above.up && service.asked)
++			above.close ();
++	}
++
++	public void lock_closed () {
++		service.closed ();
++		if (normal != null)
++			normal.covered = false;
++		tidy_later ();
++	}
++
++	/* the end, when the photos in the making are saved */
++	private void leave () {
++		foreach (var w in new Window?[] { normal, above })
++			if (w != null)
++				w.rest ();
++		Timeout.add (100, () => {
++			if (Ppp.pending () > 0 || AtomicInt.get (ref Window.going) > 0)
++				return Source.CONTINUE;
++			quit ();
++			return Source.REMOVE;
++		});
+ 	}
+ 
+ 	protected override void activate () {
+-		if (locked && active_window == null) {
++		if (locked) {
++			if (active_window != null)
++				return;
+ 			/* without a layer of its own it would be a window below the lock, holding the camera */
+ 			if (!GtkLayerShell.is_supported ()) {
+ 				warning ("no layer shell: no camera over the lock screen");
+@@ -35,13 +180,22 @@ public class CameraPpp.App : Adw.Application {
+ 				active_window?.close ();
+ 				return Source.CONTINUE;
+ 			});
++			new Window (this, true, true).present ();
++			return;
++		}
++		Ppp.mark ("app: asked for");
++		Ppp.hurry (true);
++		if (normal == null) {
++			normal = new Window (this, false);
++			Timeout.add_seconds_once (5, warm_up);
+ 		}
+-		(active_window ?? new Window (this, locked)).present ();
++		normal.come_back ();
++		normal.present ();
+ 	}
+ 
+ 	public static int main (string[] args) {
+-		/* the viewfinder imports camera buffers into GLES textures */
+ 		Ppp.mark ("app: main");
++		/* the viewfinder imports camera buffers into GLES textures */
+ 		Environment.set_application_name ("Camera-PPP");
+ 		/* the viewfinder is drawn by GL: handed over to Vulkan every picture cost the GPU as much again, and 4K 30 lost a fifth of its frames */
+ 		Environment.set_variable ("GSK_RENDERER", "gl", false);
+@@ -51,6 +205,7 @@ public class CameraPpp.App : Adw.Application {
+ 			Gst.init (ref args);
+ 			return new App (true).run ({ args[0] });
+ 		}
++		Ppp.hurry (!("--gapplication-service" in args));
+ 		return new App (false).run (args);
+ 	}
+ }
+diff --git a/src/ppp.vapi b/src/ppp.vapi
+index 4144e48..76d961b 100644
+--- a/src/ppp.vapi
++++ b/src/ppp.vapi
+@@ -30,6 +30,8 @@ namespace Ppp {
+ 	public bool film_get_sound (out double left, out double right);
+ 	[CCode (cname = "ppp_films_mend_later", cheader_filename = "keep.h")]
+ 	public void films_mend_later (string dir);
++	[CCode (cname = "ppp_gl_tidy")]
++	public void gl_tidy ();
+ 	[CCode (cname = "ppp_hurry")]
+ 	public void hurry (bool on);
+ 	[CCode (cname = "ppp_mark")]
+diff --git a/src/review.vala b/src/review.vala
+index ababc24..ab76467 100644
+--- a/src/review.vala
++++ b/src/review.vala
+@@ -23,6 +23,30 @@ public class CameraPpp.Review : Adw.Bin {
+ 		show_page (0);
+ 	}
+ 
++	/* a file that was not finished when its page was made; null: it will not come */
++	public void came (string awaited, string? path) {
++		for (int i = 0; i < paths.length; i++)
++			if (paths[i] == awaited) {
++				if (path != null)
++					paths[i] = path;
++				var page = (Gtk.Overlay) pages.get_nth_page (i);
++				notes[i].visible = path == null;
++				if (path == null)
++					notes[i].label = "Не сохранилось";
++				else if (is_film (path))
++					add_start (page, path);
++				else
++					load.begin (path, (Gtk.Picture) page.child);
++			}
++	}
++
++	private Gtk.Label[] notes = {};
++
++	/* a photo gets its name when it is whole; beside a film lie its notes until then, see keep.c */
++	private static bool is_ready (string path) {
++		return FileUtils.test (path, FileTest.EXISTS) && !(is_film (path) && FileUtils.test (Path.build_filename (Path.get_dirname (path), "." + Path.get_basename (path) + ".notes"), FileTest.EXISTS));
++	}
++
+ 	private static bool is_film (string path) {
+ 		return path.has_suffix (".mp4");
+ 	}
+@@ -30,22 +54,30 @@ public class CameraPpp.Review : Adw.Bin {
+ 	private Gtk.Widget page_for (string path) {
+ 		var picture = new Gtk.Picture () { hexpand = true, vexpand = true, content_fit = CONTAIN };
+ 		var page = new Gtk.Overlay () { child = picture, name = "page" };
+-		if (is_film (path)) {
+-			var start = new Gtk.Button.from_icon_name ("media-playback-start-symbolic") { halign = CENTER, valign = CENTER, tooltip_text = "Смотреть" };
+-			start.add_css_class ("round");
+-			start.add_css_class ("osd");
+-			start.set_size_request (72, 72);
+-			start.clicked.connect (() => play_film (path, picture, start));
+-			page.add_overlay (start);
+-		}
++		var note = new Gtk.Label ("Обрабатывается…") { halign = CENTER, valign = CENTER, visible = !is_ready (path), can_target = false };
++		note.add_css_class ("hint");
++		page.add_overlay (note);
++		notes += note;
++		if (is_film (path) && !note.visible)
++			add_start (page, path);
+ 		return page;
+ 	}
+ 
++	private void add_start (Gtk.Overlay page, string path) {
++		var picture = (Gtk.Picture) page.child;
++		var start = new Gtk.Button.from_icon_name ("media-playback-start-symbolic") { halign = CENTER, valign = CENTER, tooltip_text = "Смотреть" };
++		start.add_css_class ("round");
++		start.add_css_class ("osd");
++		start.set_size_request (72, 72);
++		start.clicked.connect (() => play_film (path, picture, start));
++		page.add_overlay (start);
++	}
++
+ 	/* pictures of the pages next to this one only: each takes about 14 MB */
+ 	private void show_page (int now) {
+ 		stop ();
+ 		for (int i = 0; i < paths.length; i++) {
+-			if (is_film (paths[i]))
++			if (is_film (paths[i]) || !is_ready (paths[i]))
+ 				continue;
+ 			var picture = (Gtk.Picture) ((Gtk.Overlay) pages.get_nth_page (i)).child;
+ 			if ((i - now).abs () > 1)
+diff --git a/src/viewfinder.vala b/src/viewfinder.vala
+index d65d3d3..d4203d4 100644
+--- a/src/viewfinder.vala
++++ b/src/viewfinder.vala
+@@ -138,9 +138,20 @@ public class CameraPpp.Viewfinder : Adw.Bin {
+ 		});
+ 		add_controller (pinch);
+ 
+-		settings.notify["grid"].connect (glass.queue_draw);
+-		notify["countdown"].connect (glass.queue_draw);
+-		notify["turned"].connect (glass.queue_draw);
++		settings.notify["grid"].connect (redraw);
++		notify["countdown"].connect (redraw);
++		notify["turned"].connect (redraw);
++	}
++
++	/* The glass is as large as the picture. Drawn by Cairo it is sent to the GPU anew with every picture, 6 MB of nothing most of the time: then it is left out. */
++	private void redraw () {
++		double x, y, w, h;
++		var on = settings.grid || countdown > 0 || tap_x >= 0 || get_monotonic_time () < blink_until || camera != null && camera.get_face (0, out x, out y, out w, out h) != 0;
++		glass.opacity = on ? 1 : 0;
++		if (on)
++			glass.queue_draw ();
++		else
++			faces_drawn = false;
+ 	}
+ 
+ 	/* x and y in widget pixels */
+@@ -153,7 +164,7 @@ public class CameraPpp.Viewfinder : Adw.Bin {
+ 		tap_time = get_monotonic_time ();
+ 		set_stops (0);
+ 		camera.focus_at (x / get_width (), y / get_height ());
+-		glass.queue_draw ();
++		redraw ();
+ 	}
+ 
+ 	/* focus and exposure stay here until the next tap */
+@@ -177,7 +188,7 @@ public class CameraPpp.Viewfinder : Adw.Bin {
+ 			camera.set_lock (false);
+ #endif
+ 		tap_time = get_monotonic_time () - 2000000; /* the ring fades out from here */
+-		glass.queue_draw ();
++		redraw ();
+ 	}
+ 
+ 	public void set_stops (double stops) {
+@@ -186,7 +197,7 @@ public class CameraPpp.Viewfinder : Adw.Bin {
+ 			camera.set_brightness (stops);
+ 		if (stops != ev)
+ 			ev = stops;
+-		glass.queue_draw ();
++		redraw ();
+ 	}
+ 
+ 	/* a flick of the pinch runs out within a third of a second */
+@@ -223,9 +234,9 @@ public class CameraPpp.Viewfinder : Adw.Bin {
+ 
+ 	public void blink () {
+ 		blink_until = get_monotonic_time () + 90000;
+-		glass.queue_draw ();
++		redraw ();
+ 		Timeout.add (100, () => {
+-			glass.queue_draw ();
++			redraw ();
+ 			return Source.REMOVE;
+ 		});
+ 	}
+@@ -235,14 +246,18 @@ public class CameraPpp.Viewfinder : Adw.Bin {
+ 		if (still.visible && ++fresh > 1) {
+ 			still.visible = false;
+ 			still.paintable = null;
++			soft = false;
+ 		}
+ 		/* frames on faces move with every picture, and go once when there are none */
+ 		double x = 0, y = 0, fw = 0, fh = 0;
+ 		var face = camera != null && camera.get_face (0, out x, out y, out fw, out fh) != 0;
+ 		if (face || faces_drawn)
+-			glass.queue_draw ();
+-		if (tap_x < 0)
++			redraw ();
++		if (tap_x < 0) {
++			if (glass.opacity > 0 && !settings.grid && countdown == 0)
++				redraw (); /* the ring has faded */
+ 			return;
++		}
+ 		var now = get_monotonic_time ();
+ #if !PPP_LOCK
+ 		if (locked && now - lock_time > ENGINE_HOLD * 1e6)
+@@ -250,21 +265,68 @@ public class CameraPpp.Viewfinder : Adw.Bin {
+ #endif
+ 		/* a held spot is a still drawing: no need to paint it thirty times a second */
+ 		if (!locked || now - tap_time < 3300000)
+-			glass.queue_draw ();
++			redraw ();
+ 	}
+ 
+ 	public void attach (Ppp.Camera c) {
+ 		camera = c;
++		fresh = 0;
+ 		c.set_zoom (zoom);
+ 		locked = false;
+ 		ev = 0;
+ 		tap_x = -1;
+-		glass.queue_draw ();
++		redraw ();
++	}
++
++	/* A picture of a few pixels, w across; turned as the phone was, for the button of the last film. */
++	public Gdk.Texture? small (Gdk.Paintable from, int w, float soft) {
++		var h = w * from.get_intrinsic_height () / int.max (from.get_intrinsic_width (), 1);
++		var gsk = get_native ()?.get_renderer ();
++		if (gsk == null || h < 1)
++			return null;
++		var s = new Gtk.Snapshot ();
++		if (soft > 0)
++			s.push_blur (soft);
++		from.snapshot (s, w, h);
++		if (soft > 0)
++			s.pop ();
++		var node = s.to_node ();
++		return node == null ? null : gsk.render_texture (node, Graphene.Rect ().init (0, 0, w, h));
++	}
++
++	public void tidy () {
++		area.make_current ();
++		if (area.get_error () == null)
++			Ppp.gl_tidy ();
++	}
++
++	public Gdk.Texture? glance () {
++		return camera != null && area.get_mapped () ? small (new Gtk.WidgetPaintable (area).get_current_image (), 108, 0) : null;
++	}
++
++	/* What stands here until the camera is back may be hours old: only its colours are left of it. */
++	private bool soft;
++	public void blur () {
++		if (soft && camera == null)
++			return;
++		var from = camera != null && area.get_mapped () && live ? new Gtk.WidgetPaintable (area).get_current_image () : still.paintable;
++		var t = from != null ? small (from, 90, 5) : null;
++		still.paintable = t;
++		still.visible = t != null;
++		soft = t != null;
++		fresh = 0;
++	}
++
++	public void forget () {
++		still.paintable = null;
++		still.visible = false;
++		soft = false;
+ 	}
+ 
+ 	/* textures refer to camera buffers: drop them first */
+ 	public void release () {
+-		if (camera != null && area.get_realized () && area.get_mapped ()) {
++		live = false;
++		if (camera != null && !soft && area.get_realized () && area.get_mapped ()) {
+ 			still.paintable = new Gtk.WidgetPaintable (area).get_current_image ();
+ 			still.visible = true;
+ 			fresh = 0;
+diff --git a/src/window.vala b/src/window.vala
+index dd2132b..7771999 100644
+--- a/src/window.vala
++++ b/src/window.vala
+@@ -2,6 +2,7 @@
+ interface CameraPpp.SensorProxy : DBusProxy {
+ 	public abstract string accelerometer_orientation { owned get; }
+ 	public abstract async void claim_accelerometer () throws Error;
++	public abstract async void release_accelerometer () throws Error;
+ }
+ 
+ [DBus (name = "org.sigxcpu.Feedback")]
+@@ -15,6 +16,76 @@ interface CameraPpp.ScreenSaver : DBusProxy {
+ 	public signal void active_changed (bool active);
+ }
+ 
++[DBus (name = "org.freedesktop.login1.Manager")]
++interface CameraPpp.Login : DBusProxy {
++	public abstract async ObjectPath get_session (string id) throws Error;
++}
++
++[DBus (name = "org.freedesktop.login1.Session")]
++interface CameraPpp.Session : DBusProxy {
++	public abstract bool locked_hint { get; }
++}
++
++/* A camera on its way: the links, the memory and the sensor take a quarter of a second, and nobody has to wait for them. */
++class CameraPpp.Opening {
++	public int which;
++	public bool video;
++	public bool duo;
++	public Ppp.Camera? camera;
++	public string? wrong;
++	public string? wrong_duo;
++	public Thread<void*> work;
++	public int unwanted;
++
++	/* one camera at a time in all windows: the one before has to be gone */
++	private static Mutex door;
++	private static Cond free;
++	private static bool taken;
++	public static void given_back () {
++		door.lock ();
++		taken = false;
++		free.signal ();
++		door.unlock ();
++	}
++
++	public Opening (int which, bool video, bool duo) {
++		this.which = which;
++		this.video = video;
++		this.duo = duo;
++		work = new Thread<void*> ("open", run);
++	}
++
++	public signal void done ();
++
++	private void* run () {
++		Ppp.hurry (true);
++		door.lock ();
++		while (taken)
++			free.wait (door);
++		taken = true;
++		door.unlock ();
++		if (AtomicInt.get (ref unwanted) == 0)
++			try {
++				camera = new Ppp.Camera (which, video);
++			} catch (Error e) {
++				wrong = e.message;
++			}
++		if (camera == null)
++			given_back ();
++		if (camera != null && duo)
++			try {
++				camera.add (1);
++			} catch (Error e) {
++				wrong_duo = e.message;
++			}
++		Idle.add_full (Priority.HIGH, () => {
++			done ();
++			return Source.REMOVE;
++		});
++		return null;
++	}
++}
++
+ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 	private const int VIDEO = 0;
+ 	private const int PHOTO = 1;
+@@ -28,7 +99,9 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 	private const string[] HINTS = { "", "Темно, держите ровно", "Темно, держите ровно", "Держите ровно", "Не трогайте телефон", "Не трогайте телефон" };
+ 
+ 	private Ppp.Camera? camera;
+-	private Settings settings = new Settings ();
++	private static Settings common;     /* one for both windows of the process: two would write over each other */
++	private Settings settings;
++	private Opening? opening;
+ 	private Viewfinder view;
+ 	private Gtk.AspectFrame frame;
+ 	private Gtk.Box page;
+@@ -74,6 +147,18 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 	private const int HOME_BAR = 15; /* PHOSH_HOME_BAR_HEIGHT */
+ 	private string? last_path;
+ 	private bool locked;           /* over the lock screen */
++	private bool alone;            /* and in a process of its own */
++	private Session? session;
++	private bool away;             /* the gallery was opened: the camera makes room for it, until this window is in front again */
++	private bool _covered;
++	/* the camera over the lock screen has the sensor */
++	public bool covered {
++		get { return _covered; }
++		set {
++			_covered = value;
++			follow ();
++		}
++	}
+ 	private ScreenSaver? saver;
+ 	private bool dark;             /* the screen is off */
+ 	private string[] taken = {};   /* since then, newest first */
+@@ -92,24 +177,65 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 	private bool landscape;
+ 	private uint awake;
+ 
+-	/* Gallery-PPP opens a picture in a few hundredths of a second; without it, whatever the system has for the file */
+-	private void show_file (string path) {
+-		string gallery = Environment.find_program_in_path ("gallery-ppp") ?? Path.build_filename (Environment.get_home_dir (), ".local", "bin", "gallery-ppp");
+-		if (FileUtils.test (gallery, FileTest.IS_EXECUTABLE)) {
++	/* Gallery-PPP waits for a file that is not finished yet. Asked over the bus it is a program of its own for the shell and the system,
++	 * and not a child that lives and dies with the camera. */
++	private const string GALLERY = "ru.toxblh.GalleryPPP";
++	private async void show_file (string path) {
++		var file = File.new_for_path (path);
++		var files = new List<File> ();
++		files.append (file);
++		var token = get_display ().get_app_launch_context ().get_startup_notify_id (null, files);
++		var hints = new VariantBuilder (new VariantType ("a{sv}"));
++		if (token != null) {
++			hints.add ("{sv}", "activation-token", new Variant.string (token));
++			hints.add ("{sv}", "desktop-startup-id", new Variant.string (token));
++		}
++		try {
++			yield application.get_dbus_connection ().call (GALLERY, "/ru/toxblh/GalleryPPP", "org.freedesktop.Application", "Open",
++				new Variant ("(^asa{sv})", new string[] { file.get_uri () }, hints), null, DBusCallFlags.NONE, 2500, null);
++		} catch (Error e) {
++			message ("the gallery does not answer: %s", e.message);
++			var gallery = Path.build_filename (Environment.get_home_dir (), ".local", "bin", "gallery-ppp");
++			if (!FileUtils.test (gallery, FileTest.IS_EXECUTABLE))
++				gallery = "gallery-ppp";
+ 			try {
+-				Process.spawn_async (null, { gallery, path }, null, 0, null, null);
+-				return;
++				Process.spawn_async (null, { "systemd-run", "--user", "--quiet", "--collect", "--setenv=XDG_ACTIVATION_TOKEN=" + (token ?? ""), gallery, path }, null, SpawnFlags.SEARCH_PATH, null, null);
+ 			} catch (SpawnError e) {
++				toasts.add_toast (new Adw.Toast ("Галерея не открылась"));
+ 				warning ("gallery: %s", e.message);
+ 			}
+ 		}
+-		new Gtk.FileLauncher (File.new_for_path (path)).launch.begin (this, null);
+ 	}
+ 
+-	public Window (Gtk.Application app, bool locked) {
++	/* The sensor, the GPU and the decoder are for the gallery now. "suspended" would come 3 s after it covers this window. */
++	private void make_room () {
++		away = true;
++		double ahead;
++		if (camera != null && camera.get_sweep (out ahead) >= 0)
++			camera.sweep_end ();
++		var since = get_monotonic_time ();
++		Timeout.add (50, () => {
++			if (!away)
++				return Source.REMOVE;
++			if (is_active && get_monotonic_time () - since > 4 * TimeSpan.SECOND) {
++				away = false; /* nothing came */
++				follow ();
++				return Source.REMOVE;
++			}
++			if (camera != null && !camera.is_taking ())
++				rest ();
++			return Source.CONTINUE;
++		});
++	}
++
++	public Window (Gtk.Application app, bool locked, bool alone = false) {
+ 		Object (application: app, title: "Camera-PPP", default_width: 360, default_height: 720);
+ 		add_css_class ("camera");
++		if (common == null)
++			common = new Settings ();
++		settings = common;
+ 		this.locked = locked;
++		this.alone = alone;
+ 		build ();
+ 		Ppp.mark ("window: built");
+ 		if (locked)
+@@ -118,26 +244,46 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 
+ 		/* the camera heats the phone and blocks other apps: hold it only while visible */
+ 		notify["suspended"].connect (() => {
+-			if (suspended)
+-				stop ();
+-			else
+-				start ();
++			if (!away) /* else it stops by itself, after the photo that is being taken */
++				follow ();
+ 		});
+-		close_request.connect (() => {
+-			stop ();
+-			var host = application; /* the window is gone when the queue is done */
+-			host.hold ();
+-			Timeout.add (250, () => {
+-				if (Ppp.pending () > 0)
+-					return Source.CONTINUE;
+-				host.release ();
+-				return Source.REMOVE;
+-			});
+-			return false;
++		notify["is-active"].connect (() => {
++			if (is_active && away) {
++				away = false;
++				follow ();
++			}
+ 		});
+ 		map.connect (() => {
++			if (warming)
++				return;
++			shown = false;
+ 			get_frame_clock ().after_paint.connect (painted);
++			away = false;
+ 			start ();
++			listen.begin ();
++		});
++		unmap.connect (() => listen.begin ());
++		close_request.connect (() => {
++			rest ();
++			if (alone) {
++				var host = application; /* the window is gone when the queue is done */
++				host.hold ();
++				Timeout.add (250, () => {
++					if (Ppp.pending () > 0 || AtomicInt.get (ref going) > 0)
++						return Source.CONTINUE;
++					host.release ();
++					return Source.REMOVE;
++				});
++				return false;
++			}
++			visible = false;
++			first_state ();
++			if (locked) {
++				forget ();
++				((App) application).lock_closed ();
++			}
++			((App) application).tidy_later ();
++			return true;
+ 		});
+ 		connect_services.begin ();
+ 		if (!locked)
+@@ -172,15 +318,98 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 		((Gtk.Widget) this).add_controller (up);
+ 	}
+ 
++	/* may the camera run now, and does it */
++	private void follow () {
++		if (get_mapped () && !suspended && !(toasts.child is Review))
++			start ();
++		else
++			rest ();
++	}
++
++	/* asked for again while the gallery is still above it */
++	public void come_back () {
++		if (!away)
++			return;
++		away = false;
++		follow ();
++	}
++
++	/* as after a start of the program: photos, the main camera, no zoom */
++	private void first_state () {
++		mode = PHOTO;
++		which = 0;
++		front = pano = duo.active = false;
++		about.label = Ppp.about (which);
++		for (int i = 0; i < mode_buttons.length; i++)
++			mode_buttons[i].active = i == mode;
++		view.set_zoom (1);
++		show_flash ();
++		show_kinds ();
++		arrange ();
++	}
++
++	/* Drawn once where nobody sees it, below everything and all but transparent: the shaders, letters and icons of the first frame take 0.2 s. */
++	private bool warming;
++	public void warm_up () requires (locked) {
++		warming = true;
++		opacity = 0.01;
++		GtkLayerShell.set_layer (this, GtkLayerShell.Layer.BACKGROUND);
++		ulong drawn = 0;
++		present ();
++		get_surface ().set_input_region (new Cairo.Region ());
++		drawn = get_frame_clock ().after_paint.connect ((clock) => {
++			clock.disconnect (drawn);
++			Idle.add (() => {
++				cool_down ();
++				return Source.REMOVE;
++			});
++		});
++	}
++
++	/* before it is shown in earnest, too: the lock screen may ask any moment */
++	public void cool_down () {
++		if (!warming)
++			return;
++		visible = false;
++		opacity = 1;
++		get_surface ().set_input_region (null);
++		GtkLayerShell.set_layer (this, GtkLayerShell.Layer.OVERLAY);
++		warming = false;
++		Ppp.mark ("window: warm");
++	}
++
++	/* on the screen, and not only being warmed up */
++	public bool up { get { return visible && !warming; } }
++
++	public void tidy () {
++		view.tidy ();
++	}
++
++	/* The window above the lock screen is used again, building it anew takes 0.1 s of the next opening. Nothing of one time may be seen the next:
++	 * neither what is there now, nor what is still being developed, see `visit`. */
++	private uint visit;
++	private void forget () {
++		visit++;
++		taken = {};
++		last_path = filmed = null;
++		last.sensitive = false;
++		thumb.custom_image = null;
++		thumb.icon_name = "image-x-generic-symbolic";
++		view.forget ();
++		toasts.child = page;
++		toasts.dismiss_all ();
++		visible_dialog?.force_close ();
++	}
++
+ 	private void review () {
+ 		if (taken.length == 0 || camera != null && camera.get_recorded () >= 0)
+ 			return;
+-		stop (); /* the camera is not needed meanwhile, and films need the decoder */
++		rest (); /* the camera is not needed meanwhile, and films need the decoder */
+ 		var r = new Review (taken);
+ 		r.closed.connect (() => {
+ 			r.stop ();
+ 			toasts.child = page;
+-			start ();
++			follow ();
+ 		});
+ 		toasts.child = r;
+ 	}
+@@ -378,8 +607,12 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 			Ppp.mark ("last: pressed");
+ 			if (locked)
+ 				review ();
+-			else if (last_path != null)
+-				show_file (last_path);
++			else if (last_path != null) {
++				if (camera != null && camera.get_recorded () >= 0)
++					film ();
++				show_file.begin (last_path);
++				make_room ();
++			}
+ 			Ppp.mark ("last: handed over");
+ 		});
+ 		busy = new Gtk.DrawingArea () { can_target = false };
+@@ -504,6 +737,9 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 		a = new SimpleAction ("flip", null);
+ 		a.activate.connect (() => flip.clicked ());
+ 		add_action (a);
++		a = new SimpleAction ("close", null);
++		a.activate.connect (close);
++		add_action (a);
+ 		a = new SimpleAction ("last", null);
+ 		a.activate.connect (() => last.clicked ());
+ 		add_action (a);
+@@ -566,7 +802,7 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 		}
+ 		try {
+ 			sensor = yield Bus.get_proxy (BusType.SYSTEM, "net.hadess.SensorProxy", "/net/hadess/SensorProxy");
+-			yield sensor.claim_accelerometer ();
++			listen.begin ();
+ 			sensor.g_properties_changed.connect (() => {
+ 				/* the shell may be about to rotate the screen itself: wait and see */
+ 				if (sideways_soon == 0)
+@@ -584,14 +820,36 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 			saver = yield Bus.get_proxy (BusType.SESSION, "org.gnome.ScreenSaver", "/org/gnome/ScreenSaver");
+ 			saver.active_changed.connect ((off) => {
+ 				dark = off;
+-				if (off)
+-					stop ();
+-				else if (!suspended)
+-					start ();
++				follow ();
+ 			});
+ 		} catch (Error e) {
+ 			message ("no word of the screen: %s", e.message);
+ 		}
++		/* the screen is lit below the lock as well, and this window is there then for nobody to see */
++		if (!locked && Environment.get_variable ("PPP_LOCK_IS_OPEN") == null /* tests on another screen */)
++			try {
++				Login login = yield Bus.get_proxy (BusType.SYSTEM, "org.freedesktop.login1", "/org/freedesktop/login1");
++				session = yield Bus.get_proxy (BusType.SYSTEM, "org.freedesktop.login1", yield login.get_session ("auto"));
++				session.g_properties_changed.connect (follow);
++			} catch (Error e) {
++				message ("no word of the lock: %s", e.message);
++			}
++	}
++
++	/* the service of the sensors runs only while somebody listens */
++	private bool listening;
++	private async void listen () {
++		if (sensor == null || listening == get_mapped ())
++			return;
++		listening = get_mapped ();
++		try {
++			if (listening)
++				yield sensor.claim_accelerometer ();
++			else
++				yield sensor.release_accelerometer ();
++		} catch (Error e) {
++			message ("no orientation sensor: %s", e.message);
++		}
+ 	}
+ 
+ 	private void buzz () {
+@@ -800,7 +1058,7 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 	/* photo and video use the sensor in different ways */
+ 	private void restart () {
+ 		stop ();
+-		if (!suspended)
++		if (get_mapped () && !suspended)
+ 			start ();
+ 	}
+ 
+@@ -897,7 +1155,6 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 		var ten = new Adw.SwitchRow () { title = "HDR видео", subtitle = "Ярче света и 10 бит. На обычном экране бледнее", active = settings.hdr };
+ 		ten.notify["active"].connect (() => {
+ 			settings.hdr = ten.active;
+-			Ppp.film_ten (settings.hdr);
+ 			if (mode == VIDEO && camera != null && camera.get_recorded () < 0)
+ 				restart (); /* the ISP is told ten bits when it starts */
+ 		});
+@@ -979,25 +1236,48 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 
+ 	/* ---- camera ---- */
+ 	private void start () {
+-		if (camera != null || dark)
++		if (!get_mapped () || dark || covered || !locked && session != null && session.locked_hint) {
++			rest ();
+ 			return;
++		}
++		wanted = true;
++		if (opening != null)
++			AtomicInt.set (ref opening.unwanted, 0);
++		if (camera != null || opening != null)
++			return; /* one that is on its way is looked at when it is there */
+ 		show_kinds ();
+ 		Ppp.film_ten (settings.hdr);
+ 		Ppp.film_choose (settings.film.clamp (0, int.max (Ppp.films (which) - 1, 0)));
+-		try {
+-			camera = new Ppp.Camera (which, mode == VIDEO);
+-			camera.set_quick (show_quick);
+-		} catch (Error e) {
+-			fail (e.message);
++		stack.visible_child_name = "view";
++		opening = new Opening (which, mode == VIDEO, duo.active && mode == VIDEO && which == 0 && settings.film <= 1);
++		opening_film = settings.film;
++		opening.done.connect (opened);
++	}
++
++	private bool wanted;
++	private int opening_film;
++	private void opened () {
++		var o = opening;
++		opening = null;
++		o.work.join ();
++		if (!wanted || o.camera == null && o.wrong == null || o.which != which || o.video != (mode == VIDEO) || (o.video && opening_film != settings.film)) {
++			/* something else was chosen meanwhile */
++			if (o.camera != null)
++				let_go ((owned) o.camera);
++			if (wanted)
++				start ();
+ 			return;
+ 		}
+-		if (duo.active && mode == VIDEO && which == 0 && settings.film <= 1)
+-			try {
+-				camera.add (1);
+-			} catch (Error e) {
+-				say (e.message, 4);
+-				duo.active = false;
+-			}
++		if (o.camera == null) {
++			fail (o.wrong);
++			return;
++		}
++		camera = (owned) o.camera;
++		camera.set_quick (show_quick);
++		if (o.wrong_duo != null) {
++			say (o.wrong_duo, 4);
++			duo.active = false;
++		}
+ 		view.attach (camera);
+ 		set_shade ();
+ 		pro.attach (camera, which);
+@@ -1011,7 +1291,6 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 		show_flash ();
+ 		arrange ();
+ 		turn ();
+-		stack.visible_child_name = "view";
+ 		shutter.sensitive = true;
+ 		seen = 0;
+ 		if (tick == 0)
+@@ -1031,6 +1310,7 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 		if (view.live) {
+ 			Ppp.mark ("window: live picture");
+ 			clock.after_paint.disconnect (painted);
++			Ppp.hurry (false);
+ 		}
+ 	}
+ 
+@@ -1103,7 +1383,36 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 			say (long_text + rest);
+ 	}
+ 
++	/* cameras being closed, of all windows; the program does not end before they are */
++	public static int going;
++
++	/* it takes 0.1 to 0.3 s to put everything back */
++	private void let_go (owned Ppp.Camera c) {
++		AtomicInt.inc (ref going);
++		var gone = (owned) c;
++		new Thread<void*> ("close", () => {
++			/* a night photo that has been begun is taken to its end */
++			for (int i = 0; i < 60 && gone.is_taking (); i++)
++				Thread.usleep (50000);
++			gone = null;
++			Opening.given_back ();
++			Ppp.mark ("camera: gone");
++			AtomicInt.add (ref going, -1);
++			return null;
++		});
++	}
++
++	/* for a while: what was seen last is kept, but only to be guessed at, and in memory alone */
++	public void rest () {
++		view.blur ();
++		stop ();
++	}
++
+ 	private void stop () {
++		wanted = false;
++		if (opening != null)
++			AtomicInt.set (ref opening.unwanted, 1);
++		Ppp.hurry (false);
+ 		Ppp.mark ("camera: stops");
+ 		cancel_countdown ();
+ 		torch.active = false;
+@@ -1122,7 +1431,10 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 			film ();
+ 		pro.attach (null, which);
+ 		view.release ();
+-		camera = null;
++		let_go ((owned) camera);
++		if (tick != 0)
++			view.remove_tick_callback (tick); /* it would go on at sixty a second in a hidden window */
++		tick = 0;
+ 		Ppp.mark ("camera: stopped");
+ 		busy.visible = false;
+ 	}
+@@ -1206,17 +1518,25 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 		var slow = mode > PORTRAIT;
+ 		if (slow && slow_shots++ == 0)
+ 			slow_awake = application.inhibit (this, Gtk.ApplicationInhibitFlags.IDLE, "Идёт съёмка");
++		/* a portrait lies beside its photo, and is the one to look at */
++		var shown = mode == PORTRAIT && which == 0 ? path.replace (".jpg", "_PORTRAIT.jpg") : path;
++		var before = last_path;
++		coming (shown);
++		var now_here = visit;
+ 		camera.shoot (path, exif_orientation (), sweep ? Ppp.Mode.PANORAMA : mode == PHOTO && settings.fast ? Ppp.Mode.FAST : mode == TRIPOD && !front && settings.still > 0 ? (settings.still == 1 ? Ppp.Mode.WATER : Ppp.Mode.TRAILS) : KINDS[mode], settings.raw, (p, error, seconds, used) => {
+ 			if (slow && --slow_shots == 0 && slow_awake != 0) {
+ 				application.uninhibit (slow_awake);
+ 				slow_awake = 0;
+ 			}
++			if (now_here != visit)
++				return;
+ 			if (error != null)
+ 				toasts.add_toast (new Adw.Toast (error));
+ 			if (error == null || FileUtils.test (p, FileTest.EXISTS)) { /* a portrait without its blur is still a photo */
+-				took (p);
++				came (shown, p);
+ 				show_last.begin (p);
+-			}
++			} else
++				came (shown, before);
+ 		});
+ 	}
+ 
+@@ -1229,11 +1549,19 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 			awake = 0;
+ 			modes.sensitive = flip.sensitive = duo.sensitive = true;
+ 			steady ();
++			var before = last_path;
++			var file = filmed;
++			coming (file);
++			thumb.icon_name = "camera-video-symbolic";
++			thumb.custom_image = view.glance ();
++			var now_here = visit;
+ 			camera.stop_recording ((p, error, seconds, frames) => {
++				Ppp.mark ("film: done");
++				if (now_here != visit)
++					return;
+ 				if (error != null)
+ 					toasts.add_toast (new Adw.Toast (error));
+-				else
+-					video_done (p);
++				came (file, error == null || FileUtils.test (file, FileTest.EXISTS) ? file : before);
+ 			});
+ 			details.visible = settings.details;
+ 			show_kinds ();
+@@ -1244,6 +1572,7 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 		buzz (); /* before the sound of the film begins */
+ 		/* the encoder and the sound need 0.2 s to begin: meanwhile the viewfinder goes on */
+ 		var path = Path.build_filename (dir, "VID_" + new DateTime.now_local ().format ("%Y%m%d_%H%M%S") + ".mp4");
++		filmed = path;
+ 		var turn = exif_orientation ();
+ 		string? wrong = null;
+ 		Ppp.film_slow (settings.slow, settings.twice);
+@@ -1288,26 +1617,53 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 		show_kinds ();
+ 	}
+ 
+-	private void video_done (string path) {
+-		Ppp.mark ("film: done");
+-		took (path);
+-		thumb.custom_image = null;
+-		thumb.icon_name = "camera-video-symbolic";
++	private string? filmed;
++
++	/* From the shutter or the end of a film on the button is about the new one; whoever opens it says that it is not ready. */
++	private void coming (string path) {
+ 		last_path = path;
+ 		last.sensitive = true;
++		took (path);
++	}
++
++	/* now it is there, or something else in its place */
++	private void came (string awaited, string? path) {
++		if (path != awaited) {
++			string[] all = {};
++			foreach (var t in taken)
++				if (t != awaited)
++					all += t;
++				else if (path != null && !(path in taken))
++					all += path;
++			taken = all;
++			if (last_path == awaited) {
++				last_path = path;
++				last.sensitive = path != null;
++				if (away && path != null)
++					show_file.begin (path); /* the gallery waits for the other one */
++			}
++		}
++		var r = toasts.child as Review;
++		if (r != null)
++			r.came (awaited, path);
+ 	}
+ 
+ 	/* a rough picture at once; the real one replaces it when it is ready */
+ 	private void show_quick (Bytes rgb, int w, int h, int orientation) {
++		if (camera == null)
++			return;
+ 		var pix = new Gdk.Pixbuf.from_bytes (rgb, Gdk.Colorspace.RGB, false, 8, w, h, w * 3);
+ 		var turned = pix.rotate_simple (orientation == 6 ? Gdk.PixbufRotation.CLOCKWISE : orientation == 8 ? Gdk.PixbufRotation.COUNTERCLOCKWISE : orientation == 3 ? Gdk.PixbufRotation.UPSIDEDOWN : Gdk.PixbufRotation.NONE);
+ 		thumb.custom_image = Gdk.Texture.for_pixbuf (turned);
+ 	}
+ 
+ 	private async void show_last (string path) {
++		var now_here = visit;
+ 		try {
+ 			var stream = yield File.new_for_path (path).read_async ();
+ 			var pix = yield new Gdk.Pixbuf.from_stream_at_scale_async (stream, 216, 216, true, null);
++			if (now_here != visit || last_path != null && last_path != path)
++				return; /* there is a newer one */
+ 			thumb.custom_image = Gdk.Texture.for_pixbuf (pix.apply_embedded_orientation ());
+ 			Ppp.mark ("last: thumbnail");
+ 			last_path = path;
+@@ -1329,7 +1685,7 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 		} catch (Error e) {
+ 			return; /* no photos yet */
+ 		}
+-		if (best != null)
++		if (best != null && last_path == null)
+ 			show_last.begin (dir.get_child (best).get_path ());
+ 	}
+ 
+-- 
+2.50.1
+

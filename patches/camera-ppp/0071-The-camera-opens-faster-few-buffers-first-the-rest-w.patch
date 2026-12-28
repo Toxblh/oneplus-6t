@@ -1,0 +1,118 @@
+From 8d333c81359b51fcf7bdf7f41d8861c455247a44 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Mon, 28 Dec 2026 01:47:50 +0000
+Subject: [PATCH] The camera opens faster: few buffers first, the rest while
+ the sensor wakes up; memory goes back when it closes
+
+---
+ src/camera.c | 26 ++++++++++++++++++++------
+ src/camera.h |  2 ++
+ src/ppp.vapi |  3 +++
+ 3 files changed, 25 insertions(+), 6 deletions(-)
+
+diff --git a/src/camera.c b/src/camera.c
+index cae888f..9cad03c 100644
+--- a/src/camera.c
++++ b/src/camera.c
+@@ -1,4 +1,6 @@
+ #include "camera-private.h"
++#include <malloc.h>
++#include <sched.h>
+ #include <glib/gstdio.h>
+ #include "astro.h"
+ #include "ultrahdr.h"
+@@ -185,16 +187,21 @@ gboolean ppp_stream(PppCamera *c, GError **error)
+ 	c->stride = f.fmt.pix_mp.plane_fmt[0].bytesperline; if (c->m->camss) { c->rstride = c->stride; c->stride = c->w * 2; } /* the unpacked copy */
+ 	struct v4l2_ext_control x = { .id = V4L2_CID_PIXEL_RATE }; struct v4l2_ext_controls xs = { .which = V4L2_CTRL_WHICH_CUR_VAL, .count = 1, .controls = &x };
+ 	if (ioctl(c->sfd, VIDIOC_G_EXT_CTRLS, &xs)) FAIL("Сенсор не отвечает"); c->line_us = (c->rw + ppp_get_ctrl(c->sfd, V4L2_CID_HBLANK)) * 1e6 / x.value64;
+-	struct v4l2_requestbuffers r = { .count = c->second ? c->nb : NBUF, .type = CAPTURE, .memory = V4L2_MEMORY_MMAP }; if (ioctl(c->vfd, VIDIOC_REQBUFS, &r)) FAIL("Не хватило памяти для буферов камеры");
+-	c->nb = MIN(r.count, NBUF); if (c->nb < (c->second ? 14 : HOLD + 6)) { errno = ENOMEM; FAIL("Не хватило памяти для буферов камеры"); }
+-	for (int i = 0; i < c->nb; i++) {
++	/* half a gigabyte in all takes 50 ms to clear: a few are enough to begin with, the rest comes while the sensor wakes up */
++	const int want = c->second ? c->nb : NBUF; struct v4l2_requestbuffers r = { .count = c->film ? want : MIN(want, 8), .type = CAPTURE, .memory = V4L2_MEMORY_MMAP }; if (ioctl(c->vfd, VIDIOC_REQBUFS, &r)) FAIL("Не хватило памяти для буферов камеры");
++	c->nb = MIN(r.count, NBUF); int have = 0;
++more:
++	for (int i = have; i < c->nb; i++) {
+ 		struct v4l2_plane p = { 0 }; struct v4l2_buffer b = { .index = i, .type = CAPTURE, .memory = V4L2_MEMORY_MMAP, .length = 1, .m.planes = &p }; struct v4l2_exportbuffer e = { .type = CAPTURE, .index = i, .flags = O_RDWR | O_CLOEXEC };
+ 		if (ioctl(c->vfd, VIDIOC_QUERYBUF, &b) || ioctl(c->vfd, VIDIOC_EXPBUF, &e)) FAIL("Буферы камеры недоступны");
+ 		c->b[i].len = p.length; c->b[i].fd = e.fd; if (!ppp_queue(c, i)) FAIL("Буферы камеры недоступны");
+ 	}
+ 	/* to map them takes a tenth of a second, as long as the sensor needs for its first picture: at the same time */
+-	int t = CAPTURE; ppp_mark("camera: buffers are there"); if (ioctl(c->vfd, VIDIOC_STREAMON, &t)) FAIL("Поток камеры не запустился");
+-	ppp_mark("camera: sensor on");
++	if (!have) {
++		int t = CAPTURE; ppp_mark("camera: buffers are there"); if (ioctl(c->vfd, VIDIOC_STREAMON, &t)) FAIL("Поток камеры не запустился");
++		ppp_mark("camera: sensor on"); have = c->nb; struct v4l2_create_buffers n = { .count = want - have, .memory = V4L2_MEMORY_MMAP, .format = f };
++		if (have < want && !ioctl(c->vfd, VIDIOC_CREATE_BUFS, &n) && (int) n.index == have) { c->nb = MIN(have + n.count, NBUF); goto more; } }
++	if (c->nb < (c->second ? 14 : HOLD + 6)) { errno = ENOMEM; FAIL("Не хватило памяти для буферов камеры"); }
+ 	for (int i = 0; i < c->nb; i++) {
+ 		c->b[i].map = mmap(NULL, c->b[i].len, PROT_READ, MAP_SHARED, c->b[i].fd, 0) /* not of the video node: a mapping of that keeps it busy until it is gone */; if (c->b[i].map == MAP_FAILED) { c->b[i].map = NULL; FAIL("Буферы камеры недоступны"); }
+ 		if (c->m->camss) { c->b[i].raw = c->b[i].map; if (c->second) c->b[i].map = NULL; else if (!(c->b[i].map = g_try_malloc((size_t) c->stride * c->h))) { errno = ENOMEM; FAIL("Не хватило памяти для буферов камеры"); } }
+@@ -1298,6 +1305,12 @@ static const char *CSRC = "#version 300 es\n%s\nprecision mediump float;in highp
+ 	/* What stands still is cleaned by time alone, its neighbours would only blur it; and is shown a little crisper than it is kept, by the
+ 	 * edges of the clean past, not by the noise of now. */
+ 	"o=vec4(mix(b,mix(a.rgb,c,smoothstep(.17,.45,take)),take),1.);vec3 h=b-.25*(b0+texture(before,q1.xy+went).rgb+texture(before,q1.zw+went).rgb);seen=vec4(o.rgb+crisp*(1.-take)*dot(h,Y),1.);}";
++/* The clock of the processor follows the work a few hundredths of a second late: an opening is over by then. Asked for here (utilisation clamp) it is there at once */
++void ppp_hurry(gboolean on)
++{
++	struct sched_attr a = { .size = sizeof a, .sched_flags = 0x01 | 0x08 | 0x10 | 0x20 /* reset on fork, keep policy and parameters, the lower clamp */, .sched_util_min = on ? 1024 : 0 };
++	if (sched_setattr(0, &a, 0)) { static gboolean said; if (!said) g_message("no hurry: %s", g_strerror(errno)); said = TRUE; }
++}
+ /* PPP_MARK=1: when things happen, in ms of the monotonic clock, for tools/start.sh */
+ void ppp_mark(const char *what)
+ {
+@@ -1502,6 +1515,7 @@ guint ppp_camera_get_sequence(PppCamera *c) { return c->video ? ({ g_mutex_lock(
+ char *ppp_camera_get_failure(PppCamera *c) { if (!g_mutex_trylock(&c->lock)) return NULL; char *s = g_strdup(c->failure); g_mutex_unlock(&c->lock); return s; }
+ PppFocus ppp_camera_get_focus(PppCamera *c) { return c->fstate; }
+ void ppp_pending_add(int n) { g_atomic_int_add(&pending, n); }
++gboolean ppp_camera_is_taking(PppCamera *c) { g_mutex_lock(&c->lock); const gboolean on = c->want || c->nfrozen; g_mutex_unlock(&c->lock); return on; }
+ int ppp_get_pending(void) { return g_atomic_int_get(&pending); }
+ void ppp_camera_focus_at(PppCamera *c, double x, double y)
+ {
+@@ -1533,7 +1547,7 @@ char *ppp_camera_describe(PppCamera *c)
+ 	if (!c->said || g_mutex_trylock(&c->lock)) { gboolean first = !c->said; g_free(c->said); if (first) g_mutex_lock(&c->lock); c->said = g_strdup_printf("%.0f к/с  1/%.0f  ISO %.0f  фокус %d  рука %.1f", c->fps, 1e6 / MAX(c->us, 1), c->gain * 100, c->fpos, c->speed * 10); g_mutex_unlock(&c->lock); } return g_strdup(c->said);
+ }
+ /* more than a gigabyte of a photo's buffers takes 0.15 s to unmap: the next mode need not wait for it */
+-static gpointer give_back(gpointer p) { Buf *b = p; for (int i = 0; i < NBUF; i++) { if (b[i].raw) { munmap(b[i].raw, b[i].len); g_free(b[i].map); } else if (b[i].map) munmap(b[i].map, b[i].len); } g_free(b); return NULL; }
++static gpointer give_back(gpointer p) { Buf *b = p; for (int i = 0; i < NBUF; i++) { if (b[i].raw) { munmap(b[i].raw, b[i].len); g_free(b[i].map); } else if (b[i].map) munmap(b[i].map, b[i].len); } g_free(b); malloc_trim(0); /* the application stays, its memory need not */ return NULL; }
+ /* What was found stays for the next time, the next mode and the next start of the app: the place of the lens, the light and its colour, by
+  * camera and by kind of picture. A guess to begin with, corrected by the first picture; without it every opening began in the same dark. */
+ static struct { int lens, mate; /* and where the other rear lens was then */ float ev[2], rg, bg; gint64 at; int proved; } last[3] = { { .lens = 135, .mate = 275 }, { .lens = 240 }, { .lens = 275, .mate = 135 } }; /* far off; each lens has its own scale, both take a step for a micrometre */
+diff --git a/src/camera.h b/src/camera.h
+index 83f5de1..5b6fcc0 100644
+--- a/src/camera.h
++++ b/src/camera.h
+@@ -65,7 +65,9 @@ char *ppp_camera_describe(PppCamera *c);
+ void ppp_camera_shoot(PppCamera *c, const char *path, int orientation, PppMode mode, gboolean keep_raw, PppDone done, gpointer data);
+ /* Lens covered: 16 dark frames at full gain, whatever shines is a defect. path in done: summary text. */
+ void ppp_camera_calibrate(PppCamera *c, PppDone done, gpointer data);
++void ppp_hurry(gboolean on);                           /* this thread runs at the full pace of the big cores, those it starts do not */
+ void ppp_mark(const char *what);                      /* PPP_MARK=1: says when, on stderr */
++gboolean ppp_camera_is_taking(PppCamera *c);          /* a photo whose pictures are not all there yet */
+ int ppp_get_pending(void);                            /* photos being developed; they survive ppp_camera_free */
+ gboolean ppp_camera_record(PppCamera *c, const char *path, int orientation, GError **error);   /* video mode only */
+ void ppp_camera_stop_recording(PppCamera *c, PppDone done, gpointer data);
+diff --git a/src/ppp.vapi b/src/ppp.vapi
+index bc88d69..4144e48 100644
+--- a/src/ppp.vapi
++++ b/src/ppp.vapi
+@@ -30,6 +30,8 @@ namespace Ppp {
+ 	public bool film_get_sound (out double left, out double right);
+ 	[CCode (cname = "ppp_films_mend_later", cheader_filename = "keep.h")]
+ 	public void films_mend_later (string dir);
++	[CCode (cname = "ppp_hurry")]
++	public void hurry (bool on);
+ 	[CCode (cname = "ppp_mark")]
+ 	public void mark (string what);
+ 	[CCode (cname = "ppp_get_pending")]
+@@ -67,6 +69,7 @@ namespace Ppp {
+ 		public void set_aids (int aids, double zebra);
+ 		public bool get_bars ([CCode (array_length = false)] float[] bars);
+ 		public void set_dng (bool on);
++		public bool is_taking ();
+ 		public double get_progress ();
+ 		public void move_lens (int position);
+ 		public Focus get_focus ();
+-- 
+2.50.1
+

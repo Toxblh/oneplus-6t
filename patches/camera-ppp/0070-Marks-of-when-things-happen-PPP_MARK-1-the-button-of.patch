@@ -1,0 +1,311 @@
+From 8df08758a55fbcd0660304257624dd7e60fbc083 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Mon, 28 Dec 2026 01:47:50 +0000
+Subject: [PATCH] Marks of when things happen, PPP_MARK=1; the button of the
+ last picture as an action
+
+---
+ src/camera.c        | 26 ++++++++++++++++----------
+ src/camera.h        |  1 +
+ src/main.vala       |  3 +++
+ src/ppp.vapi        |  2 ++
+ src/video.c         |  8 ++++----
+ src/viewfinder.vala |  2 ++
+ src/window.vala     | 29 ++++++++++++++++++++++++++++-
+ 7 files changed, 56 insertions(+), 15 deletions(-)
+
+diff --git a/src/camera.c b/src/camera.c
+index af8a559..cae888f 100644
+--- a/src/camera.c
++++ b/src/camera.c
+@@ -193,7 +193,8 @@ gboolean ppp_stream(PppCamera *c, GError **error)
+ 		c->b[i].len = p.length; c->b[i].fd = e.fd; if (!ppp_queue(c, i)) FAIL("Буферы камеры недоступны");
+ 	}
+ 	/* to map them takes a tenth of a second, as long as the sensor needs for its first picture: at the same time */
+-	int t = CAPTURE; if (ioctl(c->vfd, VIDIOC_STREAMON, &t)) FAIL("Поток камеры не запустился");
++	int t = CAPTURE; ppp_mark("camera: buffers are there"); if (ioctl(c->vfd, VIDIOC_STREAMON, &t)) FAIL("Поток камеры не запустился");
++	ppp_mark("camera: sensor on");
+ 	for (int i = 0; i < c->nb; i++) {
+ 		c->b[i].map = mmap(NULL, c->b[i].len, PROT_READ, MAP_SHARED, c->b[i].fd, 0) /* not of the video node: a mapping of that keeps it busy until it is gone */; if (c->b[i].map == MAP_FAILED) { c->b[i].map = NULL; FAIL("Буферы камеры недоступны"); }
+ 		if (c->m->camss) { c->b[i].raw = c->b[i].map; if (c->second) c->b[i].map = NULL; else if (!(c->b[i].map = g_try_malloc((size_t) c->stride * c->h))) { errno = ENOMEM; FAIL("Не хватило памяти для буферов камеры"); } }
+@@ -948,13 +949,13 @@ static void sweep_make(Shot *s)
+ 	}
+ 	g_free(rgb); for (int i = 0; i < s->n; i++) g_free(s->f[i]); const gint64 t0 = g_get_monotonic_time(); if (n > 1) k = pano_join(im, n, w, h, e->focal / 2, s->at, &o, &ow, &oh); for (int i = 0; i < n; i++) g_free(im[i]);
+ 	if (k < 2) s->error = g_strdup("Панорама не сложилась: ведите телефон плавно в одну сторону"); else { gulong z; s->orient = 1; guint8 *j = pack_jpeg(s, o, 3, (gsize) ow * 3, ow, oh, 93, &z); GError *x = NULL; if (!g_file_set_contents(s->path, (char *) j, z, &x)) { s->error = g_strdup_printf("Не удалось сохранить снимок: %s", x->message); g_error_free(x); } free(j); }
+-	free(o); s->used = k; s->secs = (g_get_monotonic_time() - s->t0) / 1e6; g_message("panorama: %d of %d pictures, %dx%d, joined in %.1f s", k, s->n, k ? ow : 0, k ? oh : 0, (g_get_monotonic_time() - t0) / 1e6); g_idle_add(finished, s);
++	free(o); s->used = k; s->secs = (g_get_monotonic_time() - s->t0) / 1e6; g_message("panorama: %d of %d pictures, %dx%d, joined in %.1f s", k, s->n, k ? ow : 0, k ? oh : 0, (g_get_monotonic_time() - t0) / 1e6); ppp_mark("photo: saved"); g_idle_add(finished, s);
+ }
+ typedef struct { Shot *s; char *path; const guint8 *rgb; PppReport r; } Save;
+ static gpointer save(gpointer p) { Save *o = p; return GINT_TO_POINTER(write_jpeg(o->s, o->path, o->rgb, &o->r, NULL)); }
+ static void work(gpointer p, gpointer data)
+ {
+-	(void) data; Shot *s = p; if (s->pano) { sweep_make(s); return; } if (s->dark) { calibrate(s); for (int i = 0; i < s->n; i++) g_free(s->f[i]); g_idle_add(finished, s); return; } const PppEngine *e = s->m->eng; guint8 *rgb = g_try_malloc((size_t) e->out_w * e->out_h * 3); PppShot in = { s->gain * s->ease, s->rg, s->bg, s->ev, s->zoom >= ZOOMED ? 2 : 0, 10, s->plain, s->nlong, s->ratio, s->gain * s->ease }; if (s->spot[0] > 0) { const float a = s->face > 0 ? CLAMP(s->face / 2, .03f, .2f) : .08f, b = a * e->w / e->h; face_box(s->face, s->spot[0], s->spot[1], e, in.face); memcpy(in.spot, (float[4]) { MAX(s->spot[0] - a, 0), MAX(s->spot[1] - b, 0), MIN(s->spot[0] + a, 1), MIN(s->spot[1] + b, 1) }, sizeof in.spot); } in.shade = s->shade; in.white = s->white; in.x0 = s->x0; in.y0 = s->y0; if (s->m == &s->win && s->spot[0] > 0) for (int i = 0; i < 4; i++) { in.spot[i] = CLAMP(i & 1 ? (in.spot[i] * OF519.h - s->y0) / e->h : (in.spot[i] * OF519.w - s->x0) / e->w, 0, 1); if (s->face > 0) in.face[i] = i & 1 ? (in.face[i] * OF519.h - s->y0) / e->h : (in.face[i] * OF519.w - s->x0) / e->w; } PppReport r = { 0 };
++	(void) data; Shot *s = p; ppp_mark("photo: developed"); if (s->pano) { sweep_make(s); return; } if (s->dark) { calibrate(s); for (int i = 0; i < s->n; i++) g_free(s->f[i]); g_idle_add(finished, s); return; } const PppEngine *e = s->m->eng; guint8 *rgb = g_try_malloc((size_t) e->out_w * e->out_h * 3); PppShot in = { s->gain * s->ease, s->rg, s->bg, s->ev, s->zoom >= ZOOMED ? 2 : 0, 10, s->plain, s->nlong, s->ratio, s->gain * s->ease }; if (s->spot[0] > 0) { const float a = s->face > 0 ? CLAMP(s->face / 2, .03f, .2f) : .08f, b = a * e->w / e->h; face_box(s->face, s->spot[0], s->spot[1], e, in.face); memcpy(in.spot, (float[4]) { MAX(s->spot[0] - a, 0), MAX(s->spot[1] - b, 0), MIN(s->spot[0] + a, 1), MIN(s->spot[1] + b, 1) }, sizeof in.spot); } in.shade = s->shade; in.white = s->white; in.x0 = s->x0; in.y0 = s->y0; if (s->m == &s->win && s->spot[0] > 0) for (int i = 0; i < 4; i++) { in.spot[i] = CLAMP(i & 1 ? (in.spot[i] * OF519.h - s->y0) / e->h : (in.spot[i] * OF519.w - s->x0) / e->w, 0, 1); if (s->face > 0) in.face[i] = i & 1 ? (in.face[i] * OF519.h - s->y0) / e->h : (in.face[i] * OF519.w - s->x0) / e->w; } PppReport r = { 0 };
+ 	const gboolean portrait = s->two != NULL; if (portrait) g_atomic_int_inc(&blurring); black_fix(s); g_free(s->seen); s->seen = NULL;
+ 	if (s->two && rgb && (in.rgb2 = g_try_malloc((size_t) e->out_w * e->out_h * 3))) { Portrait *p = s->two; p->e = e; p->rgb = rgb; p->orient = s->orient; p->main = in.superres == 2 ? s->f : NULL; in.merged = ppp_portrait_merged; in.again = ppp_portrait_again; in.data = p; }
+ 	if (s->raw) { /* the burst itself, for tools/develop and the lab scripts */
+@@ -1089,7 +1090,7 @@ static gpointer run(gpointer p)
+ 		g_mutex_lock(&c->lock);
+ 		gint64 t = ppp_stamp(&b); double ms = c->last ? (t - c->last) / 1e3 : 0; if (c->last && t > c->last) c->fps += .1 * (1e6 / (t - c->last) - c->fps); c->last = t; zoom_step(c, t, c->film ? 1e3 / c->film->fps : ms);
+ 		if (c->settle && t > c->asked && --c->settle == 0) { c->us = c->tus; c->gain = c->tgain; } /* frames that waited in the queue while a burst was copied are older than the change: a lit one passed for black, and night photos turned green */
+-		q->us = c->us; q->gain = c->gain; q->focus = c->fpos; q->steady = !c->settle && !c->fwait; q->seq = ++c->seq; q->id = b.sequence; q->at = t;
++		q->us = c->us; q->gain = c->gain; q->focus = c->fpos; q->steady = !c->settle && !c->fwait; q->seq = ++c->seq; if (q->seq == 1) ppp_mark("camera: first picture"); q->id = b.sequence; q->at = t;
+ 		Shot *w = c->want;
+ 		if (w && w->flash && w->n < w->target && !flash_step(c, w, t)) w = NULL;
+ 		if (w) { if (c->settle || c->fwait || (w->two && !w->n && !ppp_second_ready(c->two) && g_get_monotonic_time() - w->t0 < 2500000) /* the second camera is starting */ || (!w->n && (c->fstate == PPP_FOCUS_SEEKING || c->climb || c->fine) && g_get_monotonic_time() - w->t0 < 1500000) /* a burst stops the lens where it is: not halfway up */) w = NULL; else if (c->wskip) { c->wskip--; w = NULL; } }
+@@ -1297,6 +1298,11 @@ static const char *CSRC = "#version 300 es\n%s\nprecision mediump float;in highp
+ 	/* What stands still is cleaned by time alone, its neighbours would only blur it; and is shown a little crisper than it is kept, by the
+ 	 * edges of the clean past, not by the noise of now. */
+ 	"o=vec4(mix(b,mix(a.rgb,c,smoothstep(.17,.45,take)),take),1.);vec3 h=b-.25*(b0+texture(before,q1.xy+went).rgb+texture(before,q1.zw+went).rgb);seen=vec4(o.rgb+crisp*(1.-take)*dot(h,Y),1.);}";
++/* PPP_MARK=1: when things happen, in ms of the monotonic clock, for tools/start.sh */
++void ppp_mark(const char *what)
++{
++	static int on = -1; if (on < 0) on = g_getenv("PPP_MARK") != NULL; if (on) fprintf(stderr, "mark %.1f %s\n", g_get_monotonic_time() / 1e3, what);
++}
+ guint ppp_program_gl(const char *vs, const char *fs, GError **error)
+ {
+ 	GLuint p = glCreateProgram(); GLint ok; char log[512] = "";
+@@ -1424,7 +1430,7 @@ gboolean ppp_camera_render(PppCamera *c, int w, int h, GError **error)
+ 	}
+ 	if (c->video) return ppp_video_render(c, w, h, error);
+ 	GLint screen; glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &screen); /* first: setting up leaves another one bound, and the first picture of a film was black */
+-	if (!c->gl) { if (!gl_setup(c, error)) return FALSE; glBindFramebuffer(GL_FRAMEBUFFER, screen); }
++	if (!c->gl) { ppp_mark("view: shaders"); if (!gl_setup(c, error)) return FALSE; ppp_mark("view: shaders are there"); glBindFramebuffer(GL_FRAMEBUFFER, screen); }
+ 	/* the newest frame stays out of the driver's hands for several more frames */
+ 	g_mutex_lock(&c->vlock); const View v = c->view; g_mutex_unlock(&c->vlock); int i = v.ok ? v.id : -1; float rg = v.rg, bg = v.bg, z = c->native ? c->zoom : c->zshown > 0 ? c->zshown : c->zoom, k = exp2f(c->ev) / MAX(v.white, .015f), map[6];
+ 	if (i >= 0 && v.mean > 0) k *= CLAMP(v.level / v.mean, .4f, 2.5f);
+@@ -1566,20 +1572,20 @@ static PppCamera *camera_new(int which, gboolean video, gboolean aside, GError *
+ 	if (video && g_getenv("PPP_ISP_FULL")) { static Model full; full = *c->m; full.vw = full.w; full.vh = full.h; full.sw = full.w & ~63; full.sh = full.h; c->m = &full; } /* experiment */
+ 	 if (!film || which) defects_load(c->m); c->steadiness = 1; c->vfd = c->sfd = c->lfd = c->pfd = c->ifd = c->ifd2 = c->phfd = -1; for (int i = 0; i < NBUF; i++) c->b[i].fd = -1;
+ 	g_mutex_init(&c->lock); g_mutex_init(&c->vlock); c->progress = -1; c->rg = .78f; c->bg = .4f; c->white = .5f; c->roix = c->roiy = .5f; c->rot = 1; c->zoom = c->zgoal = 1;
+-	if (!ppp_setup(c, error)) { ppp_camera_free(c); return NULL; }
+-	if (aside && g_getenv("PPP_PATTERN") && (ppp_set_ctrl(c->sfd, V4L2_CID_TEST_PATTERN, atoi(g_getenv("PPP_PATTERN"))) || ppp_get_ctrl(c->sfd, V4L2_CID_TEST_PATTERN) != atoi(g_getenv("PPP_PATTERN")))) { g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "the sensor has no such test pattern"); ppp_camera_free(c); return NULL; }
++	ppp_mark("camera: links"); if (!ppp_setup(c, error)) { ppp_camera_free(c); return NULL; }
++	ppp_mark("camera: exposure"); if (aside && g_getenv("PPP_PATTERN") && (ppp_set_ctrl(c->sfd, V4L2_CID_TEST_PATTERN, atoi(g_getenv("PPP_PATTERN"))) || ppp_get_ctrl(c->sfd, V4L2_CID_TEST_PATTERN) != atoi(g_getenv("PPP_PATTERN")))) { g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "the sensor has no such test pattern"); ppp_camera_free(c); return NULL; }
+ 	struct v4l2_ext_control x = { .id = V4L2_CID_PIXEL_RATE }; struct v4l2_ext_controls xs = { .which = V4L2_CTRL_WHICH_CUR_VAL, .count = 1, .controls = &x };
+ 	c->line_us = !ioctl(c->sfd, VIDIOC_G_EXT_CTRLS, &xs) && x.value64 ? (c->rw + ppp_get_ctrl(c->sfd, V4L2_CID_HBLANK)) * 1e6 / x.value64 : 10.519;
+ 	/* The front sensor smears lone pixels together, at high gain nearly all. Photos do better without; video keeps it, the ISP has nothing as good. */
+ 	c->plain = c->m->front && !video && !g_getenv("PPP_FILTER") && !ppp_set_ctrl(c->sfd, PPP_PIXEL_FILTER, 0); if (c->m->front && !c->plain) ppp_set_ctrl(c->sfd, PPP_PIXEL_FILTER, 1); c->m->eng->plain(c->plain || (film && c->film->fps > 30)); if (c->plain) g_message("front: the sensor's pixel filter is off");
+ 	two_exposures(c); c->hz = last_hz; c->tmax = 20000; c->tev = 120000; last_load(); typeof(*last) *l = &last[c->which]; const float ev = l->ev[film] > 0 ? l->ev[film] : l->ev[!film] /* the other kind of picture: close */; float us = 20000, gain = 6; if (ev > 0) { c->tev = ev; ppp_program(c, MIN(ev, 960000), c->tmax, &us, &gain); }
+ 	ppp_expose(c, us, gain); c->us = c->tus; c->gain = c->tgain; c->settle = 1; /* the first picture has it already */ if (l->rg > 0) { c->rg = c->rgoal = l->rg; c->bg = c->bgoal = l->bg; } int moved = which == 1 ? 0 : last[2 - c->which].lens - l->mate; if (abs(moved) < 40) moved = 0; /* the other camera has found another distance since; it finds the same one 35 steps off at times */ if (c->lfd >= 0) ppp_lens(c, l->lens + moved); c->proved = l->proved && l->at && abs(moved) < 8 && g_get_monotonic_time() - l->at < 60 * G_USEC_PER_SEC;
+-	if (video ? !ppp_video_start(c, error) : !ppp_stream(c, error)) { ppp_camera_free(c); return NULL; }
+-	if (film) { ppp_film_new(c); if (c->ifd >= 0) { ppp_isp_start(c, c->ifd, c->ifd2); c->ifd = c->ifd2 = -1; }
++	ppp_mark("camera: buffers"); if (video ? !ppp_video_start(c, error) : !ppp_stream(c, error)) { ppp_camera_free(c); return NULL; }
++	ppp_mark("camera: buffers mapped"); if (film) { ppp_film_new(c); if (c->ifd >= 0) { ppp_isp_start(c, c->ifd, c->ifd2); c->ifd = c->ifd2 = -1; }
+ 		if (!which && film_kind == FILM_4K60 && two_isps() && !c->isp && !g_getenv("PPP_NO_ISP")) { g_message("4K 60 by one ISP, of the middle of the sensor"); ppp_camera_free(c); alone = TRUE; c = ppp_camera_new(which, video || film, error); alone = FALSE; return c; } } if (c->phfd >= 0) { ppp_phase_start(c, c->phfd); c->phfd = -1; } c->slope = PD_STEP; c->fstate = c->lfd >= 0 && (!video || film) ? PPP_FOCUS_SEEKING : PPP_FOCUS_IDLE; c->fwait = c->lfd >= 0 ? 1 : 0; c->phased = g_get_monotonic_time() + G_USEC_PER_SEC / 2; /* the first grid comes with the third picture: no search until then */
+ 	/* sharpness alone cannot tell whether it is at its best without going to look: a lens left there a moment ago is trusted */
+ 	if (c->fstate == PPP_FOCUS_SEEKING && !c->phase && !c->m->pdaf && l->at && abs(moved) < 8 && g_get_monotonic_time() - l->at < 60 * G_USEC_PER_SEC) c->fstate = PPP_FOCUS_LOCKED;
+-	c->thread = g_thread_new("camera", video ? ppp_video_run : run, c); return c;
++	c->thread = g_thread_new("camera", video ? ppp_video_run : run, c); ppp_mark("camera: open"); return c;
+ }
+ PppCamera *ppp_camera_new(int which, gboolean video, GError **error) { return camera_new(which, video, FALSE, error); }
+ gboolean ppp_camera_add(PppCamera *c, int which, GError **error)
+diff --git a/src/camera.h b/src/camera.h
+index 0091ab0..83f5de1 100644
+--- a/src/camera.h
++++ b/src/camera.h
+@@ -65,6 +65,7 @@ char *ppp_camera_describe(PppCamera *c);
+ void ppp_camera_shoot(PppCamera *c, const char *path, int orientation, PppMode mode, gboolean keep_raw, PppDone done, gpointer data);
+ /* Lens covered: 16 dark frames at full gain, whatever shines is a defect. path in done: summary text. */
+ void ppp_camera_calibrate(PppCamera *c, PppDone done, gpointer data);
++void ppp_mark(const char *what);                      /* PPP_MARK=1: says when, on stderr */
+ int ppp_get_pending(void);                            /* photos being developed; they survive ppp_camera_free */
+ gboolean ppp_camera_record(PppCamera *c, const char *path, int orientation, GError **error);   /* video mode only */
+ void ppp_camera_stop_recording(PppCamera *c, PppDone done, gpointer data);
+diff --git a/src/main.vala b/src/main.vala
+index 7580e29..b2b014e 100644
+--- a/src/main.vala
++++ b/src/main.vala
+@@ -9,7 +9,9 @@ public class CameraPpp.App : Adw.Application {
+ 	}
+ 
+ 	protected override void startup () {
++		Ppp.mark ("app: starts");
+ 		base.startup ();
++		Ppp.mark ("app: GTK is there");
+ 		style_manager.color_scheme = Adw.ColorScheme.FORCE_DARK;
+ 		var css = new Gtk.CssProvider ();
+ 		css.load_from_resource ("/ru/toxblh/CameraPPP/style.css");
+@@ -39,6 +41,7 @@ public class CameraPpp.App : Adw.Application {
+ 
+ 	public static int main (string[] args) {
+ 		/* the viewfinder imports camera buffers into GLES textures */
++		Ppp.mark ("app: main");
+ 		Environment.set_application_name ("Camera-PPP");
+ 		/* the viewfinder is drawn by GL: handed over to Vulkan every picture cost the GPU as much again, and 4K 30 lost a fifth of its frames */
+ 		Environment.set_variable ("GSK_RENDERER", "gl", false);
+diff --git a/src/ppp.vapi b/src/ppp.vapi
+index c250f9d..bc88d69 100644
+--- a/src/ppp.vapi
++++ b/src/ppp.vapi
+@@ -30,6 +30,8 @@ namespace Ppp {
+ 	public bool film_get_sound (out double left, out double right);
+ 	[CCode (cname = "ppp_films_mend_later", cheader_filename = "keep.h")]
+ 	public void films_mend_later (string dir);
++	[CCode (cname = "ppp_mark")]
++	public void mark (string what);
+ 	[CCode (cname = "ppp_get_pending")]
+ 	public int pending ();
+ 	[Compact]
+diff --git a/src/video.c b/src/video.c
+index b8e9fcf..2789a5d 100644
+--- a/src/video.c
++++ b/src/video.c
+@@ -716,16 +716,16 @@ typedef struct { PppCamera *slow; /* a slowed film, written after its end */ GTh
+ static gboolean ended(gpointer p) { End *e = p; if (e->done) e->done(e->path, e->error, e->secs, e->frames, e->data); g_free(e->path); g_free(e->error); g_free(e); return G_SOURCE_REMOVE; }
+ static gpointer finish(gpointer p)
+ {
+-	End *e = p; if (e->film) g_thread_join(e->film);
++	End *e = p; if (e->film) g_thread_join(e->film); ppp_mark("film: all pictures given");
+ 	if (e->slow) { /* the camera is there until this thread is joined, see ppp_video_free */
+ 		PppCamera *c = e->slow; Video *v = c->v; g_message("video: %.1f s, %d pictures of %d in the store of %d MB, %" G_GUINT64_FORMAT " dropped; copy %.2f ms, at most %.1f; written after %.1f s", e->secs, (int) v->frames, v->wrote, (int) (v->slot * v->slots >> 20), v->lost, v->copy / MAX(v->wrote, 1), v->longest, (g_get_monotonic_time() - v->rec0) / 1e6 - e->secs);
+ 		if (v->fetch) g_thread_join(v->fetch); v->fetch = NULL; munmap(v->store, v->slot * v->slots); v->store = NULL; e->frames = v->frames; }
+ 	gst_app_src_end_of_stream(GST_APP_SRC(e->src)); gst_element_send_event(e->pipe, gst_event_new_eos());
+ 	GstBus *bus = gst_element_get_bus(e->pipe); GstMessage *m = gst_bus_timed_pop_filtered(bus, 8 * GST_SECOND, GST_MESSAGE_EOS | GST_MESSAGE_ERROR);
+-	if (!m) e->error = g_strdup("Видео не удалось завершить"); else if (GST_MESSAGE_TYPE(m) == GST_MESSAGE_ERROR) { GError *x = NULL; char *dbg = NULL; gst_message_parse_error(m, &x, &dbg); g_message("recording: %s: %s", x->message, dbg); g_free(dbg); e->error = g_strdup_printf("Запись прервалась: %s", x->message); g_error_free(x); }
++	ppp_mark("film: written"); if (!m) e->error = g_strdup("Видео не удалось завершить"); else if (GST_MESSAGE_TYPE(m) == GST_MESSAGE_ERROR) { GError *x = NULL; char *dbg = NULL; gst_message_parse_error(m, &x, &dbg); g_message("recording: %s: %s", x->message, dbg); g_free(dbg); e->error = g_strdup_printf("Запись прервалась: %s", x->message); g_error_free(x); }
+ 	if (m) gst_message_unref(m); gst_object_unref(bus); gst_element_set_state(e->pipe, GST_STATE_NULL); gst_object_unref(e->src); gst_object_unref(e->pipe);
+-	if (!e->error && ppp_keep(e->path, e->path)) { g_autofree char *notes = ppp_film_notes(e->path); unlink(notes); } /* else mended at the next start */
+-	if (e->slow) { g_mutex_lock(&e->slow->lock); e->slow->v->pipe = e->slow->v->src = NULL; g_mutex_unlock(&e->slow->lock); } ppp_pending_add(-1); g_idle_add(ended, e); return NULL;
++	ppp_mark("film: closed"); if (!e->error && ppp_keep(e->path, e->path)) { g_autofree char *notes = ppp_film_notes(e->path); unlink(notes); } /* else mended at the next start */
++	ppp_mark("film: on the storage"); if (e->slow) { g_mutex_lock(&e->slow->lock); e->slow->v->pipe = e->slow->v->src = NULL; g_mutex_unlock(&e->slow->lock); } ppp_pending_add(-1); g_idle_add(ended, e); return NULL;
+ }
+ /* The film thread still needs pipeline and source for up to half a second: waited for here, and the viewfinder goes on. */
+ static gpointer wind_up(gpointer p)
+diff --git a/src/viewfinder.vala b/src/viewfinder.vala
+index 51a9860..d65d3d3 100644
+--- a/src/viewfinder.vala
++++ b/src/viewfinder.vala
+@@ -12,6 +12,7 @@ public class CameraPpp.Viewfinder : Adw.Bin {
+ 	public Settings settings { get; construct; }
+ 	public int countdown { get; set; }
+ 	public double ev { get; private set; }
++	public bool live { get; private set; }     /* a picture of this camera has been drawn */
+ 	public bool locked { get; private set; }   /* focus and exposure stay on the spot */
+ 	public int turned { get; set; }            /* degrees for the countdown: phone on its side, screen not rotated */
+ 
+@@ -281,6 +282,7 @@ public class CameraPpp.Viewfinder : Adw.Bin {
+ 			return true;
+ 		try {
+ 			camera.render (area.get_width () * area.scale_factor, area.get_height () * area.scale_factor);
++			live = camera.get_sequence () > 0;
+ 		} catch (Error e) {
+ 			var text = e.message;
+ 			Idle.add (() => {
+diff --git a/src/window.vala b/src/window.vala
+index e22f98a..dd2132b 100644
+--- a/src/window.vala
++++ b/src/window.vala
+@@ -111,6 +111,7 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 		add_css_class ("camera");
+ 		this.locked = locked;
+ 		build ();
++		Ppp.mark ("window: built");
+ 		if (locked)
+ 			over_lock ();
+ 		add_actions ();
+@@ -134,7 +135,10 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 			});
+ 			return false;
+ 		});
+-		map.connect (start);
++		map.connect (() => {
++			get_frame_clock ().after_paint.connect (painted);
++			start ();
++		});
+ 		connect_services.begin ();
+ 		if (!locked)
+ 			find_last.begin ();
+@@ -371,10 +375,12 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 		last = new Gtk.Button () { child = thumb_turn, halign = CENTER, valign = CENTER, sensitive = false, tooltip_text = "Открыть последний снимок" };
+ 		last.add_css_class ("thumb");
+ 		last.clicked.connect (() => {
++			Ppp.mark ("last: pressed");
+ 			if (locked)
+ 				review ();
+ 			else if (last_path != null)
+ 				show_file (last_path);
++			Ppp.mark ("last: handed over");
+ 		});
+ 		busy = new Gtk.DrawingArea () { can_target = false };
+ 		busy.set_draw_func (draw_busy);
+@@ -498,6 +504,9 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 		a = new SimpleAction ("flip", null);
+ 		a.activate.connect (() => flip.clicked ());
+ 		add_action (a);
++		a = new SimpleAction ("last", null);
++		a.activate.connect (() => last.clicked ());
++		add_action (a);
+ 		a = new SimpleAction ("settings", null);
+ 		a.activate.connect (open_settings);
+ 		add_action (a);
+@@ -1013,6 +1022,18 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 			});
+ 	}
+ 
++	/* only while something is measured or awaited: the first frame, and the first with a live picture */
++	private bool shown;
++	private void painted (Gdk.FrameClock clock) {
++		if (!shown)
++			Ppp.mark ("window: first frame");
++		shown = true;
++		if (view.live) {
++			Ppp.mark ("window: live picture");
++			clock.after_paint.disconnect (painted);
++		}
++	}
++
+ 	private uint paints;
+ 	private void advance () {
+ 		var s = camera.get_sequence ();
+@@ -1083,6 +1104,7 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 	}
+ 
+ 	private void stop () {
++		Ppp.mark ("camera: stops");
+ 		cancel_countdown ();
+ 		torch.active = false;
+ 		zoom.close ();
+@@ -1101,6 +1123,7 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 		pro.attach (null, which);
+ 		view.release ();
+ 		camera = null;
++		Ppp.mark ("camera: stopped");
+ 		busy.visible = false;
+ 	}
+ 
+@@ -1160,6 +1183,7 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 			toasts.add_toast (new Adw.Toast ("Очередь снимков полна, подождите немного") { timeout = 2 });
+ 			return;
+ 		}
++		Ppp.mark ("photo: pressed");
+ 		if (!early)
+ 			buzz ();
+ 		early = camera.get_sequence () < 8; /* nothing is metered yet: advance() comes back here */
+@@ -1197,6 +1221,7 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 	}
+ 
+ 	private void film () {
++		Ppp.mark ("film: pressed");
+ 		if (camera.get_recorded () >= 0) {
+ 			shutter.remove_css_class ("recording");
+ 			if (awake != 0)
+@@ -1264,6 +1289,7 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 	}
+ 
+ 	private void video_done (string path) {
++		Ppp.mark ("film: done");
+ 		took (path);
+ 		thumb.custom_image = null;
+ 		thumb.icon_name = "camera-video-symbolic";
+@@ -1283,6 +1309,7 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 			var stream = yield File.new_for_path (path).read_async ();
+ 			var pix = yield new Gdk.Pixbuf.from_stream_at_scale_async (stream, 216, 216, true, null);
+ 			thumb.custom_image = Gdk.Texture.for_pixbuf (pix.apply_embedded_orientation ());
++			Ppp.mark ("last: thumbnail");
+ 			last_path = path;
+ 			last.sensitive = true;
+ 		} catch (Error e) {
+-- 
+2.50.1
+

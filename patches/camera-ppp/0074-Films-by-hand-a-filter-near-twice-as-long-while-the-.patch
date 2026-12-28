@@ -1,0 +1,258 @@
+From a2b5be9bd7f77eb3cfc5898d03e43cadbd978903 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Mon, 28 Dec 2026 01:47:51 +0000
+Subject: [PATCH] Films by hand: a filter near twice as long while the hand
+ only trembles
+
+In a turn the usual one takes over, before the turn is reached. No more
+pictures wait than before. PPP_CALM=0: the old way. PPP_WAY_LOG=FILE keeps
+the way of the camera in numbers, test-calm FILE works out both from it.
+
+Made-up hands, slow sway left, standing and walking: 4K60 -35 and -21 %,
+4K30 -19 and -10 %, 1080p60 -30 and -18 %, 1080p30 -27 and -14 %. The worst
+jolt of a turn is as it was within 0.2 px of 4096. Not tried on the phone.
+---
+ src/steady.c        | 15 +++++++++---
+ src/steady.h        |  3 ++-
+ src/video.c         | 30 +++++++++++++++++-------
+ tools/test-calm.c   | 57 ++++++++++++++++++++++++++++++++++++++++++---
+ tools/test-steady.c |  2 +-
+ 5 files changed, 91 insertions(+), 16 deletions(-)
+
+diff --git a/src/steady.c b/src/steady.c
+index 07723ca..d876004 100644
+--- a/src/steady.c
++++ b/src/steady.c
+@@ -73,14 +73,23 @@ out:;
+ /* Film position for frame n from the path around it, up to frame `last`: the value at n of the line that lies best among the weighted ones, not their
+  * mean. With a short look ahead the mean lags behind every pan, by 5 pictures in 4K 60; that ate the border, and the shake
+  * came through whole. Nine tenths of the lag: with all of it taken away the picture swings back more when a pan stops.
+- * `last` must be as far from n for every n: in a pan another distance is another place, and every second picture of 4K 60 stood 3 pixels aside. */
+-void steady_smooth(const float (*path)[3], int hist, unsigned n, unsigned first, unsigned last, int ahead, float sg, const float lim[3], float S[3])
++ * `last` must be as far from n for every n: in a pan another distance is another place, and every second picture of 4K 60 stood 3 pixels aside.
++ * taper, 0..1: how much less the last known pictures count. A long filter that ends there at once lets the shake of 3-8 Hz through. */
++void steady_smooth(const float (*path)[3], int hist, unsigned n, unsigned first, unsigned last, int ahead, float sg, float taper, const float lim[3], float S[3])
+ {
+ 	float pass[9][3];
+ 	/* average, keep within the border, then soften the corners that this makes */
+-	for (int i = -4; i <= 4; i++) { unsigned m = CLAMP((long long) n + i, first, last); double s[3] = { 0 }, r[3] = { 0 }, sw = 0, s1 = 0, s2 = 0; for (int j = -2 * ahead; j <= ahead; j++) { long long t = (long long) m + j; if (t < first || t > last) continue; double w = exp(-j * j / (2. * sg * sg)); for (int a = 0; a < 3; a++) { s[a] += w * path[t % hist][a]; r[a] += w * j * path[t % hist][a]; } sw += w; s1 += w * j; s2 += w * j * j; } const double det = sw * s2 - s1 * s1; for (int a = 0; a < 3; a++) { float p = path[m % hist][a]; pass[i + 4][a] = CLAMP((float) (s[a] / sw + (det > 1e-3 * sw * sw ? .9 * s1 / sw * (s1 * s[a] - sw * r[a]) / det : 0)), p - lim[a], p + lim[a]); } }
++	for (int i = -4; i <= 4; i++) { unsigned m = CLAMP((long long) n + i, first, last); double s[3] = { 0 }, r[3] = { 0 }, sw = 0, s1 = 0, s2 = 0; for (int j = -2 * ahead; j <= ahead; j++) { long long t = (long long) m + j; if (t < first || t > last) continue; const double u = j > 0 ? j / (last - m + 1.) : 0, w = exp(-j * j / (2. * sg * sg)) * (1 - taper * u * u); for (int a = 0; a < 3; a++) { s[a] += w * path[t % hist][a]; r[a] += w * j * path[t % hist][a]; } sw += w; s1 += w * j; s2 += w * j * j; } const double det = sw * s2 - s1 * s1; for (int a = 0; a < 3; a++) { float p = path[m % hist][a]; pass[i + 4][a] = CLAMP((float) (s[a] / sw + (det > 1e-3 * sw * sw ? .9 * s1 / sw * (s1 * s[a] - sw * r[a]) / det : 0)), p - lim[a], p + lim[a]); } }
+ 	for (int a = 0; a < 3; a++) { float s = 0, sw = 0; for (int i = 0; i < 9; i++) { float w = expf(-(i - 4) * (i - 4) / 8.f); s += w * pass[i][a]; sw += w; } float p = path[n % hist][a]; S[a] = CLAMP(s / sw, p - lim[a], p + lim[a]); }
+ }
++/* Is the hand turning or does it only tremble? P: where the camera is, was: where it was 12 steps, .4 s ago; went: the longest such way lately, in
++ * borders, kept by the caller, and late; returns the share of the turn, 0..1, that comes softly, over q steps twice. was_share: the one before. */
++float steady_turn(const float P[3], const float was[3], const float lim[3], float q, float *went, float *late, float was_share)
++{
++	/* walking sways more up and down, where the border is narrower */
++	*went = MAX(MAX(fabsf(P[0] - was[0]) / lim[0], .3f * fabsf(P[1] - was[1]) / lim[1]), *went * .94f);
++	*late += (CLAMP((*went - .15f) / .6f, 0, 1) - *late) / q; return was_share + (*late - was_share) / q;
++}
+ /* The sensor keeps time to a hair, the stamps of its pictures are off by 2 ms and up to 5: in a pan of 40 pixels a picture that is a jolt of 5.
+  * A sixteenth of the difference is followed, so sound and picture do not part; one or more pictures may be missing. */
+ long long steady_beat(long long was, long long t, double period)
+diff --git a/src/steady.h b/src/steady.h
+index 72e0ad1..67ebef6 100644
+--- a/src/steady.h
++++ b/src/steady.h
+@@ -3,4 +3,5 @@
+ int steady_motion(const unsigned char *p4, const unsigned char *p8, const unsigned char *q4, const unsigned char *q8, int W4, int H4, const float vel[3], float d[3]);
+ /* When a picture was taken, us, from when it is said to have been, t, and what this gave for the one before (0: none) */
+ long long steady_beat(long long was, long long t, double period);
+-void steady_smooth(const float (*path)[3], int hist, unsigned n, unsigned first, unsigned last, int ahead, float sigma, const float lim[3], float S[3]);
++void steady_smooth(const float (*path)[3], int hist, unsigned n, unsigned first, unsigned last, int ahead, float sigma, float taper, const float lim[3], float S[3]);
++float steady_turn(const float P[3], const float was[3], const float lim[3], float q, float *went, float *late, float was_share);
+diff --git a/src/video.c b/src/video.c
+index 2789a5d..df905df 100644
+--- a/src/video.c
++++ b/src/video.c
+@@ -34,7 +34,7 @@ struct Video {
+ 	int dump, dumped; guint8 *shot[16]; /* experiment: full ISP frames for tools/isp-photo.c */
+ 	struct { guint8 *map; size_t len; int fd; guint n; } b[NB]; int nb, held[2], nheld;
+ 	/* camera path: x, y in canvas px, roll in radians; index is the frame number % HIST */
+-	float path[HIST][3], soft[3]; gboolean blind[HIST]; /* the way to this one is a guess */ gint64 stamp[HIST], came, tick /* from one picture to the next, us */; guint n, unsure;  float rho, gain; int level;
++	float path[HIST][3], soft[3], turn[HIST] /* 0: at this step the hand only trembled, 1: a turn */, went, late; gboolean plain /* PPP_CALM=0: one filter for both */; FILE *way /* PPP_WAY_LOG */; gboolean blind[HIST]; /* the way to this one is a guess */ gint64 stamp[HIST], came, tick /* from one picture to the next, us */; guint n, unsure;  float rho, gain; int level;
+ 	guint8 *lum[2][2]; guint8 *low[2][2]; /* 4K: an eighth and a sixteenth of the picture, for the chosen thing alone */ float vel[3]; int fifo[NB], nfifo; gboolean stopping; GAsyncQueue *jobs; GQueue line; struct Encoder *enc; GThread *filmer, *film_thread;
+ 	struct rkisp1_params_cfg *par[NP]; size_t plen; gboolean pbusy[NP]; gboolean pon;
+ 	guint8 lin[256]; float linf[256];
+@@ -155,7 +155,7 @@ static void warp(const PppCamera *c, guint n, const float S[3], gboolean next, W
+ 	const Video *v = c->v; float k = CROP[v->level]; w->win[0] = c->m->sw * k; w->win[1] = w->win[0] * FH / FW; memset(w->a, 0, sizeof w->a * 3); if (!v->level) return;
+ 	const float *p = v->path[(n - 1) % HIST], *q = v->path[n % HIST], *r = v->path[(n + 1) % HIST]; for (int a = 0; a < 3; a++) { w->b[a] = q[a] - S[a]; w->a[a] = p[a] - S[a]; w->c[a] = (next ? r[a] : 2 * q[a] - p[a]) - S[a]; }
+ }
+-static void smooth(const PppCamera *c, guint n, guint first, guint last, float S[3]) { float lim[3]; room(c, lim); steady_smooth((const float (*)[3]) c->v->path, HIST, n, first, last, AHEAD, c->v->level == 2 ? 11 : 6, lim, S); }
++static void smooth(const PppCamera *c, guint n, guint first, guint last, float S[3]) { float lim[3]; room(c, lim); steady_smooth((const float (*)[3]) c->v->path, HIST, n, first, last, AHEAD, c->v->level == 2 ? 11 : 6, 0, lim, S); }
+ /* the viewfinder cannot wait for the future */
+ static void follow(PppCamera *c)
+ {
+@@ -387,7 +387,9 @@ static const char *TO_YUV = "precision highp float;out vec4 o;uniform sampler2D
+ void ppp_film_crop(PppCamera *c) { c->crop = c->film && STEADY(c) ? CROP[c->steadiness] : 0; }
+ void ppp_film_new(PppCamera *c)
+ {
+-	Video *v = c->v = g_new0(Video, 1); v->orient = 1; v->level = c->steadiness; ppp_film_crop(c); const PppEngine *e = c->m->eng;
++	Video *v = c->v = g_new0(Video, 1); v->orient = 1; v->level = c->steadiness; ppp_film_crop(c); const PppEngine *e = c->m->eng; const char *t = g_getenv("PPP_CALM"); v->plain = t && !atoi(t);
++	/* the way of the camera and of the film in numbers, tools/test-calm.c works the film out of it once more, the old way and the new */
++	if ((t = g_getenv("PPP_WAY_LOG")) && c->film->slow == 1 && !c->film->speed && (v->way = fopen(t, "w"))) { setvbuf(v->way, NULL, _IOFBF, 1 << 20); /* written when the camera closes, not while it films */ fprintf(v->way, "f %d %d %d %d %d %d %.4f %d\n", e->w, e->h, c->film->h, c->film->fps, v->level, c->bin, c->line_us, v->plain); }
+ 	if (CALM(c)) { for (int i = 0; i < 4; i++) v->lum[i / 2][i % 2] = g_malloc0((size_t) e->w * e->h / 16); c->quarter = g_malloc0((size_t) e->w * e->h / 8); }
+ 	else if (c->film->slow == 1) { for (int i = 0; i < 4; i++) v->low[i / 2][i % 2] = g_malloc0((size_t) e->w * e->h / 64); c->quarter = g_malloc0((size_t) e->w * e->h / 8); }
+ }
+@@ -411,6 +413,8 @@ static void path_add(PppCamera *c, const float d[3], gboolean sure)
+ {
+ 	Video *v = c->v; float lim[3]; film_room(c, lim); const guint n = ++v->n; const float *old = v->path[(n - 1) % HIST], g = v->level == 2 ? .035f : .07f; float *P = v->path[n % HIST]; v->blind[n % HIST] = !sure; v->unsure += !sure;
+ 	for (int a = 0; a < 3; a++) { v->vel[a] = d[a]; P[a] = old[a] + d[a]; const float x = P[a] - v->soft[a], f = fabsf(x) / lim[a]; v->soft[a] = CLAMP(v->soft[a] + x * MIN(g + .5f * f * f * f, 1), P[a] - lim[a], P[a] + lim[a]); }
++	v->turn[n % HIST] = steady_turn(P, v->path[(n > 12 ? n - 12 : 0) % HIST], lim, c->film->fps > 30 || c->film->h > 1080 ? 8 : 3 /* 1080p 30 looks further ahead */, &v->went, &v->late, v->turn[(n - 1) % HIST]);
++	if (v->way) fprintf(v->way, "p %.4f %.4f %.7f %d\n", d[0], d[1], d[2], sure);
+ }
+ static void half(const guint8 *s, int w, int h, guint8 *o) { for (int j = 0; j < h / 2; j++, s += 2 * w) for (int i = 0; i < w / 2; i++) *o++ = (s[2 * i] + s[2 * i + 1] + s[w + 2 * i] + s[w + 2 * i + 1] + 2) >> 2; }
+ /* 4K is measured at half the scale of 1080p, relative to the picture just as finely */
+@@ -437,19 +441,29 @@ void ppp_film_path(PppCamera *c)
+ }
+ gboolean ppp_film_step(const PppCamera *c, float d[3]) { const Video *v = c->v; if (!v || (!v->lum[0][0] && !v->low[0][0])) return FALSE; for (int a = 0; a < 3; a++) d[a] = v->vel[a]; return TRUE; }
+ void ppp_film_view(PppCamera *c, View *w) { const Video *v = c->v; if (v && STEADY(c)) for (int a = 0; a < 3; a++) { w->path[a] = v->path[v->n % HIST][a]; w->sway[a] = v->level ? w->path[a] - v->soft[a] : 0; } }
++/* Where the film is at step m. While the hand only trembles a filter near twice as long leaves two thirds of the slow sway; in a turn it would run
++ * into the border and swing back after it for long, so there the usual one takes over, before the turn begins: it is seen `ahead`. Both lie within the border, so what is
++ * between them does too. No more pictures are waited for than before. */
++static void film_spot(const PppCamera *c, guint m, guint first, guint last, int ahead, const float lim[3], float S[3])
++{
++	const Video *v = c->v; const float (*p)[3] = (const float (*)[3]) v->path, sg = (v->level == 2 ? 11 : c->film->fps > 30 ? 10 /* the look ahead is short */ : 6) * FAR(c) / (float) AHEAD, turn = v->turn[last % HIST];
++	steady_smooth(p, HIST, m, first, last, FAR(c), sg, 0, lim, S); if (v->plain || c->film->speed || !v->level || turn > .999f) return;
++	const float longer = c->film->fps > 30 ? 1.75f : 2; float l[3]; steady_smooth(p, HIST, m, first, last, lrintf(longer * FAR(c)), longer * sg, c->film->fps > 30 ? 0 : ahead == 12 && v->level == 2 ? .5f : ahead / 12.f, lim, l); for (int a = 0; a < 3; a++) S[a] = l[a] + turn * (S[a] - l[a]);
++}
+ /* frames whose future is known go to the film; with the lock held */
+ static void film_feed(PppCamera *c, gboolean all)
+ {
+-	Video *v = c->v; const gboolean fast = c->film->fps > 30; const int far = v->lum[0][0] ? FAR(c) : 8 /* 4K: of the 18 pictures the camera keeps, the rest are for the GPU */, ahead = !STEADY(c) ? 0 : v->level ? fast ? far / 2 : far : fast; RawJob *j; float lim[3]; film_room(c, lim);
++	Video *v = c->v; const gboolean fast = c->film->fps > 30; const int far = v->lum[0][0] ? FAR(c) : 8 /* 4K: of the 18 pictures the camera keeps, the rest are for the GPU */, ahead = !STEADY(c) ? 0 : v->level ? fast ? far / 2 : far : fast; RawJob *j; float lim[3]; film_room(c, lim); if (all && v->way) fputs("e\n", v->way);
+ 	while ((j = g_queue_peek_head(&v->line)) && (all || (int) (v->n - j->n) >= ahead + (j->between && v->level))) {
+-		g_queue_pop_head(&v->line); if (!all && !j->raw && g_async_queue_length(v->jobs) > (v->lum[0][0] ? 4 : v->level ? 8 : 12) /* 4K: the first pictures take 70 ms, the GPU is still slow; the camera keeps 18 */) { v->lost++; g_free(j); continue; }
++		g_queue_pop_head(&v->line); if (!all && !j->raw && g_async_queue_length(v->jobs) > (v->lum[0][0] ? 4 : v->level ? 8 : 12) /* 4K: the first pictures take 70 ms, the GPU is still slow; the camera keeps 18 */) { v->lost++; g_free(j); if (v->way) fputs("x\n", v->way); continue; }
+ 		if (STEADY(c)) { /* one that lies between two measured ones is halfway, on a curve through four: a line cut 13 % off a shake of 5 Hz */
+-			float S[2][3], P[2][3]; const guint first = v->n > HIST - 4 ? v->n - (HIST - 4) : 0; for (int k = 0; k < 2; k++) { const guint m = MIN(j->n + (j->between ? k : 0), v->n); memcpy(P[k], v->path[m % HIST], sizeof P[k]); steady_smooth((const float (*)[3]) v->path, HIST, m, first, MIN(m + ahead, v->n), FAR(c), (v->level == 2 ? 11 : fast ? 10 /* the look ahead is short */ : 6) * FAR(c) / (float) AHEAD, lim, S[k]); j->view.blind |= v->blind[m % HIST]; }
++			float S[2][3], P[2][3]; const guint first = v->n > HIST - 4 ? v->n - (HIST - 4) : 0; for (int k = 0; k < 2; k++) { const guint m = MIN(j->n + (j->between ? k : 0), v->n); memcpy(P[k], v->path[m % HIST], sizeof P[k]); film_spot(c, m, first, MIN(m + ahead, v->n), ahead, lim, S[k]); j->view.blind |= v->blind[m % HIST]; }
+ 			const float rows = c->m->eng->h * MAX(c->bin, 1) * c->line_us * 30 / 1e6f, *q[5]; const gboolean four = j->n > 2 && j->n + 2 <= v->n; for (int k = 0; k < 5 && four; k++) q[k] = v->path[(j->n + k - 2) % HIST];
+ 			for (int a = 0; a < 3; a++) {
+ 				j->view.path[a] = .5f * (P[0][a] + P[1][a]) + (four && j->between ? (q[2][a] + q[3][a] - q[1][a] - q[4][a]) / 16 : 0); j->view.sway[a] = v->level ? CLAMP(j->view.path[a] - .5f * (S[0][a] + S[1][a]), -lim[a], lim[a]) : 0;
+ 				/* how far it goes while the sensor reads its rows, as much as the border leaves; no more than 1.5 degrees, the IPE was tried up to that */
+ 				const float spare = MIN(MAX(lim[a] - fabsf(j->view.sway[a]), 0) * 2, .026f * c->m->eng->h); j->view.lean[a] = four && v->level && a < 2 ? CLAMP(rows * (j->between ? q[3][a] - q[2][a] : (10 * (q[3][a] - q[1][a]) - q[4][a] + q[0][a]) / 16), -spare, spare) : 0; } }
++		if (v->way && !j->raw) fprintf(v->way, "s %.4f %.4f %.7f\n", j->view.sway[0], j->view.sway[1], j->view.sway[2]);
+ 		g_async_queue_push(v->jobs, j);
+ 	}
+ }
+@@ -480,7 +494,7 @@ void ppp_film_push(PppCamera *c, int id, gint64 t, float mean, gboolean between)
+ 	Video *v = c->v; if (!v || !v->filmer) return; if (!c->view.ok) { if (c->film->slow > 1) v->wrote--; return; }
+ 	if (c->film->speed) { if (v->n % c->film->speed >= (guint) c->film->mean) return; if (v->wrote - g_atomic_int_get(&v->read) >= v->slots) { v->lost++; return; } if (!ppp_film_store(c, c->b[id].raw, t)) return; }
+ 	if (v->came && t > v->came) v->tick += (MIN(t - v->came, 100000) - v->tick) / 8; v->came = t;
+-	RawJob *j = g_new0(RawJob, 1); *j = (RawJob) { c->view, t, c->zshown > 0 ? c->zshown : c->zoom, c->ev, FALSE, between, v->n }; j->view.id = id; j->view.mean = mean; j->view.ts = t; if (c->film->speed) j->view.step *= c->film->speed / c->film->mean; if (c->film->slow > 1 || c->film->speed) { j->raw = v->store + (gsize) ((v->wrote - 1) % v->slots) * v->slot; j->view.id = 0; } g_queue_push_tail(&v->line, j); film_feed(c, FALSE);
++	RawJob *j = g_new0(RawJob, 1); *j = (RawJob) { c->view, t, c->zshown > 0 ? c->zshown : c->zoom, c->ev, FALSE, between, v->n }; j->view.id = id; j->view.mean = mean; j->view.ts = t; if (c->film->speed) j->view.step *= c->film->speed / c->film->mean; if (c->film->slow > 1 || c->film->speed) { j->raw = v->store + (gsize) ((v->wrote - 1) % v->slots) * v->slot; j->view.id = 0; } g_queue_push_tail(&v->line, j); if (v->way) fprintf(v->way, "j %d\n", between); film_feed(c, FALSE);
+ }
+ static gboolean enc_give(Encoder *r, int o, GstClockTime at)
+ {
+@@ -772,5 +786,5 @@ void ppp_video_free(PppCamera *c, gboolean wait)
+ {
+ 	Video *v = c->v; if (!v) return; if (v->pipe && !v->ended) ppp_camera_stop_recording(c, NULL, NULL); if (v->saver && wait) g_thread_join(v->saver); else if (v->saver) return; /* a slowed film is made long after its end: ppp_camera_free comes again for the rest */ if (v->store) munmap(v->store, v->slot * v->slots);
+ 	int t = CAPTURE; if (c->vfd >= 0) ioctl(c->vfd, VIDIOC_STREAMOFF, &t); t = META; if (c->vfd >= 0 && c->pfd >= 0) ioctl(c->pfd, VIDIOC_STREAMOFF, &t);
+-	for (int i = 0; i < NB; i++) if (v->b[i].map) { munmap(v->b[i].map, v->b[i].len); close(v->b[i].fd); } for (int i = 0; i < NP; i++) if (v->par[i]) munmap(v->par[i], v->plen); for (int i = 0; i < 4; i++) { g_free(v->lum[i / 2][i % 2]); g_free(v->low[i / 2][i % 2]); } if (v->jobs) g_async_queue_unref(v->jobs); g_free(v); c->v = NULL;
++	for (int i = 0; i < NB; i++) if (v->b[i].map) { munmap(v->b[i].map, v->b[i].len); close(v->b[i].fd); } for (int i = 0; i < NP; i++) if (v->par[i]) munmap(v->par[i], v->plen); for (int i = 0; i < 4; i++) { g_free(v->lum[i / 2][i % 2]); g_free(v->low[i / 2][i % 2]); } if (v->jobs) g_async_queue_unref(v->jobs); if (v->way) fclose(v->way); g_free(v); c->v = NULL;
+ }
+diff --git a/tools/test-calm.c b/tools/test-calm.c
+index 05acd19..b329898 100644
+--- a/tools/test-calm.c
++++ b/tools/test-calm.c
+@@ -1,5 +1,6 @@
+ /* The steadying of films from the measuring to what the IPE is told, with the film's own code. Without arguments: is it as good as it was? 0 when it is.
+  * test-calm IMAGES PATH OUT [TEXTURE]: PATH holds floats x, y, turn of what is seen, 480 a second; OUT gets path, sway and lean of every picture.
++ * test-calm WAY: a film's own way, written with PPP_WAY_LOG=WAY, through the filters once more, the old one (PPP_CALM=0) and the new.
+  * IMAGES 1: pictures are made from TEXTURE (1920x1080 grey) and measured, 0: the path is taken as measured. FILM=0..3, ROWS, NOISE. */
+ #include "../src/video.c"
+ #include <math.h>
+@@ -19,15 +20,16 @@ static void see(PppCamera *c, int k, int n, float rows, float noise)
+ 	}
+ }
+ static const Film FILMS[] = { { "4K 60", { "imx519", &ppp_imx519_4k60 }, 3840, 2160, 60, 1, 1 }, { "4K 30", { "imx519", &ppp_imx519_4k }, 3840, 2160, 30, 1, 1 }, { "1080p 60", { "imx519", &ppp_imx519_film }, 1920, 1080, 60, 1, 1 }, { "1080p 30", { "imx519", &ppp_imx519_film }, 1920, 1080, 30, 1, 1 } };
++static int LEVEL = 1; static int waited; /* the most pictures that waited for their future */
+ /* n: lines of the path; out: path, sway and lean of every picture; returns their number. rows: how much of a sixtieth the sensor reads for */
+ static int calm(const Film *f, int images, int n, float (*out)[9], float rows, float noise)
+ {
+-	PppCamera *c = g_new0(PppCamera, 1); g_mutex_init(&c->lock); c->m = &f->m; c->film = f; c->steadiness = 1; c->track = 45; c->bin = 1; c->view.ok = TRUE; c->line_us = 1e6f / 60 * rows / f->m.eng->h; ppp_film_new(c);
++	PppCamera *c = g_new0(PppCamera, 1); g_mutex_init(&c->lock); c->m = &f->m; c->film = f; c->steadiness = LEVEL; c->track = 45; c->bin = 1; c->view.ok = TRUE; c->line_us = 1e6f / 60 * rows / f->m.eng->h; ppp_film_new(c);
+ 	Video *v = c->v; v->filmer = (GThread *) 1; v->jobs = g_async_queue_new(); const int every = f->fps / 30, sub = SUB * 2 / every; int done = 0;
+ 	for (int k = 0; ; k++) {
+ 		const gboolean end = k * sub >= n; RawJob *j; if (end) film_feed(c, TRUE); else {
+ 			if (k % every == 0) { if (images) { see(c, k * sub / SUB, n, rows, noise); ppp_film_path(c); } else { float d[3]; for (int a = 0; a < 3; a++) d[a] = k ? way[k * sub][a] - way[(k - every) * sub][a] : 0; path_add(c, d, TRUE); } ppp_film_view(c, &c->view); }
+-			ppp_film_push(c, 0, 1000000 + k * 1000000LL / f->fps, 0, k % every); }
++			ppp_film_push(c, 0, 1000000 + k * 1000000LL / f->fps, 0, k % every); waited = MAX(waited, (int) g_queue_get_length(&v->line)); }
+ 		while ((j = g_async_queue_try_pop(v->jobs))) { memcpy(out[done], j->view.path, 12); memcpy(out[done] + 3, j->view.sway, 12); memcpy(out[done++] + 6, j->view.lean, 12); g_free(j); } if (end) return done;
+ 	}
+ }
+@@ -50,9 +52,58 @@ static int check(void)
+ 	double b = 0, off = 0; long long beat = 0; int m = 0; srand(1); for (int k = 0; k < 2000; k++) { if (k % 97 == 50) continue; const double real = 1e6 + k * 16670.; beat = steady_beat(beat, real + 3000. * (rand() / (double) RAND_MAX - .5) * 2, 1e6 / 60); if (k > 200) { off += beat - real; b += (beat - real) * (beat - real); m++; } }
+ 	b = sqrt(b / m - off / m * off / m); off = fabs(off / m); printf("%-14s off by %.2f ms, uneven by %.2f of 1.73: %s\n", "stamps", off / 1e3, b / 1e3, b < 500 && off < 500 ? "ok" : "BAD"); return bad + !(b < 500 && off < 500);
+ }
++/* What is seen of a film: the slow sway (all that is faster than a second), the shake (than a fifth), the jolts (change of the speed from picture to picture), all in
++ * px of a picture 4096 wide, and how much of the border is used, the lean of the rows too */
++typedef struct { double sway, shake, jolt, worst, border; } Seen;
++static Seen look(const float (*o)[9], int n, const PppEngine *e, int fps, const float lim[3], int from, int to)
++{
++	Seen r = { 0 }; const double k = 4096. / e->w; int m = 0; double (*f)[2] = g_malloc(n * sizeof *f); for (int i = 0; i < n; i++) for (int a = 0; a < 2; a++) f[i][a] = (o[i][a] - o[i][3 + a]) * k;
++	for (int i = 0; i < n; i++) for (int a = 0; a < 3; a++) r.border = MAX(r.border, (fabs(o[i][3 + a]) + fabs(o[i][6 + a]) / 2) / lim[a]);
++	for (int i = MAX(from, fps / 2); i < MIN(to, n - fps / 2 - 1); i++, m++) {
++		double q = 0; for (int a = 0; a < 2; a++) { double s = 0, t = 0; const int h = fps / 2, g = fps / 10; for (int j = -h; j <= h; j++) s += f[i + j][a]; for (int j = -g; j <= g; j++) t += f[i + j][a]; s = f[i][a] - s / (2 * h + 1); t = f[i][a] - t / (2 * g + 1); r.sway += s * s; r.shake += t * t; const double d = f[i + 1][a] - 2 * f[i][a] + f[i - 1][a]; q += d * d; }
++		r.jolt += q; r.worst = MAX(r.worst, q); }
++	m = MAX(m, 1); r.sway = sqrt(r.sway / m); r.shake = sqrt(r.shake / m); r.jolt = sqrt(r.jolt / m); r.worst = sqrt(r.worst); g_free(f); return r;
++}
++/* Hands nobody chose the filter by: a tremble with less of every faster shake, for walk 1 the steps too, and a turn of `speed` px (of 4096) a sixtieth at second 5, for `len` s */
++static void hand(float (*p)[3], int n, int seed, double k, int walk, double speed, double len, double wide)
++{
++	enum { NS = 40 }; static const double much[3] = { 1, 1, .0065 / 28 }; GRand *g = g_rand_new_with_seed(seed); double f[3][NS], h[3][NS], at = 0;
++	for (int a = 0; a < 3; a++) for (int j = 0; j < NS; j++) { f[a][j] = pow(25, (j + g_rand_double(g)) / NS); h[a][j] = g_rand_double(g) * 2 * G_PI; }
++	for (int i = 0; i < n; i++) { const double t = i / (60. * SUB), in = CLAMP((t - 5) / .2, 0, 1), out = CLAMP((t - 5 - len) / .2, 0, 1); at += speed / SUB * (in * in * (3 - 2 * in) - out * out * (3 - 2 * out));
++		for (int a = 0; a < 3; a++) { double s = 0; for (int j = 0; j < NS; j++) s += sin(2 * G_PI * f[a][j] * t + h[a][j]) * 14 / pow(f[a][j], 1.2);
++			if (walk) { const double w = 2 * G_PI * 1.9 * (a == 1 ? 1 : .5) * t; s += 34 * sin(w + h[a][0]) + 4 * sin(2 * w + h[a][1]) + 2 * sin(3 * w + h[a][2]); } p[i][a] = (k * much[a] * s + (a ? 0 : at)) * (a < 2 ? wide : 1); } }
++	g_rand_free(g);
++}
++static int hands(void)
++{
++	enum { N = 60 * 12, SEEDS = 8 }; static float p[(N + 1) * SUB][3], o[N + 9][9]; int bad = 0; way = p;
++	static const struct { const char *what; double k; int walk; double speed, len; } KIND[] = { { "standing", .5, 0, 0, 1 }, { "walking", 1, 1, 0, 1 }, { "standing, slow pan", .5, 0, 6, 5 }, { "turn 40", .5, 0, 40, 1 }, { "turn 80", .5, 0, 80, 1 }, { "walking, turn 60", 1, 1, 60, 1 } };
++	for (guint f = 0; f < G_N_ELEMENTS(FILMS); f++) for (guint k = 0; k < G_N_ELEMENTS(KIND); k++) {
++		const PppEngine *e = FILMS[f].m.eng; const int fps = FILMS[f].fps; Seen r[2] = { { 0 } }; int wait[2]; PppCamera *c = g_new0(PppCamera, 1); float lim[3]; c->m = &FILMS[f].m; c->film = &FILMS[f]; c->steadiness = LEVEL; ppp_film_new(c); film_room(c, lim);
++		for (int new = 0; new < 2; new++) { waited = 0; g_setenv("PPP_CALM", new ? "1" : "0", TRUE); for (int s = 0; s < SEEDS; s++) { hand(p, (N + 1) * SUB, 1000 + s, KIND[k].k, KIND[k].walk, KIND[k].speed, KIND[k].len, e->w / 4096.);
++			const int n = calm(&FILMS[f], 0, N * SUB, o, .967f, 1); const Seen q = look(o, n, e, fps, lim, KIND[k].speed ? 4.5 * fps : 0, KIND[k].speed ? (6.5 + KIND[k].len) * fps : n); r[new].sway += q.sway / SEEDS; r[new].shake += q.shake / SEEDS; r[new].jolt += q.jolt / SEEDS; r[new].worst += q.worst / SEEDS; r[new].border = MAX(r[new].border, q.border); } wait[new] = waited; }
++		const gboolean ok = r[1].border <= 1.0001 && wait[1] <= wait[0] && r[1].worst <= 1.05 * r[0].worst + .3 && r[1].jolt <= 1.05 * r[0].jolt + .05 && (KIND[k].speed || r[1].sway < .93 * r[0].sway); bad += !ok;
++		printf("%-14s %-18s sway %5.1f -> %5.1f, shake %4.2f -> %4.2f, jolts %5.2f -> %5.2f, the worst %4.1f -> %4.1f px, border %.2f -> %.2f, waiting %d -> %d: %s\n", FILMS[f].name, KIND[k].what, r[0].sway, r[1].sway, r[0].shake, r[1].shake, r[0].jolt, r[1].jolt, r[0].worst, r[1].worst, r[0].border, r[1].border, wait[0], wait[1], ok ? "ok" : "BAD"); }
++	return bad;
++}
++/* The way of a real film, the same for both filters: no two films by hand are alike */
++static int replay(const char *file)
++{
++	char *d, line[200]; if (!g_file_get_contents(file, &d, NULL, NULL)) return 1; char **l = g_strsplit(d, "\n", -1); int w, h, oh, fps, level, bin, plain; float us; if (sscanf(l[0], "f %d %d %d %d %d %d %f %d", &w, &h, &oh, &fps, &level, &bin, &us, &plain) != 8) { puts("not a way"); return 1; }
++	const PppEngine *all[] = { &ppp_imx519_4k60, &ppp_imx519_4k, &ppp_imx519_film }, *e = NULL; for (int i = 0; i < 3; i++) if (all[i]->w == w && all[i]->h == h) e = all[i]; if (!e) { puts("another engine"); return 1; }
++	static Film f; snprintf(line, sizeof line, "%dp %d", oh, fps); f = (Film) { line, { "imx519", e }, oh * 16 / 9, oh, fps, 1, 1 }; const int max = g_strv_length(l); float (*o[2])[9]; int n[2] = { 0 }, unsure = 0, steps = 0; float lim[3];
++	for (int new = 0; new < 2; new++) {
++		g_setenv("PPP_CALM", new ? "1" : "0", TRUE); PppCamera *c = g_new0(PppCamera, 1); g_mutex_init(&c->lock); c->m = &f.m; c->film = &f; c->steadiness = level; c->bin = bin; c->view.ok = TRUE; c->line_us = us; ppp_film_new(c); film_room(c, lim); Video *v = c->v; v->filmer = (GThread *) 1; v->jobs = g_async_queue_new(); o[new] = g_malloc0(max * sizeof **o); int k = 0;
++		for (int i = 1; i <= max; i++) { float q[3]; int s; if (i == max || l[i][0] == 'e') film_feed(c, TRUE); else if (sscanf(l[i], "p %f %f %f %d", q, q + 1, q + 2, &s) == 4) { path_add(c, q, s); unsure += !s && !new; steps += !new; ppp_film_view(c, &c->view); } else if (sscanf(l[i], "j %d", &s) == 1) ppp_film_push(c, 0, 1000000 + k++ * 1000000LL / fps, 0, s);
++			RawJob *j; while ((j = g_async_queue_try_pop(v->jobs))) { float *t = o[new][n[new]++]; memcpy(t, j->view.path, 12); memcpy(t + 3, j->view.sway, 12); memcpy(t + 6, j->view.lean, 12); g_free(j); } } }
++	/* does this way say what the phone did? Not to be looked for behind a picture that was dropped */
++	double off = 0; int k = 0; for (int i = 1; i < max && l[i][0] != 'x'; i++) { float q[3]; if (sscanf(l[i], "s %f %f %f", q, q + 1, q + 2) == 3 && k < n[0]) { for (int a = 0; a < 2; a++) off = MAX(off, fabs(q[a] - o[!plain][k][3 + a])); k++; } }
++	printf("%s, %d pictures, %d of %d steps unsure, filmed the %s way; the phone and this differ by %.2f px over %d pictures\n", line, n[0], unsure, steps, plain ? "old" : "new", off, k);
++	for (int new = 0; new < 2; new++) { const Seen r = look(o[new], n[new], e, fps, lim, 0, n[new]); printf("%s sway %5.1f, shake %4.2f, jolts %5.2f, the worst %4.1f px of 4096, border %.2f\n", new ? "new" : "old", r.sway, r.shake, r.jolt, r.worst, r.border); } return 0;
++}
+ int main(int argc, char **v)
+ {
+-	if (argc < 4) return check(); char *d, *t = NULL; gsize len, tl; const float rows = g_getenv("ROWS") ? atof(g_getenv("ROWS")) : .967f, noise = g_getenv("NOISE") ? atof(g_getenv("NOISE")) : 1;
++	if (argc == 2) return replay(v[1]); if (argc < 4) { int bad = check() + hands(); LEVEL = 2; puts("the strong one"); return bad + hands(); } char *d, *t = NULL; gsize len, tl; const float rows = g_getenv("ROWS") ? atof(g_getenv("ROWS")) : .967f, noise = g_getenv("NOISE") ? atof(g_getenv("NOISE")) : 1;
+ 	if (!g_file_get_contents(v[2], &d, &len, NULL)) return 1; way = (const float (*)[3]) d; const int n = len / 12; float (*out)[9] = g_malloc0((n / SUB + 9) * sizeof *out);
+ 	if (atoi(v[1])) { if (argc < 5 || !g_file_get_contents(v[4], &t, &tl, NULL) || tl < 1920 * 1080) return 1; TW = 1920; TH = 1080; tex = (guint8 *) t; turn_in(n); }
+ 	const int m = calm(&FILMS[g_getenv("FILM") ? atoi(g_getenv("FILM")) & 3 : 0], atoi(v[1]), n, out, rows, noise); return !g_file_set_contents(v[3], (char *) out, m * sizeof *out, NULL);
+diff --git a/tools/test-steady.c b/tools/test-steady.c
+index cfbb583..3f9e991 100644
+--- a/tools/test-steady.c
++++ b/tools/test-steady.c
+@@ -12,5 +12,5 @@ int main(int c, char **v)
+ 		if (n) { steady_motion(q[!(n & 1)][0], q[!(n & 1)][1], a, b, W, H, vel, d); memcpy(vel, d, sizeof d); for (int k = 0; k < 3; k++) path[n][k] = path[n-1][k] + d[k]; } n++;
+ 	}
+ 	float lim[3] = { atof(v[4]), atof(v[5]), atof(v[6]) }, sg = atof(v[7]);
+-	for (int i = 0; i < n; i++) { float S[3]; int last = i + 12 < n ? i + 12 : n - 1; steady_smooth((const float (*)[3]) path, 4096, i, i > 45 ? i - 45 : 0, last, 12, sg, lim, S); printf("%f %f %f %f %f %f\n", path[i][0], path[i][1], path[i][2], S[0], S[1], S[2]); } return 0;
++	for (int i = 0; i < n; i++) { float S[3]; int last = i + 12 < n ? i + 12 : n - 1; steady_smooth((const float (*)[3]) path, 4096, i, i > 45 ? i - 45 : 0, last, 12, sg, 0, lim, S); printf("%f %f %f %f %f %f\n", path[i][0], path[i][1], path[i][2], S[0], S[1], S[2]); } return 0;
+ }
+-- 
+2.50.1
+

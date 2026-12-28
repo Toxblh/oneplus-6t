@@ -1,0 +1,176 @@
+From 6c8b41e45b884c2d3e586dbf176235f1e8eacbba Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Mon, 28 Dec 2026 01:47:51 +0000
+Subject: [PATCH] camera-ppp-over-lock, the services that keep the camera
+ ready, and a script that measures the openings
+
+---
+ README.md                        |  4 ++++
+ data/camera-ppp.service          | 12 ++++++++++++
+ data/camera-ppp.timer            |  9 +++++++++
+ data/ru.toxblh.CameraPPP.desktop |  3 ++-
+ data/ru.toxblh.CameraPPP.service |  4 ++++
+ meson.build                      |  4 ++++
+ tools/over-lock.c                | 21 +++++++++++++++++++++
+ tools/start.sh                   | 30 ++++++++++++++++++++++++++++++
+ 8 files changed, 86 insertions(+), 1 deletion(-)
+ create mode 100644 data/camera-ppp.service
+ create mode 100644 data/camera-ppp.timer
+ create mode 100644 data/ru.toxblh.CameraPPP.service
+ create mode 100644 tools/over-lock.c
+ create mode 100644 tools/start.sh
+
+diff --git a/README.md b/README.md
+index e018d5f..cbf6723 100644
+--- a/README.md
++++ b/README.md
+@@ -33,6 +33,10 @@ Take `camera-ppp-1.1.0-aarch64.tar.gz` from the releases:
+ tar xf camera-ppp-1.1.0-aarch64.tar.gz && cd camera-ppp-1.1.0 && ./install.sh   # into ~/.local
+ ```
+ 
++The camera opens at once when it waits hidden, with the sensor off: `systemctl --user enable --now camera-ppp.timer` starts it 45 s after the session.
++Over the lock screen `camera-ppp-over-lock` asks that same process for a window of its own, which knows only what was taken since; without it the program is started as before.
++`tools/start.sh` measures the openings on the phone (`PPP_MARK=1` prints when things happen).
++
+ It is built on ALT Linux p11 and needs GTK 4.12+, libadwaita 1.4+, libepoxy, libjpeg-turbo, GStreamer 1.x with
+ the good, bad and fdk-aac plugins, and a kernel with the `imx258`, `ov8858`, `dw9714` and `rkisp1` drivers.
+ The user must be allowed to open `/dev/video*` and `/dev/media*` (usually the `video` group). Other distributions may
+diff --git a/data/camera-ppp.service b/data/camera-ppp.service
+new file mode 100644
+index 0000000..ad6e333
+--- /dev/null
++++ b/data/camera-ppp.service
+@@ -0,0 +1,12 @@
++[Unit]
++Description=Camera-PPP, there before it is asked for: windows built, sensor off
++PartOf=graphical-session.target
++After=graphical-session.target
++
++[Service]
++Type=dbus
++BusName=ru.toxblh.CameraPPP
++ExecStart=@bindir@/camera-ppp --gapplication-service
++# a film is finished and the photos are developed first
++KillMode=mixed
++TimeoutStopSec=40
+diff --git a/data/camera-ppp.timer b/data/camera-ppp.timer
+new file mode 100644
+index 0000000..cc016db
+--- /dev/null
++++ b/data/camera-ppp.timer
+@@ -0,0 +1,9 @@
++[Unit]
++Description=Camera-PPP is made ready when the session has come to rest
++PartOf=graphical-session.target
++
++[Timer]
++OnActiveSec=45
++
++[Install]
++WantedBy=graphical-session.target
+diff --git a/data/ru.toxblh.CameraPPP.desktop b/data/ru.toxblh.CameraPPP.desktop
+index e9b5363..9c98e7f 100644
+--- a/data/ru.toxblh.CameraPPP.desktop
++++ b/data/ru.toxblh.CameraPPP.desktop
+@@ -6,8 +6,9 @@ GenericName[ru]=Камера
+ Comment=Computational photography for the PinePhone Pro
+ Comment[ru]=Вычислительная фотография для PinePhone Pro
+ Exec=@bindir@/camera-ppp
+-X-Phosh-Locked-Exec=@bindir@/camera-ppp --locked
++X-Phosh-Locked-Exec=@bindir@/camera-ppp-over-lock
+ Icon=ru.toxblh.CameraPPP
+ Categories=GTK;GNOME;AudioVideo;Photography;
++DBusActivatable=true
+ StartupNotify=true
+ X-Purism-FormFactor=Workstation;Mobile;
+diff --git a/data/ru.toxblh.CameraPPP.service b/data/ru.toxblh.CameraPPP.service
+new file mode 100644
+index 0000000..e7c88b6
+--- /dev/null
++++ b/data/ru.toxblh.CameraPPP.service
+@@ -0,0 +1,4 @@
++[D-BUS Service]
++Name=ru.toxblh.CameraPPP
++Exec=@bindir@/camera-ppp --gapplication-service
++SystemdService=camera-ppp.service
+diff --git a/meson.build b/meson.build
+index 3e5118d..eb0439e 100644
+--- a/meson.build
++++ b/meson.build
+@@ -15,6 +15,10 @@ executable('camera-ppp', 'src/main.vala', 'src/window.vala', 'src/review.vala',
+   dependencies: [declare_dependency(link_with: engine),
+     dependency('gtk4', version: '>= 4.12'), dependency('libadwaita-1', version: '>= 1.7'), dependency('gdk-pixbuf-2.0'), dependency('gtk4-layer-shell-0'), dependency('gstreamer-1.0'), meson.get_compiler('vala').find_library('posix'),
+     cc.find_library('m')], install: true)
++executable('camera-ppp-over-lock', 'tools/over-lock.c', dependencies: dependency('gio-2.0'), install: true)
++foreach f, dir : {'ru.toxblh.CameraPPP.service': get_option('datadir') / 'dbus-1/services', 'camera-ppp.service': 'lib/systemd/user', 'camera-ppp.timer': 'lib/systemd/user'}
++  configure_file(input: 'data' / f, output: f, configuration: {'bindir': get_option('prefix') / get_option('bindir')}, install: true, install_dir: get_option('prefix') / dir)
++endforeach
+ configure_file(input: 'data/ru.toxblh.CameraPPP.desktop', output: 'ru.toxblh.CameraPPP.desktop', configuration: {'bindir': get_option('prefix') / get_option('bindir')},
+   install: true, install_dir: get_option('datadir') / 'applications')
+ install_data('data/ru.toxblh.CameraPPP.svg', install_dir: get_option('datadir') / 'icons/hicolor/scalable/apps')
+diff --git a/tools/over-lock.c b/tools/over-lock.c
+new file mode 100644
+index 0000000..87fcea9
+--- /dev/null
++++ b/tools/over-lock.c
+@@ -0,0 +1,21 @@
++/* What the lock screen starts: the camera that is there already is asked to come above it, and this waits until that window is gone.
++ * The window goes with this program, however it ends: the camera watches its name on the bus. Without such a camera, or if it does not
++ * answer at once, the application is started as before. Small on purpose: linked with GTK it would take 50 ms before its first line. */
++#include <gio/gio.h>
++#include <errno.h>
++#include <unistd.h>
++
++#define ID "ru.toxblh.CameraPPP"
++static GVariant *call(GDBusConnection *bus, const char *what, int ms, GError **e)
++{
++	return g_dbus_connection_call_sync(bus, ID, "/ru/toxblh/CameraPPP/lock", ID ".Lock", what, NULL, NULL, G_DBUS_CALL_FLAGS_NO_AUTO_START, ms, NULL, e);
++}
++int main(int argc, char **argv)
++{
++	(void) argc; GError *e = NULL; GDBusConnection *bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL); GVariant *r = bus ? call(bus, "Show", 500, &e) : NULL;
++	if (r) { g_dbus_connection_set_exit_on_close(bus, TRUE); call(bus, "Wait", G_MAXINT, NULL); return 0; }
++	/* late or not, the camera that was asked hides again with this name, which goes with the exec */
++	if (e) g_message("no camera is waiting: %s", e->message);
++	g_autofree char *self = g_file_read_link("/proc/self/exe", NULL), *dir = g_path_get_dirname(self ? self : argv[0]), *app = g_build_filename(dir, "camera-ppp", NULL);
++	execl(app, app, "--locked", NULL); execlp("camera-ppp", "camera-ppp", "--locked", NULL); g_warning("camera-ppp: %s", g_strerror(errno)); return 1;
++}
+diff --git a/tools/start.sh b/tools/start.sh
+new file mode 100644
+index 0000000..bcbb28c
+--- /dev/null
++++ b/tools/start.sh
+@@ -0,0 +1,30 @@
++#!/bin/bash
++# on the phone: start.sh BINARY OUT 'steps' [args]: the app with the true camera on a screen nobody sees (as vui.sh), with marks. The clock of the marks is /proc/uptime.
++# steps: N seconds; name[:variant] an action of the window; %name an action of the app; !word a line in the marks; g:CMD run in the shell
++[ "$(loginctl show-session 1 -p LockedHint --value)" = yes ] || { echo in use; exit; }
++sudo fuser -s /dev/video* 2>/dev/null && { echo "the camera is in use by another program"; exit; }
++BIN=$1; O=$2; ARGS=$4; T=$(mktemp -d ~/uxcam/run.XXXX); mkdir -p $O $T/run $T/cfg $T/p $T/v $T/cache; chmod 700 $T/run
++printf '[output:HEADLESS-1]\nmode = 1080x2340\nscale = 3\n' > $T/phoc.ini; printf 'XDG_PICTURES_DIR="%s/p"\nXDG_VIDEOS_DIR="%s/v"\n' $T $T > $T/cfg/user-dirs.dirs
++[ -d ~/.config/camera-ppp ] && cp -r ~/.config/camera-ppp $T/cfg/
++for s in pipewire-0 pipewire-0-manager; do [ -e /run/user/$(id -u)/$s ] && ln -s /run/user/$(id -u)/$s $T/run/$s; done
++export PULSE_SERVER=unix:/run/user/1000/pulse/native XDG_RUNTIME_DIR=$T/run XDG_CONFIG_HOME=$T/cfg GIO_USE_VFS=local G_MESSAGES_DEBUG=${DBG:-} PPP_MARK=1 GPPP_MARK=1
++export PPP_LOCK_IS_OPEN=1 GPPP_MUTE=1 GPPP_CACHE=$T/gc GPPP_ROOTS=$T/p:$T/v; mkdir -p $T/gc; cp ~/.cache/gallery-ppp/{index,atlas,state} $T/gc/ 2>/dev/null; echo camtest | sudo tee /sys/power/wake_lock >/dev/null; trap "echo camtest | sudo tee /sys/power/wake_unlock >/dev/null" EXIT
++cat > $T/in.sh <<'I'
++now() { awk '{printf "%.1f",$1*1000}' /proc/uptime; }
++S=$(ls $XDG_RUNTIME_DIR | grep '^wayland-[0-9]*$' | head -1); export WAYLAND_DISPLAY=$S GDK_BACKEND=wayland
++echo "mark $(now) == exec" > $O/log.txt; "$BIN" $ARGS >> $O/log.txt 2>&1 & A=$!
++for s in $STEPS; do case $s in [0-9]*) sleep $s;; !*) echo "mark $(now) == ${s#!}" >> $O/log.txt;; @*) timeout 8 grim $O/${s#@}.png;;
++ %activate) echo "mark $(now) == $s" >> $O/log.txt; gdbus call --session -d ru.toxblh.CameraPPP -o /ru/toxblh/CameraPPP -m org.freedesktop.Application.Activate '{}' >/dev/null & ;;
++ %gal) PATH=$PATH GPPP_MARK=1 ${GAL:-$HOME/uxgal/b/gallery-ppp} --background >> $O/gal.txt 2>&1 & ;;
++ %lock) W=2; echo "mark $(now) == $s" >> $O/log.txt; "$BIN-over-lock" >> $O/log.txt 2>&1 & K=$!;; %unlock) echo "mark $(now) == $s" >> $O/log.txt; kill $K; W=1;;
++ %st) timeout 2 strace -ttt -T -p $A -o $O/st.txt 2>/dev/null & sleep .4;;
++ %hot) perf record -q -F 5000 -g -t $A -o $O/hot -- sleep 2 >/dev/null 2>&1;;
++ %strace) timeout 3 strace -f -r -p $A -o $O/strace.txt 2>/dev/null; for t in /proc/$A/task/*; do echo "$(cat $t/comm) $(awk '/ctxt/{print $2}' $t/status | tr '\n' ' ')"; done > $O/threads.txt;;
++ %perf) N=$((N+1)); perf record -q -F 2500 -g -t $A -o $O/perf$N -- sleep 1.2 >/dev/null 2>&1 & sleep .5;;
++ %cpu) echo "mark $(now) == hidden: $(awk '{print $14+$15}' /proc/$A/stat) ticks, $(awk '/Rss:|Pss:|Private_Dirty/{printf "%s%d MB ",$1,$2/1024}' /proc/$A/smaps_rollup), $(awk '{s+=$2} /ctxt/{print}' /proc/$A/status | tr '\n\t' '  '), fds $(ls /proc/$A/fd | wc -l)" >> $O/log.txt;;
++ *) n=${s%%:*}; v=; [ "$n" = "$s" ] || v="<${s#*:}>"; echo "mark $(now) == $s" >> $O/log.txt; ( T0_MS=$(now) gdbus call --session -d ru.toxblh.CameraPPP -o /ru/toxblh/CameraPPP/window/${W:-1} -m org.gtk.Actions.Activate "$n" "[$v]" "{}" >/dev/null || echo "action $s failed" ) & ;; esac; kill -0 $A 2>/dev/null || { echo "the app is gone at $s"; break; }; done
++gdbus call --session -d ru.toxblh.CameraPPP -o /ru/toxblh/CameraPPP -m org.gtk.Actions.Activate quit '[]' '{}' >/dev/null 2>&1; for i in $(seq 40); do kill -0 $A 2>/dev/null || break; sleep .25; done; kill $A 2>/dev/null; wait $A; echo "exit $?"
++I
++export BIN O ARGS STEPS="$3"; WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 timeout -k 5 ${LIMIT:-60} dbus-run-session --config-file=$HOME/quiet-bus.conf -- phoc -C $T/phoc.ini -E "bash $T/in.sh" 2> $O/phoc.txt
++ls -l $T/p/*/ $T/v/*/ 2>/dev/null | grep -v "^total"
++rm -rf "$T"; grep -aE "^mark|MARK|video:|shot:|WARN|CRIT|warn" $O/log.txt | awk '/== exec/{t=$2} /^mark/{printf "%8.0f ",$2-t; $1=$2=""; print; next} {print "         " substr($0,1,200)}' | sort -s -n -k1,1 | cut -c1-200
+-- 
+2.50.1
+
