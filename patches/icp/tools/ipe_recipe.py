@@ -345,6 +345,20 @@ def tf_range(rec, lo, hi):
         v = list(v); at = (0x2f54 - reg) // 4; v[at:at + 9] = [int(lo * 2) << 5 | int(hi * 2) << 21] * 9; out.append((kind, reg, v))
     return out
 
+def tf_light(rec, points, more, colour):
+    """like tf_range(), but by light: points {light of 255: difference up to which a point stands still}, straight between them; from 31/16 of
+    that + more it moves. The phone showed: a threshold is the limit * multiplier / 64 + what is added; the 17 limits lie 16 of 255 apart; of the light
+    of now and of the past the lesser limit counts. The nine words are steps of something else and stay all alike"""
+    xs = sorted(points); out = []
+    def at(y):
+        y = min(max(y, xs[0]), xs[-1]); i = max([j for j in range(len(xs) - 1) if xs[j] <= y] or [0])
+        return points[xs[i]] + (points[xs[i + 1]] - points[xs[i]]) * (y - xs[i]) / (xs[i + 1] - xs[i]) if xs[1:] else points[xs[0]]
+    L = [4 * round(at(16 * i)) | 4 * colour << 12 | 4 * colour << 22 for i in range(17)]
+    for kind, reg, v in rec:
+        v = list(v); a = (0x2eb4 - reg) // 4; v[a:a + 17] = L; v[a + 30:a + 32] = [0xffffffff, 0]      # no cap above, none below
+        a = (0x2f54 - reg) // 4; v[a:a + 9] = [16 | 31 << 15 | int(2 * more) << 21] * 9; out.append((kind, reg, v))
+    return out
+
 def tf_limits(rec, limits):
     """what may differ from the past picture and still count as standing still: Y, U, V of 1023, one for all brightnesses"""
     out = []
@@ -389,7 +403,7 @@ def packed(w, h):
     """PD10, 8 bytes for 2 x 2 points, one plane: the only format of small past pictures; only the IPE itself reads them"""
     return words(PD10, w, h, *[0] * 10, (4 * w + 255) & ~255, h // 2, 0, 0, *[0] * 4)
 
-def make(blob, w, h, anr=None, tf=None, asf=None, bands=0, out=None, sharp=.5, blend=.88, gain=16, ten=False, past=TP10, gamma=None, clean=(0, 1, 1, 0), passes=1, limits=None, words_tf=(), pyramid=False, span=None):
+def make(blob, w, h, anr=None, tf=None, asf=None, bands=0, out=None, sharp=.5, blend=.88, gain=16, ten=False, past=TP10, gamma=None, clean=(0, 1, 1, 0), passes=1, limits=None, words_tf=(), pyramid=False, span=None, light=None):
     """anr, tf, asf: Tuning.module(); bands: number of ICA matrices, 0 = no warp;
     gamma: curves of R, G, B after the cleaning; out: output size; the warp has to be on if its proportions are not those of the input"""
     assert not (tf and not anr), 'TF works only together with ANR in the same pass'
@@ -425,7 +439,7 @@ def make(blob, w, h, anr=None, tf=None, asf=None, bands=0, out=None, sharp=.5, b
             if k: put(0x7c8 + 20 * (k - 1), *PAST4)
         put(0x260 + 0x88, 0)
     elif tf:
-        (rec,), (q,) = Lib(blob).tf(w, h, tf); r.cdm(TF, T_TF, tf_range(tf_limits(rec, limits) if limits else rec, *span or (20, 307)))
+        (rec,), (q,) = Lib(blob).tf(w, h, tf); r.cdm(TF, T_TF, tf_light(rec, *light) if light else tf_range(tf_limits(rec, limits) if limits else rec, *span or (20, 307)))
         put(0x260, 1, 0, 1, 1, *q[4:])                      # past picture valid, nothing told and nobody asked
         # The factory full pass hardly blends (6/256) and takes the frame itself for the previous one: the work is done in
         # the DS4 and DS16 passes, which we do not have. So: the real reference, and a share that grows with stillness.
@@ -471,6 +485,7 @@ def test():
     assert cst_regs()[2::4] == [0, 512, 512] and sum(CE[:3]) == 256
     k = cs_regs([1, 1]); assert len(k) == 42 and k[8:16] == [683 | 683 << 16] * 8 and KNEES == sorted(KNEES) and len(KNEES) == 16
     r = Recipe(); r.cdm(POSTLTM, T_GAMMA, [('dmi', 0x6008, k, gamma_table([0, 1])) for k in (1, 2, 3)]); b = r.build(b'1234', b'1234', b'1234', 5)
+    (_, _, v), = tf_light([('reg', 0x2e68, [7] * 94)], {40: 20, 80: 40}, 52, 30); assert v[19:36] == [4 * x | 120 << 12 | 120 << 22 for x in (20, 20, 20, 24, 32) + (40,) * 12] and v[59:68] == [16 | 31 << 15 | 104 << 21] * 9 and v[36] == 7 and v[49:51] == [0xffffffff, 0]
     c = set_gamma(b, [[0, 1], [0, .5], [.5, 1]]); at = gamma_at(c); assert [u32(c, a + 4 * 235) & 1023 for a in at] == [502, 940, 940] and [u32(c, a + 64) & 1023 for a in at] == [64, 502, 64]
     root = bytes(0x58) + b''.join(words(p, *[p * 100 + i for i in range(1, 20)]) for p in range(4)); cct = bytes(8) + b''.join(words(p, *[p * 1000 + i for i in range(1, 281)]) for p in range(4))
     a, c = tf_alone((root, cct), 2); assert len(a) == len(root) and len(c) == len(cct) and u32(a, 0x58) == 0 == u32(c, 8) and u32(a, 0x5c) == 201 and u32(c, 12) == 2001 and u32(c, 8 + 4 * 280) == 2280 and c[8 + 4 * 281:] == cct[8 + 4 * 281:]
@@ -494,6 +509,7 @@ def main():
                    'default ones; those of the factory video, of small pass 1 or 2 in the full pass; of all --passes')
     p.add_argument('--tf-limits', type=int, nargs=3, metavar=('Y', 'U', 'V'), help='a difference that still counts as noise, of 1023')
     p.add_argument('--tf-range', type=float, nargs=2, metavar=('STILL', 'MOVES'), help='difference up to which a point stands still and from which it moves, of 1023; the factory: 20 307')
+    p.add_argument('--tf-light', nargs='+', metavar='LIGHT=STILL', help='instead of --tf-range: STILL of 1023 by light of 255, and more=N: a point moves from 31/16 STILL + N on, colour=N: STILL for colour')
     p.add_argument('--tf-set', nargs='*', default=[], metavar='WORD=N', help='words of TF_WORDS for tests; 1.WORD: of pass 1')
     p.add_argument('--asf', type=float, nargs='?', const=.4, default=0, metavar='STRENGTH', help='sharpening, 1 = as the factory')
     p.add_argument('--ica', type=int, nargs='?', const=1, default=0, metavar='BANDS', help='enable the warp with 1..9 matrices')
@@ -513,13 +529,17 @@ def main():
         if not 0 <= a.ica <= 9: p.error('1..9 matrices')
         if not (0 <= a.luma <= 4 and 0 <= a.chroma <= 4): p.error('--luma, --chroma 0..4')
         if a.tf_range and (not 0 <= a.tf_range[0] < a.tf_range[1] < 1024 or a.tf_range[0] >= 512): p.error('--tf-range')
+        light = None
+        if a.tf_light:
+            d = {k: float(v) for k, v in (x.split('=') for x in a.tf_light)}; more = d.pop('more', 52); colour = int(d.pop('colour', 30)); light = {int(k): v for k, v in d.items()}, more, colour
+            if not light[0] or not all(0 <= v < 512 for v in (more, *light[0].values())) or not 0 <= colour < 256 or a.tf_range or a.tf_limits: p.error('--tf-light')
         if not 0 <= a.tf < 1: p.error('--tf below 1')
         if (a.anr or a.tf or a.asf) and not a.tuning: p.error('--tuning is needed')
         t = Tuning(a.tuning) if a.tuning else None; mod = lambda on, n: t.module(n, a.gain) if on else None
         mtf = t.module('tf10_ipe', a.gain, a.tf_mode != 'default') if a.tf else None
         if a.tf_mode in ('video1', 'video2'):               # and blend in time, decide by what ANR has cleaned, as the default settings do
             mtf = tf_alone(mtf, int(a.tf_mode[-1])); a.tf_set = ['blendMode=0', 'useAnroAsImg=1', 'anrDecY=1', 'anrDecC=1', 'fsFreeY=3', 'fsFreeC=3'] + a.tf_set
-        out = make(blob, w, h, mod(a.anr or a.tf, 'anr10_ipe'), mtf, mod(a.asf, 'asf30_ipe'), a.ica, tuple(map(int, a.out_size.split('x'))) if a.out_size else None, a.asf, a.tf, a.gain, a.ten, {'p010': P010, 'tp10': TP10, 'nv12': NV12}[a.past], None if a.gamma is None else gamma_curves(a.gamma), (a.luma, a.luma_limits, a.chroma_limits, a.chroma), a.passes, a.tf_limits, [(x.split('=')[0], int(x.split('=')[1])) for x in a.tf_set], a.tf_mode == 'pyramid', a.tf_range)
+        out = make(blob, w, h, mod(a.anr or a.tf, 'anr10_ipe'), mtf, mod(a.asf, 'asf30_ipe'), a.ica, tuple(map(int, a.out_size.split('x'))) if a.out_size else None, a.asf, a.tf, a.gain, a.ten, {'p010': P010, 'tp10': TP10, 'nv12': NV12}[a.past], None if a.gamma is None else gamma_curves(a.gamma), (a.luma, a.luma_limits, a.chroma_limits, a.chroma), a.passes, a.tf_limits, [(x.split('=')[0], int(x.split('=')[1])) for x in a.tf_set], a.tf_mode == 'pyramid', a.tf_range, light)
     open(a.o, 'wb').write(out); print('%s: %d bytes, %d programs' % (a.o, len(out), u32(out, 36)))
 
 
