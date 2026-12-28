@@ -1,0 +1,20 @@
+arm64: dts: qcom: sdm845-oneplus: pmsg of 512 KiB
+
+When the memory lives through a reboot, ramoops checks the whole old pmsg at boot:
+2 MiB took 8.2 s here (0.396618 -> 8.588321, 28.12.2026), and the phone started in
+34 s instead of 26. The decoder reads each byte 16 times from uncached memory.
+466 KiB of text still hold some three hours of the journal.
+
+The better cure is a copy of the block into cached memory in
+persistent_ram_decode_rs8(); it needs a new Image.
+--- a/arch/arm64/boot/dts/qcom/sdm845-oneplus-common.dtsi
++++ b/arch/arm64/boot/dts/qcom/sdm845-oneplus-common.dtsi
+@@ -169,7 +169,7 @@
+ 			record-size = <0x40000>;
+ 			console-size = <0x40000>;
+ 			ftrace-size = <0x40000>;
+-			pmsg-size = <0x200000>;
++			pmsg-size = <0x80000>;
+ 			ecc-size = <16>;
+ 		};
+ 	};
