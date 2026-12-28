@@ -1,0 +1,43 @@
+From ac165622d8877caadeffb984c3219e50f0c2e255 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Mon, 28 Dec 2026 01:55:17 +0000
+Subject: [PATCH] Bursts in the dark: what a moved block may differ by goes by
+ the light above black, a red thing no longer passes for a blue one
+
+---
+ src/process.c | 10 ++++++----
+ 1 file changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/src/process.c b/src/process.c
+index 1cf4bc2..cf3c434 100644
+--- a/src/process.c
++++ b/src/process.c
+@@ -809,19 +809,21 @@ static void trust(int i, int step, void *p)
+ 		for (int yy = 0; yy < 9; yy++) { const uint16_t *r = B + (size_t) (y + yy + vi) * GW + x + ui; for (int xx = 0; xx < 8; xx++) between[yy][xx] = (16 - fx) * r[xx] + fx * r[xx + 1]; }
+ 		for (int yy = 0; yy < 8; yy++) { const uint16_t *q = A + (size_t) (y + yy) * GW + x, *r = between[yy];
+ 			for (int xx = 0; xx < 8; xx++) { int c = ((16 - fy) * r[xx] + fy * r[xx + 8] + 16) >> 5, e = q[xx] * 8, d = c - e; sad += abs(d); sd += d; sa += e; } }
+-		float mean = sa / 2048.f, sig = sqrtf((j->shot*MAX(mean-j->black,0.f)+j->read) * (.25f * .141f + .25f * .11f)); /* after averaging the CFA cell and the binomial */
+-		float m1 = sad / 2048.f / (0.960f * sig + .012f * mean + .25f), m2 = fabsf(sd / 2048.f) / (0.425f * sig + .012f * mean + .25f);
++		/* What is allowed for goes by the light, and the light starts at the black level: counted from zero, 3.5 % of the black alone let a
++		 * difference of one unit pass, and in the dark that is all there is between a red thing and a blue one. */
++		float mean = sa / 2048.f, light = MAX(mean-j->black,0.f), sig = sqrtf((j->shot*MAX(mean-j->black,0.f)+j->read) * (.25f * .141f + .25f * .11f)); /* after averaging the CFA cell and the binomial */
++		float m1 = sad / 2048.f / (0.960f * sig + .012f * light + .03f), m2 = fabsf(sd / 2048.f) / (0.425f * sig + .012f * light + .03f);
+ 		float color[4], diff = 0;
+ 		int sx = (x+lrintf(u))*2, sy = (y+lrintf(v))*2;
+ 		if (j->wide) cell_mean(j->raw[i],sx,sy,1,color);
+ 		else cell_mean(j->raw[i],sx,sy,0,color);
+ 		if (down < 1) { /* brought down, a longer frame has less noise than the reference */
+ 			const float over = MAX(mean-j->black,0.f); sig = sqrtf(.25f*(.141f*(j->shot*over+j->read) + .11f*(j->shots[i]*over+j->reads[i])));
+-			m1 = sad/2048.f/(.960f*sig+.012f*mean+.25f); m2 = fabsf(sd/2048.f)/(.425f*sig+.012f*mean+.25f);
++			m1 = sad/2048.f/(.960f*sig+.012f*light+.03f); m2 = fabsf(sd/2048.f)/(.425f*sig+.012f*light+.03f);
+ 			for (int k = 0; k < 4; k++) color[k] = j->black+(color[k]-j->black)*down;
+ 		}
+ 		for (int k = 0; k < 4; k++) diff = MAX(diff,fabsf(color[k]-j->means[b][a][k]));
+-		float m3 = diff/(0.80f*sig+.035f*mean+.7f);
++		float m3 = diff/(1.5f*sig+.035f*light+.03f);
+ 		if (down < 1 && full(j,i,sx,sy)) { j->blind[i]++; continue; }
+ 		T[b][a] = CLAMP(2.6f - MAX(m3,MAX(m1,m2*.75f)),0.f,1.f);
+ 	}
+-- 
+2.50.1
+
