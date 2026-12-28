@@ -1,0 +1,104 @@
+From 8ffe718a21fedf147b051c55244ad882d95b6f7a Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Mon, 28 Dec 2026 08:09:15 +0000
+Subject: [PATCH] Bursts under flickering lamps: the bands of a frame are found
+ by rows and levelled before a block is taken for a moved one
+
+With less than a pulse of the lamps of exposure every frame has bright and dark rows of its own, and the stricter test of 0075 refused frames for it. Drawn room, 12 % of flicker: 29.85 -> 30.42 dB (30.48 without flicker). Without bands the photo is the same to the byte.
+---
+ src/process.c | 46 +++++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 43 insertions(+), 3 deletions(-)
+
+diff --git a/src/process.c b/src/process.c
+index cf3c434..f0aac31 100644
+--- a/src/process.c
++++ b/src/process.c
+@@ -395,7 +395,7 @@ typedef struct {
+ 	float ca[2][4];   /* red and blue against green: shift, growth by the radius and by its cube; per 1000 pixels from the axis, see fringes() */
+ 	float (*trust)[BY][BX]; int blind[MAXN]; const float *look, *face; double seen[MAXN][2]; float shake[MAXN], drop[MAXN], sharp[MAXN];
+ 	float wb[3], m[9], rim[2]; Rows *rows;
+-	uint16_t *mrg[3], *clean[3]; float power[BY][BX], clear[BY][BX], width[BY][BX], means[BY][BX][4];
++	uint16_t *mrg[3], *clean[3]; float power[BY][BX], clear[BY][BX], width[BY][BX], means[BY][BX][4], band[MAXN][BY];
+ 	float tone[161], head, much; /* tone curve of this photo; how far its lights reach over white, stops; how much of it is light: 1.2 stops under white and up */
+ 	uint8_t *gain; float gain_max, p97; /* white, once found */
+ 	float norm, spread, ev, white; int fine, x0, y0; float *ab[6]; int lw, lh; float shade /* wish: more or less light in the shadows */, lift[161]; int lifted; float glow; /* see lift_for() */
+@@ -780,6 +780,44 @@ static int full(const Job *j, int i, int x, int y)
+ 	return 0;
+ }
+ 
++/* Lamps on the mains light the rows of a picture in turn: with less than a whole pulse of exposure every frame has bright and dark bands of its
++ * own, and for trust() all of it has moved. The band is what a row of blocks differs by over its whole width: each quarter of the width is asked
++ * for its median by light, and the middle two of the four must agree. Things that move may still agree by chance, but not in a wave: one of
++ * a length lamps can have must explain most of what was found, and it fills the rows too dark to tell. Only what may differ is levelled,
++ * the samples are not: over the burst the bands even out by themselves. */
++static void bands(int i, Job *j)
++{
++	enum { R = 2, S = 4, N = (2*R+1)*(BX/4/S+1) }; float (*q)[BX/S+1][2] = malloc(BY*sizeof *q), g[BY]; const float k = j->black; int known = 0;
++	for (int b = 0; b < BY; b++) j->band[i][b] = 1, g[b] = 9;   /* 9: not known */
++	if (!q || i == j->ref) { free(q); return; }
++	for (int b = 0; b < BY; b++) for (int a = 0; a < BX/S; a++) {
++		float u, v, c[4]; const float *m = j->means[b][a*S], s = m[0]+m[1]+m[2]+m[3]-4*k; q[b][a][0] = 0; if (s < MAX(3.f,2.5f*sqrtf(j->shot*s+4*j->read))) continue;
++		flow_at(j,i,a*S*8+4,b*8+4,&u,&v); const int x = (a*S*8+lrintf(u))*2, y = (b*8+lrintf(v))*2; if (x < 0 || y < 0 || x+16 > W || y+16 > H) continue;
++		if (j->wide) cell_mean(j->raw[i],x,y,1,c); else cell_mean(j->raw[i],x,y,0,c);
++		const float o = c[0]+c[1]+c[2]+c[3]-4*k; if (o > 0 && MAX(MAX(MAX(c[0],c[1]),MAX(c[2],c[3])),MAX(MAX(m[0],m[1]),MAX(m[2],m[3]))) < 220) { q[b][a][0] = o/(s*j->light[i]); q[b][a][1] = s; }
++	}
++	for (int b = 0; b < BY; b++) {
++		float o[4]; int n = 0;
++		for (int w = 0; w < 4; w++) { float l[N][2], all = 0; int z = 0, h = 0; for (int y = MAX(b-R,0); y <= MIN(b+R,BY-1); y++) for (int a = BX/S*w/4; a < BX/S*(w+1)/4; a++) if (q[y][a][0] > 0) { memcpy(l[z++],q[y][a],sizeof *l); all += q[y][a][1]; }
++			if (z < 15) continue; qsort(l,z,sizeof *l,cmpf); for (float t = l[0][1]; t < .5f*all && h < z-1; t += l[++h][1]) ; o[n++] = l[h][0]; }
++		if (n < 3) continue;
++		qsort(o,n,sizeof *o,cmpf); if (n == 3 ? o[2]-o[0] > .08f*o[1] : o[2]-o[1] > .04f*o[1]) continue;
++		g[b] = logf(CLAMP(n == 3 ? o[1] : .5f*(o[1]+o[2]),.4f,2.5f)); known++;
++	}
++	free(q); if (known < BY/3) return;
++	double least = 1e9, all = 0, mean = 0, f[4] = { 0 }; for (int b = 0; b < BY; b++) if (g[b] < 9) mean += g[b]/known; for (int b = 0; b < BY; b++) if (g[b] < 9) all += (g[b]-mean)*(g[b]-mean);
++	for (double len = 400./BLK; len < 1600./BLK; len *= 1.03) { /* rows of blocks: 4 to 16 us a row at 100 and 120 a second, binned sensors too */
++		double M[3][4] = { { 0 } }, e = 0; const double w = 2*M_PI/len;
++		for (int b = 0; b < BY; b++) if (g[b] < 9) { const double t[4] = { 1, cos(w*b), sin(w*b), g[b] }; for (int y = 0; y < 3; y++) for (int x = 0; x < 4; x++) M[y][x] += t[y]*t[x]; }
++		for (int c = 0; c < 3; c++) for (int y = 0; y < 3; y++) if (y != c) { const double z = M[y][c]/MAX(M[c][c],1e-9); for (int x = c; x < 4; x++) M[y][x] -= z*M[c][x]; }
++		const double o = M[0][3]/MAX(M[0][0],1e-9), p = M[1][3]/MAX(M[1][1],1e-9), r = M[2][3]/MAX(M[2][2],1e-9);
++		for (int b = 0; b < BY; b++) if (g[b] < 9) { const double d = g[b]-o-p*cos(w*b)-r*sin(w*b); e += d*d; }
++		if (e < least) { least = e; f[0] = o; f[1] = p; f[2] = r; f[3] = w; }
++	}
++	if (least > .25*all || hypot(f[1],f[2]) < .02 || hypot(f[1],f[2]) > .8 || fabs(f[0]) > .3) return;   /* trust() allows 2 % without this */
++	for (int b = 0; b < BY; b++) { const double wave = f[0]+f[1]*cos(f[3]*b)+f[2]*sin(f[3]*b); j->band[i][b] = expf(fabs(g[b]-wave) < .02+.1*hypot(f[1],f[2]) ? g[b] : wave); }
++}
++
+ static void cell_means(int y, void *p) { Job *j = p; for (int x = 0; x < BX; x++) cell_mean(j->raw[j->ref],x*BLK,y*BLK,j->wide,j->means[y][x]); }
+ 
+ /* how far each block may be believed, against the noise model: a strip of blocks in each step */
+@@ -803,12 +841,13 @@ static void trust(int i, int step, void *p)
+ 	const float down = 1/j->light[i];
+ 	const uint16_t *A = j->pyr[j->ref].l[0], *B = j->pyr[i].l[0];
+ 	for (int b = BY*step/TRUST; b < BY*(step+1)/TRUST; b++) for (int a = 0; a < BX; a++) {
++		const float even = 1/j->band[i][b]; const int K = lrintf(4096*even), bk = lrintf(j->black*32);
+ 		float u, v; int x = a * 8, y = b * 8; flow_at(j, i, x + 4, y + 4, &u, &v); int ui = floorf(u), vi = floorf(v); int fx = (u - ui) * 16, fy = (v - vi) * 16; T[b][a] = 0;
+ 		if (x + ui < 0 || y + vi < 0 || x + ui + 9 >= GW || y + vi + 9 >= GH || x + 8 > GW) continue;
+ 		int sad = 0, sd = 0, sa = 0; uint16_t between[9][8];
+ 		for (int yy = 0; yy < 9; yy++) { const uint16_t *r = B + (size_t) (y + yy + vi) * GW + x + ui; for (int xx = 0; xx < 8; xx++) between[yy][xx] = (16 - fx) * r[xx] + fx * r[xx + 1]; }
+ 		for (int yy = 0; yy < 8; yy++) { const uint16_t *q = A + (size_t) (y + yy) * GW + x, *r = between[yy];
+-			for (int xx = 0; xx < 8; xx++) { int c = ((16 - fy) * r[xx] + fy * r[xx + 8] + 16) >> 5, e = q[xx] * 8, d = c - e; sad += abs(d); sd += d; sa += e; } }
++			for (int xx = 0; xx < 8; xx++) { int c = ((16 - fy) * r[xx] + fy * r[xx + 8] + 16) >> 5, e = q[xx] * 8, d = bk + ((c - bk) * K >> 12) - e; sad += abs(d); sd += d; sa += e; } }
+ 		/* What is allowed for goes by the light, and the light starts at the black level: counted from zero, 3.5 % of the black alone let a
+ 		 * difference of one unit pass, and in the dark that is all there is between a red thing and a blue one. */
+ 		float mean = sa / 2048.f, light = MAX(mean-j->black,0.f), sig = sqrtf((j->shot*MAX(mean-j->black,0.f)+j->read) * (.25f * .141f + .25f * .11f)); /* after averaging the CFA cell and the binomial */
+@@ -822,6 +861,7 @@ static void trust(int i, int step, void *p)
+ 			m1 = sad/2048.f/(.960f*sig+.012f*light+.03f); m2 = fabsf(sd/2048.f)/(.425f*sig+.012f*light+.03f);
+ 			for (int k = 0; k < 4; k++) color[k] = j->black+(color[k]-j->black)*down;
+ 		}
++		if (even != 1) for (int k = 0; k < 4; k++) color[k] = j->black+(color[k]-j->black)*even;
+ 		for (int k = 0; k < 4; k++) diff = MAX(diff,fabsf(color[k]-j->means[b][a][k]));
+ 		float m3 = diff/(1.5f*sig+.035f*light+.03f);
+ 		if (down < 1 && full(j,i,sx,sy)) { j->blind[i]++; continue; }
+@@ -833,7 +873,7 @@ static void trust(int i, int step, void *p)
+ 	j->drop[i] = sum / MAX(BX * BY - j->blind[i], 1); free(t);   /* a long frame that is full nearly everywhere still has its shadows to give */
+ }
+ 
+-static void align_step(int i, int step, void *p) { if (step) trust(i, step-1, p); else align(i, p); }
++static void align_step(int i, int step, void *p) { if (step) trust(i, step-1, p); else { align(i, p); bands(i, p); } }
+ 
+ /* ---- merge ---- */
+ #define RX0 ((W / 4 + 8) / 16 * 16)
+-- 
+2.50.1
+
