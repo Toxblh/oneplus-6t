@@ -1,0 +1,24 @@
+arm64: dts: qcom: sdm845-oneplus-fajita: give the stabiliser its 2.85 V
+
+main_cam_ois is a switch behind LDO21: the 2.85 V it states are only words, and
+nobody asks LDO21 for them. It stayed at its least, 2.704 V, while the camera ran
+(regulator_summary, 28.12.2026). Nothing else hangs on LDO21 on this phone.
+
+With 2.704 V the lens position 0x6062 starts to jump by 48 units some seconds
+after the camera opens (5 of 5 recordings of 45 s, after 7.5 to 43 s) and the
+finest details lose contrast. With LDO21 raised to 2.856 V by a module, nothing
+else changed, it did not happen in 4 of 4.
+--- a/arch/arm64/boot/dts/qcom/sdm845-oneplus-fajita.dts	2026-12-28 01:53:34.676624107 +0000
++++ b/arch/arm64/boot/dts/qcom/sdm845-oneplus-fajita.dts	2026-12-28 01:53:34.703181972 +0000
+@@ -91,6 +91,11 @@
+ 	};
+ };
+ 
++/* the stabiliser of the main camera, behind main_cam_ois; nobody else asks for a voltage here */
++&vreg_l21a_2p95 {
++	regulator-min-microvolt = <2856000>;
++};
++
+ &display_panel {
+ 	status = "okay";
+ 

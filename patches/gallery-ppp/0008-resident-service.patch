@@ -1,0 +1,476 @@
+Resident: a user service of its own, quiet and small when hidden, what the first frame needs is drawn ahead; the first frame of a file at once
+
+diff --git a/data/gallery-ppp.service.in b/data/gallery-ppp.service.in
+new file mode 100644
+index 0000000..822cbda
+--- /dev/null
++++ b/data/gallery-ppp.service.in
+@@ -0,0 +1,13 @@
++[Unit]
++Description=Gallery-PPP, resident: it opens within a frame or two
++PartOf=graphical-session.target
++After=graphical-session.target
++
++[Service]
++Type=dbus
++BusName=ru.toxblh.GalleryPPP
++ExecStart=@bindir@/gallery-ppp --gapplication-service
++Restart=on-failure
++RestartSec=5
++# the first to go when memory is short: the next opening is then a normal start
++OOMScoreAdjust=300
+diff --git a/data/gallery-ppp.timer b/data/gallery-ppp.timer
+new file mode 100644
+index 0000000..1dde27d
+--- /dev/null
++++ b/data/gallery-ppp.timer
+@@ -0,0 +1,10 @@
++[Unit]
++Description=Start the resident gallery when the session has settled
++PartOf=graphical-session.target
++
++[Timer]
++OnActiveSec=40
++AccuracySec=5
++
++[Install]
++WantedBy=graphical-session.target
+diff --git a/data/ru.toxblh.GalleryPPP.service.in b/data/ru.toxblh.GalleryPPP.service.in
+index 1a0e4e7..86a0550 100644
+--- a/data/ru.toxblh.GalleryPPP.service.in
++++ b/data/ru.toxblh.GalleryPPP.service.in
+@@ -1,3 +1,4 @@
+ [D-BUS Service]
+ Name=ru.toxblh.GalleryPPP
+ Exec=@bindir@/gallery-ppp --gapplication-service
++SystemdService=gallery-ppp.service
+diff --git a/meson.build b/meson.build
+index 36e1705..8671a86 100644
+--- a/meson.build
++++ b/meson.build
+@@ -39,3 +39,7 @@ configure_file(input: 'data/ru.toxblh.GalleryPPP.desktop.in', output: 'ru.toxblh
+ install_data('data/ru.toxblh.GalleryPPP.svg', install_dir: get_option('datadir') / 'icons/hicolor/scalable/apps')
+ configure_file(input: 'data/ru.toxblh.GalleryPPP.service.in', output: 'ru.toxblh.GalleryPPP.service',
+   configuration: {'bindir': get_option('prefix') / get_option('bindir')}, install_dir: get_option('datadir') / 'dbus-1/services')
++# resident, as a user service of its own (never frozen with the app-*.scope of others): systemctl --user enable gallery-ppp.timer
++configure_file(input: 'data/gallery-ppp.service.in', output: 'gallery-ppp.service',
++  configuration: {'bindir': get_option('prefix') / get_option('bindir')}, install_dir: get_option('datadir') / 'systemd/user')
++install_data('data/gallery-ppp.timer', install_dir: get_option('datadir') / 'systemd/user')
+diff --git a/src/app.c b/src/app.c
+index ce84631..df890d8 100644
+--- a/src/app.c
++++ b/src/app.c
+@@ -21,13 +21,13 @@ double gp_t0_ms; int gp_marks;
+ 
+ typedef struct { GpItem item; char *path; } Trashed;
+ typedef struct {
+-	GApplication *app; GSimpleActionGroup *wact; gboolean frame_painted, background; GtkWindow *win; GpLib *lib; GpGrid *grid; GpViewer *viewer;
++	GApplication *app; GSimpleActionGroup *wact; gboolean frame_painted; GtkWindow *win; GpLib *lib; GpGrid *grid; GpViewer *viewer;
+ 	GtkWidget *root, *topbar, *title, *btn_menu, *btn_select, *btn_cancel, *btn_all, *scrolled;
+ 	GtkWidget *vtop, *vbottom, *vtitle, *vsub, *btn_fav, *videobar, *btn_play, *scale, *lbl_pos, *lbl_dur, *btn_mute;
+ 	GtkWidget *selbar, *toast_rev, *toast_label, *toast_btn, *empty;
+ 	GtkWidget *sheet, *sheet_box; /* AdwBottomSheet, built lazily */
+ 	gboolean adw_ready, dark, chrome, scale_dragging, first_full, hidden_once, updating_scale;
+-	guint adw_idle, toast_id, snap_id, hidden_poll;
++	guint adw_idle, hide_id, hide_frames, toast_id, snap_id, hidden_poll;
+ 	GArray *trash; /* last deleted batch, for undo */
+ 	void (*splash_done)(void);
+ 	guint64 snap_sig; int st_w, st_h, st_grid_h, st_density; double st_scale;
+@@ -139,7 +139,7 @@ static void write_snapshot(void) {
+ 	g_free(buf);
+ 	if (gp_marks) fprintf(stderr, "SNAPSHOT %dx%d written in %.0f ms\n", W, H, gp_now_ms() - t0);
+ }
+-static gboolean snapshot_cb(gpointer d) { A.snap_id = 0; write_snapshot(); state_save(); return G_SOURCE_REMOVE; }
++static gboolean snapshot_cb(gpointer d) { A.snap_id = 0; state_save(); return G_SOURCE_REMOVE; }
+ static void schedule_snapshot(guint ms) { if (A.snap_id) g_source_remove(A.snap_id); A.snap_id = g_timeout_add(ms, snapshot_cb, NULL); }
+ 
+ /* ---------- libadwaita, late ---------- */
+@@ -180,11 +180,12 @@ static void ensure_adw(void) {
+ 	schedule_snapshot(700);
+ }
+ static gboolean adw_idle(gpointer d) {
++	if (!A.frame_painted) return G_SOURCE_CONTINUE; /* the picture first: this may take half a second */
+ 	/* not while a finger is down or the grid is moving: this blocks the main loop for a while */
+ 	static double last_value = -1; GtkAdjustment *a = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(A.scrolled));
+ 	double v = gtk_adjustment_get_value(a);
+ 	if (v != last_value) { last_value = v; return G_SOURCE_CONTINUE; }
+-	A.adw_idle = 0; ensure_adw();
++	A.adw_idle = 0; ensure_adw(); gp_viewer_prewarm_video();
+ 	return G_SOURCE_REMOVE;
+ }
+ 
+@@ -376,13 +377,11 @@ static void viewer_changed(void) {
+ 	if (it->flags & GP_FAV) gtk_widget_add_css_class(A.btn_fav, "gp-on"); else gtk_widget_remove_css_class(A.btn_fav, "gp-on");
+ 	gtk_button_set_icon_name(GTK_BUTTON(A.btn_fav), it->flags & GP_FAV ? "starred-symbolic" : "non-starred-symbolic");
+ 	video_changed();
+-	if (it->kind == GP_VIDEO) gp_viewer_prewarm_video();
+ }
+ static void viewer_closed(void) { gp_lib_forget_awaited(A.lib); set_chrome(A.chrome); if (A.sheet) adw_bottom_sheet_set_open(ADW_BOTTOM_SHEET(A.sheet), FALSE); schedule_snapshot(1500); }
+ static void viewer_tap(void) { set_chrome(!A.chrome); }
+ static void open_viewer(guint pos, gboolean animate) {
+ 	if (pos >= gp_grid_n_shown(A.grid)) return;
+-	gp_viewer_prewarm_video();
+ 	gp_viewer_open(A.viewer, pos, animate);
+ 	set_chrome(TRUE);
+ }
+@@ -499,9 +498,10 @@ static void act_test(GSimpleAction *a, GVariant *p, gpointer d) {
+ /* ---------- window ---------- */
+ static void after_paint(GdkFrameClock *c, gpointer d) {
+ 	A.frame_painted = TRUE;
++	if (gp_viewer_is_video(A.viewer)) gp_viewer_prewarm_video(); /* not before the first frame: loading the plug-ins holds the lock of the loader, and the frame waited 0.35 s for it */
+ 	if (A.want_mark_frame) { A.want_mark_frame = FALSE; if (gp_marks) fprintf(stderr, "MARKABS %-14s %.1f (%.1f after start)\n", A.mark_frame_name, gp_now_ms(), gp_now_ms() - gp_t0_ms); }
+ }
+-static gboolean splash_off(gpointer d) { if (A.splash_done) { A.splash_done(); A.splash_done = NULL; GP_MARK("splash-gone"); } return G_SOURCE_REMOVE; }
++static gboolean splash_off(gpointer d) { if (!A.frame_painted) return G_SOURCE_CONTINUE; if (A.splash_done) { A.splash_done(); A.splash_done = NULL; GP_MARK("splash-gone"); } return G_SOURCE_REMOVE; }
+ static void grid_full(void) {
+ 	if (!A.first_full) {
+ 		A.first_full = TRUE;
+@@ -512,7 +512,32 @@ static void grid_full(void) {
+ 	} else if (gp_marks && !gp_viewer_is_open(A.viewer)) { A.mark_frame_name = "grid-full"; fprintf(stderr, "MARKABS grid-full-draw %.1f\n", gp_now_ms()); }
+ 	schedule_snapshot(600);
+ }
++static gboolean tidy(gpointer d) {
++	if (gtk_widget_get_visible(GTK_WIDGET(A.win))) return G_SOURCE_REMOVE; /* back already */
++	gp_grid_trim(A.grid); gp_viewer_trim(A.viewer);
++	gp_lib_save_now(A.lib);
++	A.snap_sig = 0; write_snapshot();
++	malloc_trim(0);
++	return G_SOURCE_REMOVE;
++}
++static gboolean hide_now(gpointer d) {
++	A.hide_id = 0;
++	gtk_widget_set_visible(GTK_WIDGET(A.win), FALSE);
++	gp_lib_set_asleep(A.lib, TRUE);
++	g_timeout_add(300, tidy, NULL); /* the window goes first */
++	GP_MARK_ABS("hidden");
++	return G_SOURCE_REMOVE;
++}
++static gboolean hide_tick(GtkWidget *w, GdkFrameClock *c, gpointer d) {
++	if (!A.hide_id) return G_SOURCE_REMOVE;
++	gtk_widget_queue_draw(GTK_WIDGET(A.viewer)); gtk_widget_queue_draw(GTK_WIDGET(A.grid));
++	if (++A.hide_frames < 7) return G_SOURCE_CONTINUE;
++	g_source_remove(A.hide_id); g_idle_add(hide_now, NULL);
++	return G_SOURCE_REMOVE;
++}
+ static void do_hide(void) {
++	gboolean film = gp_viewer_is_video(A.viewer);
++	if (A.hide_id) return;
+ 	/* stay resident: next opening is a map of a live window, not a process start */
+ 	gp_viewer_close(A.viewer, FALSE);
+ 	gp_grid_set_selecting(A.grid, FALSE);
+@@ -521,12 +546,8 @@ static void do_hide(void) {
+ 	if (A.sheet) adw_bottom_sheet_set_open(ADW_BOTTOM_SHEET(A.sheet), FALSE);
+ 	gtk_revealer_set_reveal_child(GTK_REVEALER(A.toast_rev), FALSE);
+ 	state_save();
+-	gtk_widget_set_visible(GTK_WIDGET(A.win), FALSE);
+-	gp_grid_trim(A.grid); gp_viewer_trim(A.viewer);
+-	gp_lib_save_now(A.lib);
+-	A.snap_sig = 0; schedule_snapshot(400);
+-	malloc_trim(0);
+-	GP_MARK_ABS("hidden");
++	/* a few more frames without the film: a hidden window keeps its last ones, and with them nine 4K buffers and the decoder */
++	if (film) { A.hide_id = g_timeout_add(200, hide_now, NULL); A.hide_frames = 0; gtk_widget_add_tick_callback(GTK_WIDGET(A.win), hide_tick, NULL, NULL); } else hide_now(NULL);
+ }
+ static gboolean close_request(GtkWindow *w, gpointer d) {
+ 	if (g_getenv("GPPP_NO_RESIDENT")) { act_quit(NULL, NULL, NULL); return TRUE; }
+@@ -656,18 +677,19 @@ static void build_window(void) {
+ 	GP_MARK("window-built");
+ }
+ static void present(void) {
++	if (A.hide_id) { g_source_remove(A.hide_id); A.hide_id = 0; } /* wanted again at once */
+ 	gboolean first = !A.presented_once; A.presented_once = TRUE;
+ 	gboolean was_hidden = !gtk_widget_get_visible(GTK_WIDGET(A.win));
+ 	if (was_hidden && !first) { GP_MARK_ABS("activate"); A.want_mark_frame = TRUE; A.mark_frame_name = "shown-frame"; }
+ 	if (first) { A.want_mark_frame = TRUE; A.mark_frame_name = "first-frame"; }
+ 	if (A.token) { gtk_window_set_startup_id(A.win, A.token); g_clear_pointer(&A.token, g_free); }
++	gp_lib_set_asleep(A.lib, FALSE);
+ 	gtk_window_present(A.win);
+ 	if (first) GP_MARK("presented");
+ }
+-static void on_activate(GApplication *app) { if (A.background) { A.background = FALSE; return; } if (gtk_widget_get_visible(GTK_WIDGET(A.win)) && !A.frame_painted) return; present(); if (!gp_lib_count(A.lib) && !A.first_full) { A.first_full = TRUE; g_timeout_add(250, splash_off, NULL); gp_lib_start(A.lib); A.adw_idle = g_timeout_add(350, adw_idle, NULL); } }
++static void on_activate(GApplication *app) { if (gtk_widget_get_visible(GTK_WIDGET(A.win)) && !A.frame_painted) return; present(); if (!gp_lib_count(A.lib) && !A.first_full) { A.first_full = TRUE; g_timeout_add(250, splash_off, NULL); gp_lib_start(A.lib); A.adw_idle = g_timeout_add(350, adw_idle, NULL); } }
+ static void on_open(GApplication *app, GFile **files, int n, const char *hint) {
+ 	present();
+-	if (!A.first_full) { A.first_full = TRUE; g_timeout_add(250, splash_off, NULL); gp_lib_start(A.lib); A.adw_idle = g_timeout_add(100, adw_idle, NULL); }
+ 	for (int i = 0; i < n; i++) {
+ 		g_autofree char *path = g_file_get_path(files[i]);
+ 		if (!path) continue;
+@@ -678,6 +700,8 @@ static void on_open(GApplication *app, GFile **files, int n, const char *hint) {
+ 		if (pos >= 0) { GP_MARK_ABS("open-file"); gp_grid_scroll_to(A.grid, pos); open_viewer(pos, FALSE); }
+ 		break;
+ 	}
++	/* the folders after the film: it is known now that thumbnails have to wait */
++	if (!A.first_full) { A.first_full = TRUE; g_timeout_add(250, splash_off, NULL); gp_lib_start(A.lib); if (!A.adw_ready) A.adw_idle = g_timeout_add(100, adw_idle, NULL); }
+ }
+ /* Out of the scope of whoever started us: the camera is not to be our parent for the shell, and what lives in
+  * an app-*.scope stands still while a film is made */
+@@ -709,6 +733,34 @@ static void gp_app_before_emit(GApplication *app, GVariant *platform_data) {
+ }
+ static void gp_app_class_init(GpAppClass *k) { G_APPLICATION_CLASS(k)->before_emit = gp_app_before_emit; }
+ static void gp_app_init(GpApp *a) {}
++/* Draw once, for nobody, what the first frame will need: shaders are compiled, fonts and icons read, 0.15 s */
++static void draw_ahead(void) {
++	GskRenderer *r = gtk_native_get_renderer(GTK_NATIVE(A.win)); if (!r) return;
++	static const char *icon[] = { "go-previous-symbolic", "non-starred-symbolic", "send-to-symbolic", "help-about-symbolic", "user-trash-symbolic", "media-playback-pause-symbolic", "media-playback-start-symbolic", "audio-volume-high-symbolic" };
++	const GdkRGBA white = { 1, 1, 1, 1 }, dim = { 0, 0, 0, 0.38 }; const GskColorStop fade[2] = { { 0, { 0, 0, 0, 0.6 } }, { 1, { 0, 0, 0, 0 } } };
++	double k = A.st_scale > 0 ? A.st_scale : 2.5; const graphene_rect_t all = GRAPHENE_RECT_INIT(0, 0, 400, 800), part = GRAPHENE_RECT_INIT(20.5, 100.5, 300, 400);
++	guint8 *px = g_malloc0(64 * 64 * 4); GBytes *b = g_bytes_new_take(px, 64 * 64 * 4); GdkTexture *t = gdk_memory_texture_new(64, 64, GDK_MEMORY_R8G8B8A8_PREMULTIPLIED, b, 64 * 4);
++	GtkSnapshot *s = gtk_snapshot_new(); gtk_snapshot_scale(s, k, k);
++	gtk_snapshot_append_color(s, &dim, &all); gtk_snapshot_append_texture(s, t, &all);
++	gtk_snapshot_push_clip(s, &part); gtk_snapshot_append_texture(s, t, &all); gtk_snapshot_append_scaled_texture(s, t, GSK_SCALING_FILTER_TRILINEAR, &all); gtk_snapshot_pop(s);
++	gtk_snapshot_append_linear_gradient(s, &all, &GRAPHENE_POINT_INIT(0, 0), &GRAPHENE_POINT_INIT(0, 60), fade, 2);
++	GskRoundedRect rr; gsk_rounded_rect_init_from_rect(&rr, &GRAPHENE_RECT_INIT(10, 10, 44, 44), 22);
++	gtk_snapshot_push_rounded_clip(s, &rr); gtk_snapshot_append_color(s, &dim, &all); gtk_snapshot_pop(s);
++	GtkIconTheme *th = gtk_icon_theme_get_for_display(gdk_display_get_default());
++	for (guint i = 0; i < G_N_ELEMENTS(icon); i++) {
++		GtkIconPaintable *p = gtk_icon_theme_lookup_icon(th, icon[i], NULL, 16, (int)ceil(k), GTK_TEXT_DIR_LTR, 0);
++		gtk_symbolic_paintable_snapshot_symbolic(GTK_SYMBOLIC_PAINTABLE(p), GDK_SNAPSHOT(s), 16, 16, &white, 1); g_object_unref(p);
++	}
++	PangoLayout *pl = gtk_widget_create_pango_layout(A.vtitle, "0123456789: январь декабрь Сохраняется…"); gtk_snapshot_append_layout(s, pl, &white); g_object_unref(pl);
++	GskRenderNode *n = gtk_snapshot_free_to_node(s);
++	if (n) { GdkTexture *o = gsk_renderer_render_texture(r, n, &GRAPHENE_RECT_INIT(0, 0, 1000, 2000)); if (o) g_object_unref(o); gsk_render_node_unref(n); }
++	g_object_unref(t); g_bytes_unref(b);
++}
++static gboolean ahead(gpointer d) {
++	ensure_adw(); gp_viewer_prewarm_video();
++	double t0 = gp_now_ms(); draw_ahead(); if (gp_marks) fprintf(stderr, "AHEAD drawn in %.0f ms\n", gp_now_ms() - t0);
++	return G_SOURCE_REMOVE;
++}
+ /* GPPP_MARK only: how long the main loop did not turn */
+ static gboolean stall(gpointer d) { static double last; double t = gp_now_ms(); if (last && t - last > 60) fprintf(stderr, "STALL %.0f ms (until %.0f)\n", t - last - 10, t - gp_t0_ms); last = t; return G_SOURCE_CONTINUE; }
+ int gp_main(int argc, char **argv, double t0_ms, void (*splash_done)(void), int primary, int show_now) {
+@@ -725,7 +777,7 @@ int gp_main(int argc, char **argv, double t0_ms, void (*splash_done)(void), int
+ 	g_signal_connect(A.app, "startup", G_CALLBACK(on_startup), NULL);
+ 	g_signal_connect(A.app, "activate", G_CALLBACK(on_activate), NULL);
+ 	g_signal_connect(A.app, "open", G_CALLBACK(on_open), NULL);
+-	A.background = !show_now;
++	for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "--gapplication-service")) g_timeout_add(500, ahead, NULL); /* started for later: libadwaita and GStreamer while nobody waits */
+ 	if (primary) {
+ 		/* Start-up knobs, each one measured on the phone (docs/measurements.md). They are set for our own
+ 		 * initialisation only and removed again below, so that programs we launch do not inherit them. */
+diff --git a/src/lib.c b/src/lib.c
+index 0ed49a1..0c71e6b 100644
+--- a/src/lib.c
++++ b/src/lib.c
+@@ -37,7 +37,7 @@ struct GpLib {
+ 	GpLibChanged changed; gpointer changed_user;
+ 	GMutex lock; GArray *pending_adds; GPtrArray *pending_removes, *pending_dirs; guint flush_id; gboolean scan_done_pending;
+ 	gboolean scanning, rescan_wanted, growing /* a film is being taken: look again later */; guint rescan_id, save_id;
+-	gboolean quiet;
++	gboolean quiet, watching, owed /* a film is on the screen: thumbnails of others wait */, asleep, stale; /* asleep: hidden, changes in the folders are only noted */
+ 	char *awaited; /* asked for by name and not there yet: it stays in the list although the scan does not find it */
+ 	GHashTable *monitors; /* dir path -> GFileMonitor */
+ 	GMutex video_lock;
+@@ -164,7 +164,9 @@ void gp_lib_save_now(GpLib *l) {
+ 	g_byte_array_append(out, (guint8 *)items->data, items->len * sizeof(GpItem));
+ 	g_byte_array_append(out, st->data, st->len);
+ 	g_autofree char *f = g_build_filename(l->cache_dir, "index", NULL);
+-	g_file_set_contents(f, (char *)out->data, out->len, NULL); /* atomic: temp file + rename */
++	/* without the fsync of g_file_set_contents(), which holds the main thread: a torn one is seen by its length and made anew */
++	g_autofree char *tmp = g_strconcat(f, ".tmp", NULL);
++	if (g_file_set_contents_full(tmp, (char *)out->data, out->len, G_FILE_SET_CONTENTS_NONE, 0600, NULL)) rename(tmp, f);
+ 	g_byte_array_free(out, TRUE); g_array_free(items, TRUE);
+ 	/* adopt the compacted table */
+ 	for (guint i = 0, off = 0; i < l->items->len; i++) { GpItem *it = &g_array_index(l->items, GpItem, i); it->path_off = off; off += strlen((char *)st->data + off) + 1; }
+@@ -249,6 +251,8 @@ static int skip_hardware(GstElement *bin, GstPad *pad, GstCaps *caps, GstElement
+ 	/* HARDWARE alone: list_is_type ORs its type flags, so DECODER | HARDWARE would skip every decoder, avdec_h264 too */
+ 	return gst_element_factory_list_is_type(f, GST_ELEMENT_FACTORY_TYPE_HARDWARE) ? 2 : 0;
+ }
++/* one picture is wanted: a thread for each core would first fill as many frames, 250 MB with 4K, and be later */
++static void one_thread(GstBin *bin, GstElement *e, gpointer d) { if (g_object_class_find_property(G_OBJECT_GET_CLASS(e), "max-threads")) g_object_set(e, "max-threads", 1, NULL); }
+ static gboolean thumb_video_try(GpLib *l, Job *j, GpItem *it, gboolean software) {
+ 	gboolean ok = FALSE;
+ 	GpMp4 *fix = gp_mp4_open(j->path); /* an index with a nonsense length: see mp4fix.h */
+@@ -258,6 +262,7 @@ static gboolean thumb_video_try(GpLib *l, Job *j, GpItem *it, gboolean software)
+ 	if (pipe) {
+ 		GstElement *d = gst_bin_get_by_name(GST_BIN(pipe), "d"), *s = gst_bin_get_by_name(GST_BIN(pipe), "s"), *b = gst_bin_get_by_name(GST_BIN(pipe), "b");
+ 		if (fix) { gp_mp4_attach(fix, d); fix = NULL; } else g_object_set(d, "location", j->path, NULL);
++		g_signal_connect(b, "element-added", G_CALLBACK(one_thread), NULL);
+ 		if (software) g_signal_connect(b, "autoplug-select", G_CALLBACK(skip_hardware), NULL);
+ 		gst_element_set_state(pipe, GST_STATE_PAUSED);
+ 		/* wait for the first frame or for the error, whichever comes */
+@@ -337,6 +342,7 @@ static void walk(Scan *s, const char *dir, int depth) {
+ 		/* a film still being written has no index yet, and trying takes the video hardware from the camera */
+ 		long age;
+ 		if (kind == GP_VIDEO && ABS(time(NULL) - st.st_mtime) < 3 && gp_file_look(path, 1, &age) != GP_FILE_WHOLE) { s->lib->growing = TRUE; g_free(path); continue; }
++		if (kind == GP_VIDEO && s->lib->watching) { s->lib->owed = TRUE; g_free(path); continue; }
+ 		Job *j = g_new0(Job, 1);
+ 		j->path = path; j->mtime = st.st_mtime; j->size = st.st_size; j->kind = kind; j->replace = k != NULL; j->lib = s->lib;
+ 		g_ptr_array_add(s->jobs, j);
+@@ -370,10 +376,20 @@ static gpointer scan_thread(gpointer data) {
+ 	return NULL;
+ }
+ static void start_scan(GpLib *l);
+-static gboolean rescan_cb(gpointer d) { GpLib *l = d; l->rescan_id = 0; start_scan(l); return G_SOURCE_REMOVE; }
++static gboolean rescan_cb(gpointer d) { GpLib *l = d; l->rescan_id = 0; if (l->asleep) l->stale = TRUE; else start_scan(l); return G_SOURCE_REMOVE; }
++/* While the window is hidden nothing is read, decoded or timed: a film may be in the making, or the phone asleep */
++void gp_lib_set_watching(GpLib *l, gboolean on) {
++	l->watching = on;
++	if (!on && l->owed) { l->owed = FALSE; if (!l->rescan_id) l->rescan_id = g_timeout_add(700, rescan_cb, l); }
++}
++void gp_lib_set_asleep(GpLib *l, gboolean on) {
++	l->asleep = on;
++	if (!on && l->stale) { l->stale = FALSE; if (!l->rescan_id) l->rescan_id = g_timeout_add(300, rescan_cb, l); }
++}
+ static void monitor_event(GFileMonitor *m, GFile *f, GFile *other, GFileMonitorEvent ev, gpointer d) {
+ 	GpLib *l = d;
+ 	if (ev == G_FILE_MONITOR_EVENT_ATTRIBUTE_CHANGED) return;
++	if (l->asleep) { l->stale = TRUE; return; }
+ 	if (l->scanning) { l->rescan_wanted = TRUE; return; }
+ 	if (!l->rescan_id) l->rescan_id = g_timeout_add(ev == G_FILE_MONITOR_EVENT_CHANGED ? 700 : 150, rescan_cb, l);
+ }
+@@ -431,7 +447,7 @@ static void start_scan(GpLib *l) {
+ 	for (guint i = 0; i < l->items->len; i++) {
+ 		const GpItem *it = gp_lib_item(l, i); Known *k = g_new0(Known, 1);
+ 		k->mtime = it->mtime; k->size = it->size; k->done = it->thumb_len || (it->flags & GP_THUMB_FAILED);
+-		if (it->flags & GP_EXTERNAL) { k->seen = TRUE; if (!k->done) { Job *j = g_new0(Job, 1); j->path = g_strdup(gp_lib_path(l, i)); j->mtime = it->mtime; j->size = it->size; j->kind = it->kind; j->replace = TRUE; j->lib = l; j->external = TRUE; g_ptr_array_add(s->jobs, j); } }
++		if (it->flags & GP_EXTERNAL) { k->seen = TRUE; if (!k->done && l->watching && it->kind == GP_VIDEO) l->owed = TRUE; else if (!k->done) { Job *j = g_new0(Job, 1); j->path = g_strdup(gp_lib_path(l, i)); j->mtime = it->mtime; j->size = it->size; j->kind = it->kind; j->replace = TRUE; j->lib = l; j->external = TRUE; g_ptr_array_add(s->jobs, j); } }
+ 		g_hash_table_insert(s->known, g_strdup(gp_lib_path(l, i)), k);
+ 	}
+ 	g_thread_unref(g_thread_new("gp-scan", scan_thread, s));
+diff --git a/src/lib.h b/src/lib.h
+index d614d44..a8419a4 100644
+--- a/src/lib.h
++++ b/src/lib.h
+@@ -39,6 +39,8 @@ int gp_lib_find_path(GpLib *l, const char *path);
+ int gp_lib_find_id(GpLib *l, guint32 id);
+ int gp_lib_ensure(GpLib *l, const char *path); /* index of the file, adding it at once if unknown; -1 if unusable */
+ /* gp_lib_ensure() also takes a path that does not exist yet, and looks again at a file that has changed */
++void gp_lib_set_asleep(GpLib *l, gboolean on); /* the window is hidden */
++void gp_lib_set_watching(GpLib *l, gboolean on); /* a film plays */
+ gboolean gp_lib_is_awaited(GpLib *l, const char *path);
+ void gp_lib_forget_awaited(GpLib *l);
+ void gp_lib_set_fav(GpLib *l, guint i, gboolean fav);
+diff --git a/src/main.c b/src/main.c
+index 4fbe84e..1e441c2 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -10,11 +10,13 @@
+ #include <fcntl.h>
+ #include <libgen.h>
+ #include <limits.h>
++#include <malloc.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <signal.h>
+ #include <sys/file.h>
++#include <sys/prctl.h>
+ #include <sys/stat.h>
+ #include <time.h>
+ #include <unistd.h>
+@@ -74,10 +76,12 @@ static int take_over(int fd) {
+ int main(int argc, char **argv) {
+ 	const char *e = getenv("T0_MS"); double t0 = e ? atof(e) : now_ms();
+ 	int marks = getenv("GPPP_MARK") != NULL;
++	mallopt(M_MMAP_THRESHOLD, 1 << 20); /* else it slides up with the first big pictures, and they stay in the heap for good */
++	prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0); /* huge pages take twice the memory here, and we stay resident */
+ 	if (marks) fprintf(stderr, "MARK main           %7.1f\n", now_ms() - t0);
+ 	int background = 0, files = 0;
+ 	for (int i = 1; i < argc; i++) {
+-		if (!strcmp(argv[i], "--background")) { background = 1; for (int k = i; k < argc; k++) argv[k] = argv[k + 1]; argc--; i--; argv[argc] = NULL; }
++		if (!strcmp(argv[i], "--background")) { background = 1; argv[i] = "--gapplication-service"; }
+ 		else if (!strcmp(argv[i], "--gapplication-service")) background = 1;
+ 		else if (argv[i][0] != '-') files++;
+ 	}
+@@ -91,10 +95,10 @@ int main(int argc, char **argv) {
+ 	if (!primary && background) return 0; /* there is one already */
+ 	if (!primary) { if (forward(argc, argv)) return 0; if (!take_over(fd)) return 1; primary = 1; }
+ 	if (fd >= 0 && !ftruncate(fd, 0)) dprintf(fd, "%d", getpid());
+-	if (primary && !background && !files && !getenv("GPPP_NO_SPLASH")) {
++	if (primary && !background && !getenv("GPPP_NO_SPLASH")) {
+ 		char dir[PATH_MAX]; const char *c = getenv("GPPP_CACHE"), *x = getenv("XDG_CACHE_HOME"), *h = getenv("HOME");
+ 		if (c) snprintf(dir, sizeof dir, "%s", c); else if (x && *x) snprintf(dir, sizeof dir, "%s/gallery-ppp", x); else snprintf(dir, sizeof dir, "%s/.cache/gallery-ppp", h ? h : "");
+-		splash_start(dir, APP_ID, "Галерея", t0);
++		splash_start(dir, APP_ID, "Галерея", t0, files > 0);
+ 	}
+ 	/* the application proper: next to the executable (build tree) or in the installed library directory */
+ 	char exe[PATH_MAX], path[PATH_MAX + 64]; ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+diff --git a/src/splash.c b/src/splash.c
+index a9c3740..b6c998f 100644
+--- a/src/splash.c
++++ b/src/splash.c
+@@ -20,7 +20,7 @@
+ #include <unistd.h>
+ 
+ static struct {
+-	pthread_t thread; int started, stop_fd; volatile int shown, done;
++	pthread_t thread; int black, started, stop_fd; volatile int shown, done;
+ 	int fd; SnapHeader h; off_t size; const char *app_id, *title; double t0; char dir[4096];
+ 	struct wl_display *dpy; struct wl_compositor *comp; struct wl_shm *shm; struct xdg_wm_base *wm;
+ 	struct wp_viewporter *vp; struct wl_surface *surf; struct xdg_surface *xs; struct xdg_toplevel *top;
+@@ -65,6 +65,12 @@ static void *run(void *arg) {
+ 	/* one snapshot per window size (portrait, landscape): only the one made for this size is worth showing */
+ 	char path[4200]; snprintf(path, sizeof path, "%s/snap-%dx%d", S.dir, S.cfg_w, S.cfg_h);
+ 	struct stat st; S.fd = open(path, O_RDWR | O_CLOEXEC); /* wlroots maps the pool writable */
++	if (S.black) { /* a file was asked for: the viewer's empty background, one pixel drawn over the whole window */
++		if (S.fd >= 0) close(S.fd);
++		SnapHeader h = { SNAP_MAGIC, 1, 1, 4, S.cfg_w, S.cfg_h, 120, 0 };
++		S.fd = memfd_create("gallery", MFD_CLOEXEC);
++		if (S.fd < 0 || ftruncate(S.fd, SNAP_DATA_OFFSET + 4096) || pwrite(S.fd, &h, sizeof h, 0) != sizeof h) goto out;
++	}
+ 	int ok = S.fd >= 0 && !fstat(S.fd, &st) && read(S.fd, &S.h, sizeof S.h) == sizeof S.h && S.h.magic == SNAP_MAGIC && S.h.width && S.h.height &&
+ 	         S.h.stride >= S.h.width * 4 && st.st_size >= (off_t)SNAP_DATA_OFFSET + (off_t)S.h.stride * S.h.height;
+ 	if (ok) S.size = st.st_size;
+@@ -104,7 +110,8 @@ out:
+ 	return NULL;
+ }
+ 
+-int splash_start(const char *dir, const char *app_id, const char *title, double t0_ms) {
++int splash_start(const char *dir, const char *app_id, const char *title, double t0_ms, int black) {
++	S.black = black;
+ 	snprintf(S.dir, sizeof S.dir, "%s", dir);
+ 	S.fd = -1; S.app_id = app_id; S.title = title; S.t0 = t0_ms;
+ 	S.stop_fd = eventfd(0, EFD_CLOEXEC);
+diff --git a/src/splash.h b/src/splash.h
+index 9621fd2..b425d7a 100644
+--- a/src/splash.h
++++ b/src/splash.h
+@@ -13,7 +13,7 @@ typedef struct {
+ } SnapHeader;
+ 
+ /* starts a thread that maps a toplevel showing DIR/snap-<width>x<height> for the size the compositor gives; 0 if started */
+-int splash_start(const char *dir, const char *app_id, const char *title, double t0_ms);
++int splash_start(const char *dir, const char *app_id, const char *title, double t0_ms, int black /* no snapshot of the grid, only its place: a file will be shown */);
+ /* 1 once the snapshot frame was committed */
+ int splash_shown(void);
+ /* unmap and disconnect (call when the real window has drawn); safe if never started */
+diff --git a/src/viewer.c b/src/viewer.c
+index de019ca..693c488 100644
+--- a/src/viewer.c
++++ b/src/viewer.c
+@@ -664,7 +664,7 @@ static void video_start(GpViewer *v) {
+ 	video_stop(v);
+ 	int li = gp_viewer_get_item(v); if (li < 0) return;
+ 	g_clear_pointer(&v->verror, g_free);
+-	if (!g_atomic_int_get(&gst_ready)) { v->want_start = TRUE; gp_viewer_prewarm_video(); return; } /* the list of plug-ins is read on a thread, video_warm() comes back here */
++	if (!g_atomic_int_get(&gst_ready)) { v->want_start = TRUE; gtk_widget_queue_draw(GTK_WIDGET(v)); return; } /* the list of plug-ins is read on a thread after the next frame, video_warm() comes back here */
+ 	GstElement *sink = gst_element_factory_make("gtk4paintablesink", NULL);
+ 	v->play = gst_element_factory_make("playbin3", NULL);
+ 	if (!v->play) v->play = gst_element_factory_make("playbin", NULL);
+@@ -675,6 +675,9 @@ static void video_start(GpViewer *v) {
+ 	g_autofree char *uri = g_filename_to_uri(gp_lib_path(v->lib, li), NULL, NULL);
+ 	GpMp4 *fix = gp_mp4_open(gp_lib_path(v->lib, li)); /* an index with a nonsense length: see mp4fix.h */
+ 	if (fix) { g_object_set_data_full(G_OBJECT(v->play), "fix", fix, (GDestroyNotify)gp_mp4_free); g_signal_connect(v->play, "source-setup", G_CALLBACK(source_setup), v); }
++	/* what we do not need (subtitles, deinterlacing, colour balance) is not built; pulsesink by name: autoaudiosink opens it twice, 0.4 s */
++	g_object_set(v->play, "flags", 0x13 /* video, audio, soft volume */, NULL);
++	GstElement *snd = gst_element_factory_make("pulsesink", NULL); if (snd) g_object_set(v->play, "audio-sink", snd, NULL);
+ 	g_object_set(v->play, "uri", fix ? "appsrc://" : uri, "video-sink", sink, "mute", v->muted, NULL);
+ 	g_signal_connect(v->play, "deep-element-added", G_CALLBACK(element_added), v);
+ 	GstBus *bus = gst_element_get_bus(v->play); v->bus_watch = gst_bus_add_watch(bus, bus_msg, v); gst_object_unref(bus);
+@@ -682,6 +685,7 @@ static void video_start(GpViewer *v) {
+ 	v->want_play = !g_getenv("GPPP_NO_AUTOPLAY"); v->playing = FALSE;
+ 	v->ended = v->held = FALSE;
+ 	cmd(v->play, GST_STATE_PAUSED, -1, 0);
++	gp_lib_set_watching(v->lib, TRUE);
+ 	g_signal_emit(v, sig[SIG_VIDEO], 0);
+ }
+ static void video_stop(GpViewer *v) {
+@@ -692,6 +696,7 @@ static void video_stop(GpViewer *v) {
+ 	if (v->bus_watch) { g_source_remove(v->bus_watch); v->bus_watch = 0; }
+ 	g_signal_handlers_disconnect_by_data(v->play, v);
+ 	if (v->vpaint) g_signal_handlers_disconnect_by_data(v->vpaint, v);
++	gp_lib_set_watching(v->lib, FALSE);
+ 	cmd(v->play, GST_STATE_NULL, -1, 0); /* the last reference is dropped there too */
+ 	g_clear_object(&v->vpaint); gst_object_unref(v->play); v->play = NULL;
+ 	v->playing = v->video_ready = v->seeking = v->has_pending_seek = v->ended = v->held = FALSE; v->video_id = 0;

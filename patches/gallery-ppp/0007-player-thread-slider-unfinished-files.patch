@@ -1,0 +1,663 @@
+The player works on a thread of its own; the slider follows the finger and the film; files the camera has not finished are waited for
+
+diff --git a/bench/test_whole.c b/bench/test_whole.c
+new file mode 100644
+index 0000000..0024edd
+--- /dev/null
++++ b/bench/test_whole.c
+@@ -0,0 +1,29 @@
++/* cc -I src bench/test_whole.c src/whole.c -o /tmp/test_whole && /tmp/test_whole */
++#undef NDEBUG
++#include "whole.h"
++#include <assert.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++static char path[64], pic[64]; static FILE *f; static long age;
++static void box(unsigned size, const char *type, int payload) { unsigned char h[8] = { size >> 24, size >> 16, size >> 8, size }; memcpy(h + 4, type, 4); fwrite(h, 1, 8, f); for (int i = 0; i < payload; i++) fputc(0, f); }
++static void big(unsigned size, const char *type, int payload) { box(1, type, 0); unsigned char h[8] = { 0, 0, 0, 0, size >> 24, size >> 16, size >> 8, size }; fwrite(h, 1, 8, f); for (int i = 0; i < payload; i++) fputc(0, f); }
++static int look(void) { fclose(f); int r = gp_file_look(path, 1, &age); f = fopen(path, "ab"); return r; }
++static void anew(void) { fclose(f); f = fopen(path, "wb"); }
++int main(void) {
++	snprintf(path, sizeof path, "/tmp/whole-%d.mp4", getpid()); snprintf(pic, sizeof pic, "/tmp/whole-%d.jpg", getpid());
++	assert(gp_file_look(path, 1, &age) == GP_FILE_MISSING); assert(gp_file_look(pic, 0, &age) == GP_FILE_MISSING);
++	f = fopen(path, "wb"); assert(look() == GP_FILE_PARTIAL); /* 0 bytes */
++	box(24, "ftyp", 16); assert(look() == GP_FILE_PARTIAL);
++	box(0, "mdat", 500); assert(look() == GP_FILE_PARTIAL); /* being filmed: "to the end of the file" */
++	box(108, "moov", 100); assert(look() == GP_FILE_PARTIAL); /* the index is there, the length of mdat not yet */
++	anew(); box(24, "ftyp", 16); box(508, "mdat", 500); assert(look() == GP_FILE_PARTIAL); /* the length is there, the index not */
++	box(108, "moov", 50); assert(look() == GP_FILE_PARTIAL); /* half of the index */
++	for (int i = 0; i < 50; i++) fputc(0, f);
++	assert(look() == GP_FILE_WHOLE); assert(age >= 0 && age < 5);
++	anew(); box(24, "ftyp", 16); big(516, "mdat", 500); assert(look() == GP_FILE_PARTIAL); box(108, "moov", 100); assert(look() == GP_FILE_WHOLE); /* lengths of 64 bits */
++	anew(); box(3, "ftyp", 16); assert(look() == GP_FILE_PARTIAL); /* rubbish does not loop */
++	f = freopen(pic, "wb", f); fputs("x", f); fclose(f); assert(gp_file_look(pic, 0, &age) == GP_FILE_WHOLE);
++	unlink(path); unlink(pic); puts("ok"); return 0;
++}
+diff --git a/meson.build b/meson.build
+index 5004ef3..36e1705 100644
+--- a/meson.build
++++ b/meson.build
+@@ -28,7 +28,7 @@ executable('gallery-ppp', 'src/main.c', 'src/splash.c', proto_src,
+ 
+ # everything else, loaded after the snapshot is on screen
+ shared_library('gallery-ppp-core',
+-  'src/app.c', 'src/grid.c', 'src/viewer.c', 'src/lib.c', 'src/img.c', 'src/exif.c', 'src/mp4fix.c',
++  'src/app.c', 'src/grid.c', 'src/viewer.c', 'src/lib.c', 'src/img.c', 'src/exif.c', 'src/mp4fix.c', 'src/whole.c',
+   dependencies: [gtk, adw, gst, gstapp, turbojpeg, threads, m, dl],
+   c_args: ['-DG_LOG_DOMAIN="gallery-ppp"', '-O2'], link_args: ['-Wl,--as-needed', '-Wl,-O1'],
+   install: true, install_dir: libdir)
+diff --git a/src/app.c b/src/app.c
+index c2ffdeb..ce84631 100644
+--- a/src/app.c
++++ b/src/app.c
+@@ -166,6 +166,7 @@ static void prime_chrome(void) {
+ 	gtk_widget_set_visible(A.videobar, TRUE); gtk_widget_set_visible(A.vtop, TRUE); gtk_widget_set_visible(A.vbottom, TRUE);
+ 	g_timeout_add(120, prime_done, NULL);
+ }
++static void video_changed(void);
+ static void ensure_adw(void) {
+ 	if (A.adw_ready) return;
+ 	double t0 = gp_now_ms();
+@@ -173,6 +174,7 @@ static void ensure_adw(void) {
+ 	A.adw_ready = TRUE;
+ 	g_signal_connect(adw_style_manager_get_default(), "notify::dark", G_CALLBACK(dark_changed), NULL);
+ 	dark_changed();
++	video_changed();
+ 	if (gp_marks) fprintf(stderr, "ADW init %.0f ms (at %.0f)\n", gp_now_ms() - t0, gp_now_ms() - gp_t0_ms);
+ 	prime_chrome();
+ 	schedule_snapshot(700);
+@@ -351,9 +353,8 @@ static void set_chrome(gboolean on) {
+ }
+ static void video_changed(void) {
+ 	gboolean video = gp_viewer_is_video(A.viewer);
+-	gtk_widget_set_visible(A.videobar, video);
+-	if (!video) return;
+-	if (!A.adw_ready) ensure_adw(); /* the slider needs a real theme */
++	gtk_widget_set_visible(A.videobar, video && A.adw_ready && !gp_viewer_is_waiting(A.viewer)); /* the slider needs a real theme; ensure_adw() comes back here */
++	if (!video || !A.adw_ready) return;
+ 	double pos = gp_viewer_video_position(A.viewer), dur = gp_viewer_video_duration(A.viewer); char b[32];
+ 	gtk_button_set_icon_name(GTK_BUTTON(A.btn_play), gp_viewer_video_playing(A.viewer) ? "media-playback-pause-symbolic" : "media-playback-start-symbolic");
+ 	gtk_button_set_icon_name(GTK_BUTTON(A.btn_mute), gp_viewer_video_get_muted(A.viewer) ? "audio-volume-muted-symbolic" : "audio-volume-high-symbolic");
+@@ -377,7 +378,7 @@ static void viewer_changed(void) {
+ 	video_changed();
+ 	if (it->kind == GP_VIDEO) gp_viewer_prewarm_video();
+ }
+-static void viewer_closed(void) { set_chrome(A.chrome); if (A.sheet) adw_bottom_sheet_set_open(ADW_BOTTOM_SHEET(A.sheet), FALSE); schedule_snapshot(1500); }
++static void viewer_closed(void) { gp_lib_forget_awaited(A.lib); set_chrome(A.chrome); if (A.sheet) adw_bottom_sheet_set_open(ADW_BOTTOM_SHEET(A.sheet), FALSE); schedule_snapshot(1500); }
+ static void viewer_tap(void) { set_chrome(!A.chrome); }
+ static void open_viewer(guint pos, gboolean animate) {
+ 	if (pos >= gp_grid_n_shown(A.grid)) return;
+@@ -398,8 +399,19 @@ static void scale_changed(GtkRange *r) {
+ 	char b[32]; fmt_time(b, sizeof b, gtk_range_get_value(r)); gtk_label_set_text(GTK_LABEL(A.lbl_pos), b);
+ 	gp_viewer_video_seek(A.viewer, gtk_range_get_value(r), !A.scale_dragging);
+ }
+-static void scale_pressed(void) { A.scale_dragging = TRUE; }
+-static void scale_released(void) { if (!A.scale_dragging) return; A.scale_dragging = FALSE; gp_viewer_video_seek(A.viewer, gtk_range_get_value(GTK_RANGE(A.scale)), TRUE); }
++/* The raw events, not a gesture: the slider's own drag takes the touch for itself, a click gesture beside it is then either cancelled at
++ * once or never told of the end, and the slider stands still for good */
++static gboolean scale_event(GtkEventControllerLegacy *c, GdkEvent *e) {
++	switch (gdk_event_get_event_type(e)) {
++	case GDK_TOUCH_BEGIN: case GDK_BUTTON_PRESS: A.scale_dragging = TRUE; gp_viewer_video_hold(A.viewer, TRUE); break;
++	case GDK_TOUCH_END: case GDK_TOUCH_CANCEL: case GDK_BUTTON_RELEASE:
++		if (!A.scale_dragging) break;
++		A.scale_dragging = FALSE; gp_viewer_video_seek(A.viewer, gtk_range_get_value(GTK_RANGE(A.scale)), TRUE); gp_viewer_video_hold(A.viewer, FALSE);
++		break;
++	default: break;
++	}
++	return GDK_EVENT_PROPAGATE;
++}
+ 
+ /* ---------- grid chrome ---------- */
+ static void update_topbar(void) {
+@@ -476,9 +488,9 @@ static void act_test(GSimpleAction *a, GVariant *p, gpointer d) {
+ 		struct mallinfo2 mi = mallinfo2();
+ 		GtkAdjustment *adj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(A.scrolled));
+ 		fprintf(stderr, "ADJ value=%.1f upper=%.1f page=%.1f\n", gtk_adjustment_get_value(adj), gtk_adjustment_get_upper(adj), gtk_adjustment_get_page_size(adj));
+-		fprintf(stderr, "DUMP items=%u shown=%u busy=%d viewer=%d pos=%d video=%d playing=%d vpos=%.2f vdur=%.2f decoder=%s selecting=%d selected=%u density=%d adw=%d heap=%zuK visible=%d\n",
++		fprintf(stderr, "DUMP items=%u shown=%u busy=%d viewer=%d pos=%d video=%d playing=%d vpos=%.2f vdur=%.2f slider=%.2f/%.2f held=%d decoder=%s selecting=%d selected=%u density=%d adw=%d heap=%zuK visible=%d\n",
+ 		        gp_lib_count(A.lib), gp_grid_n_shown(A.grid), gp_lib_busy(A.lib), gp_viewer_is_open(A.viewer), gp_viewer_get_pos(A.viewer), gp_viewer_is_video(A.viewer), gp_viewer_video_playing(A.viewer),
+-		        gp_viewer_video_position(A.viewer), gp_viewer_video_duration(A.viewer), gp_viewer_video_decoder(A.viewer) ? gp_viewer_video_decoder(A.viewer) : "-", gp_grid_get_selecting(A.grid), gp_grid_n_selected(A.grid),
++		        gp_viewer_video_position(A.viewer), gp_viewer_video_duration(A.viewer), gtk_range_get_value(GTK_RANGE(A.scale)), gtk_adjustment_get_upper(gtk_range_get_adjustment(GTK_RANGE(A.scale))), A.scale_dragging, gp_viewer_video_decoder(A.viewer) ? gp_viewer_video_decoder(A.viewer) : "-", gp_grid_get_selecting(A.grid), gp_grid_n_selected(A.grid),
+ 		        gp_grid_get_density(A.grid), A.adw_ready, mi.uordblks / 1024, gtk_widget_get_visible(GTK_WIDGET(A.win)));
+ 	}
+ 	g_strfreev(v);
+@@ -607,9 +619,9 @@ static void build_window(void) {
+ 	A.lbl_pos = gtk_label_new("0:00"); A.lbl_dur = gtk_label_new("0:00"); gtk_widget_add_css_class(A.lbl_pos, "gp-time"); gtk_widget_add_css_class(A.lbl_dur, "gp-time");
+ 	A.scale = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 0, 1, 0.01); gtk_widget_set_hexpand(A.scale, TRUE); gtk_scale_set_draw_value(GTK_SCALE(A.scale), FALSE);
+ 	g_signal_connect(A.scale, "value-changed", G_CALLBACK(scale_changed), NULL);
+-	GtkGesture *sg = gtk_gesture_click_new(); gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(sg), GTK_PHASE_CAPTURE);
+-	g_signal_connect(sg, "pressed", G_CALLBACK(scale_pressed), NULL); g_signal_connect(sg, "released", G_CALLBACK(scale_released), NULL); g_signal_connect(sg, "cancel", G_CALLBACK(scale_released), NULL); g_signal_connect(sg, "unpaired-release", G_CALLBACK(scale_released), NULL);
+-	gtk_widget_add_controller(A.scale, GTK_EVENT_CONTROLLER(sg));
++	GtkEventController *sg = gtk_event_controller_legacy_new(); gtk_event_controller_set_propagation_phase(sg, GTK_PHASE_CAPTURE);
++	g_signal_connect(sg, "event", G_CALLBACK(scale_event), NULL);
++	gtk_widget_add_controller(A.scale, sg);
+ 	gtk_box_append(GTK_BOX(A.videobar), A.btn_play); gtk_box_append(GTK_BOX(A.videobar), A.lbl_pos); gtk_box_append(GTK_BOX(A.videobar), A.scale); gtk_box_append(GTK_BOX(A.videobar), A.lbl_dur); gtk_box_append(GTK_BOX(A.videobar), A.btn_mute);
+ 	gtk_widget_set_visible(A.videobar, FALSE);
+ 	GtkWidget *acts = gtk_center_box_new();
+@@ -655,7 +667,7 @@ static void present(void) {
+ static void on_activate(GApplication *app) { if (A.background) { A.background = FALSE; return; } if (gtk_widget_get_visible(GTK_WIDGET(A.win)) && !A.frame_painted) return; present(); if (!gp_lib_count(A.lib) && !A.first_full) { A.first_full = TRUE; g_timeout_add(250, splash_off, NULL); gp_lib_start(A.lib); A.adw_idle = g_timeout_add(350, adw_idle, NULL); } }
+ static void on_open(GApplication *app, GFile **files, int n, const char *hint) {
+ 	present();
+-	if (!A.first_full) { A.first_full = TRUE; g_timeout_add(250, splash_off, NULL); gp_lib_start(A.lib); A.adw_idle = g_timeout_add(600, adw_idle, NULL); }
++	if (!A.first_full) { A.first_full = TRUE; g_timeout_add(250, splash_off, NULL); gp_lib_start(A.lib); A.adw_idle = g_timeout_add(100, adw_idle, NULL); }
+ 	for (int i = 0; i < n; i++) {
+ 		g_autofree char *path = g_file_get_path(files[i]);
+ 		if (!path) continue;
+@@ -697,11 +709,14 @@ static void gp_app_before_emit(GApplication *app, GVariant *platform_data) {
+ }
+ static void gp_app_class_init(GpAppClass *k) { G_APPLICATION_CLASS(k)->before_emit = gp_app_before_emit; }
+ static void gp_app_init(GpApp *a) {}
++/* GPPP_MARK only: how long the main loop did not turn */
++static gboolean stall(gpointer d) { static double last; double t = gp_now_ms(); if (last && t - last > 60) fprintf(stderr, "STALL %.0f ms (until %.0f)\n", t - last - 10, t - gp_t0_ms); last = t; return G_SOURCE_CONTINUE; }
+ int gp_main(int argc, char **argv, double t0_ms, void (*splash_done)(void), int primary, int show_now) {
+ 	gp_t0_ms = t0_ms; gp_marks = g_getenv("GPPP_MARK") != NULL;
+ 	GP_MARK("core-loaded");
+ 	g_set_prgname(APP_ID); /* the window takes its application id from here: by the name of the program the shell finds no application */
+ 	A.splash_done = splash_done;
++	if (gp_marks) g_timeout_add_full(G_PRIORITY_HIGH, 10, stall, NULL, NULL);
+ 	A.trash = g_array_new(FALSE, FALSE, sizeof(Trashed));
+ 	A.lib = gp_lib_new();
+ 	state_load();
+diff --git a/src/lib.c b/src/lib.c
+index 76127e5..0ed49a1 100644
+--- a/src/lib.c
++++ b/src/lib.c
+@@ -2,6 +2,7 @@
+ #define _GNU_SOURCE
+ #include "lib.h"
+ #include "mp4fix.h"
++#include "whole.h"
+ #include "img.h"
+ #include "exif.h"
+ #include "util.h"
+@@ -37,6 +38,7 @@ struct GpLib {
+ 	GMutex lock; GArray *pending_adds; GPtrArray *pending_removes, *pending_dirs; guint flush_id; gboolean scan_done_pending;
+ 	gboolean scanning, rescan_wanted, growing /* a film is being taken: look again later */; guint rescan_id, save_id;
+ 	gboolean quiet;
++	char *awaited; /* asked for by name and not there yet: it stays in the list although the scan does not find it */
+ 	GHashTable *monitors; /* dir path -> GFileMonitor */
+ 	GMutex video_lock;
+ };
+@@ -333,7 +335,8 @@ static void walk(Scan *s, const char *dir, int depth) {
+ 		Known *k = g_hash_table_lookup(s->known, path);
+ 		if (k) { k->seen = TRUE; if (k->done && k->mtime == st.st_mtime && k->size == (guint64)st.st_size) { g_free(path); continue; } }
+ 		/* a film still being written has no index yet, and trying takes the video hardware from the camera */
+-		if (kind == GP_VIDEO && ABS(time(NULL) - st.st_mtime) < 3) { s->lib->growing = TRUE; g_free(path); continue; }
++		long age;
++		if (kind == GP_VIDEO && ABS(time(NULL) - st.st_mtime) < 3 && gp_file_look(path, 1, &age) != GP_FILE_WHOLE) { s->lib->growing = TRUE; g_free(path); continue; }
+ 		Job *j = g_new0(Job, 1);
+ 		j->path = path; j->mtime = st.st_mtime; j->size = st.st_size; j->kind = kind; j->replace = k != NULL; j->lib = s->lib;
+ 		g_ptr_array_add(s->jobs, j);
+@@ -384,7 +387,7 @@ static gboolean flush_cb(gpointer d) {
+ 	l->flush_id = 0;
+ 	g_mutex_unlock(&l->lock);
+ 	gboolean any = FALSE;
+-	for (guint i = 0; i < rem->len; i++) { int k = gp_lib_find_path(l, rem->pdata[i]); if (k >= 0) { g_array_remove_index(l->items, k); any = TRUE; } }
++	for (guint i = 0; i < rem->len; i++) { int k = gp_lib_find_path(l, rem->pdata[i]); if (k >= 0 && g_strcmp0(rem->pdata[i], l->awaited)) { g_array_remove_index(l->items, k); any = TRUE; } }
+ 	for (guint i = 0; i < adds->len; i++) {
+ 		Add *a = &g_array_index(adds, Add, i);
+ 		int k = gp_lib_find_path(l, a->path); /* cheap enough: a few thousand short strings */
+@@ -438,13 +441,18 @@ void gp_lib_start(GpLib *l) { start_scan(l); }
+ /* ---------- edits from the UI ---------- */
+ int gp_lib_ensure(GpLib *l, const char *path) {
+ 	int k = gp_lib_find_path(l, path);
+-	if (k >= 0) return k;
+-	struct stat st; int kind;
+-	if (stat(path, &st) || !S_ISREG(st.st_mode) || !gp_is_media_name(path, &kind)) return -1;
++	struct stat st = {0}; int kind;
++	if (!gp_is_media_name(path, &kind)) return -1;
++	gboolean there = !stat(path, &st);
++	if (there && !S_ISREG(st.st_mode)) return -1;
++	long age; if (gp_file_look(path, kind == GP_VIDEO, &age) != GP_FILE_WHOLE) { g_free(l->awaited); l->awaited = g_strdup(path); }
++	if (k >= 0 && (!there || (gp_lib_item(l, k)->mtime == st.st_mtime && gp_lib_item(l, k)->size == (guint64)st.st_size))) return k;
++	if (!there) st.st_mtime = time(NULL);
+ 	GpItem it = {0};
+-	it.mtime = st.st_mtime; it.size = st.st_size; it.kind = kind; it.orient = 1; it.color = 0x30303a; it.id = ++l->next_id;
++	it.mtime = st.st_mtime; it.size = st.st_size; it.kind = kind; it.orient = 1; it.color = 0x30303a;
++	if (k >= 0) { it.id = gp_lib_item(l, k)->id; g_array_remove_index(l->items, k); } else it.id = ++l->next_id; /* it has grown since: the same item, looked at anew */
+ 	it.time = time_from_name(path); if (!it.time) it.time = st.st_mtime;
+-	if (kind == GP_PHOTO && is_jpeg_name(path)) { /* orientation and size now, the thumbnail follows from the scanner */
++	if (there && kind == GP_PHOTO && is_jpeg_name(path)) { /* orientation and size now, the thumbnail follows from the scanner */
+ 		int fd = open(path, O_RDONLY | O_CLOEXEC); guint8 head[65536]; ssize_t n = fd >= 0 ? read(fd, head, sizeof head) : 0;
+ 		if (fd >= 0) close(fd);
+ 		GpExif x; if (n > 0 && gp_exif_parse(head, n, &x)) { it.orient = x.orientation; gint64 t = gp_exif_time(x.datetime); if (t) it.time = t; }
+@@ -457,6 +465,14 @@ int gp_lib_ensure(GpLib *l, const char *path) {
+ 	if (!l->rescan_id) l->rescan_id = g_timeout_add(300, rescan_cb, l);
+ 	return pos;
+ }
++gboolean gp_lib_is_awaited(GpLib *l, const char *path) { return !g_strcmp0(path, l->awaited); }
++/* nobody looks at it any more: if it never came, it leaves the list */
++void gp_lib_forget_awaited(GpLib *l) {
++	if (!l->awaited) return;
++	int k = gp_lib_find_path(l, l->awaited); gboolean gone = k >= 0 && !g_file_test(l->awaited, G_FILE_TEST_EXISTS);
++	g_clear_pointer(&l->awaited, g_free);
++	if (gone) { g_array_remove_index(l->items, k); changed(l); }
++}
+ void gp_lib_set_fav(GpLib *l, guint i, gboolean fav) {
+ 	GpItem *it = &g_array_index(l->items, GpItem, i); const char *p = gp_lib_path(l, i);
+ 	if (fav) { it->flags |= GP_FAV; g_hash_table_add(l->favs, g_strdup(p)); } else { it->flags &= ~GP_FAV; g_hash_table_remove(l->favs, p); }
+diff --git a/src/lib.h b/src/lib.h
+index 17b0f6a..d614d44 100644
+--- a/src/lib.h
++++ b/src/lib.h
+@@ -38,6 +38,9 @@ gboolean gp_lib_busy(GpLib *l);
+ int gp_lib_find_path(GpLib *l, const char *path);
+ int gp_lib_find_id(GpLib *l, guint32 id);
+ int gp_lib_ensure(GpLib *l, const char *path); /* index of the file, adding it at once if unknown; -1 if unusable */
++/* gp_lib_ensure() also takes a path that does not exist yet, and looks again at a file that has changed */
++gboolean gp_lib_is_awaited(GpLib *l, const char *path);
++void gp_lib_forget_awaited(GpLib *l);
+ void gp_lib_set_fav(GpLib *l, guint i, gboolean fav);
+ /* take an item out (after it went to the trash); the copy can be given back to gp_lib_reinsert on undo */
+ void gp_lib_take(GpLib *l, guint i, GpItem *item, char **path);
+diff --git a/src/mp4fix.c b/src/mp4fix.c
+index 72c7422..47b2bd6 100644
+--- a/src/mp4fix.c
++++ b/src/mp4fix.c
+@@ -1,5 +1,6 @@
+ #define _GNU_SOURCE
+ #include "mp4fix.h"
++#include "whole.h"
+ #include <gst/app/gstappsrc.h>
+ #include <fcntl.h>
+ #include <unistd.h>
+@@ -77,15 +78,8 @@ static gboolean repair(guint8 *b, gsize len) {
+ GpMp4 *gp_mp4_open(const char *path) {
+ 	int fd = open(path, O_RDONLY | O_CLOEXEC); if (fd < 0) return NULL;
+ 	struct stat st; if (fstat(fd, &st) || st.st_size < 16) { close(fd); return NULL; }
+-	gint64 p = 0, moov = -1; guint64 msz = 0;
+-	for (int i = 0; i < 64 && p + 8 <= st.st_size; i++) { /* the top-level boxes */
+-		guint8 h[16]; if (pread(fd, h, 16, p) < 8) break;
+-		guint64 sz = r32(h); if (sz == 1) sz = r64(h + 8); else if (sz == 0) sz = st.st_size - p;
+-		if (sz < 8 || (gint64)sz > st.st_size - p) break;
+-		if (!memcmp(h + 4, "moov", 4)) { moov = p + (r32(h) == 1 ? 16 : 8); msz = sz - (r32(h) == 1 ? 16 : 8); break; }
+-		p += sz;
+-	}
+-	if (moov < 0 || !msz || msz > 32u << 20) { close(fd); return NULL; }
++	off_t moov; unsigned long long msz;
++	if (!gp_mp4_moov(fd, st.st_size, &moov, &msz) || msz > 32u << 20) { close(fd); return NULL; }
+ 	guint8 *b = g_malloc(msz);
+ 	if (pread(fd, b, msz, moov) != (gssize)msz || !repair(b, msz)) { g_free(b); close(fd); return NULL; }
+ 	GpMp4 *m = g_new0(GpMp4, 1); m->fd = fd; m->size = st.st_size; m->moov_off = moov; m->moov = b; m->moov_len = msz;
+diff --git a/src/viewer.c b/src/viewer.c
+index b8f9178..de019ca 100644
+--- a/src/viewer.c
++++ b/src/viewer.c
+@@ -3,6 +3,7 @@
+ #include <glib/gstdio.h>
+ #include "viewer.h"
+ #include "mp4fix.h"
++#include "whole.h"
+ #include "img.h"
+ #include "util.h"
+ #include <gst/gst.h>
+@@ -42,8 +43,8 @@ struct _GpViewer {
+ 	/* marks */
+ 	gboolean mark_thumb, mark_sharp; int painted_level; gulong after_paint_id;
+ 	/* video */
+-	GstElement *play; GdkPaintable *vpaint; gboolean playing, seeking, muted, video_ready, want_play; double pending_seek; gboolean pending_final, has_pending_seek;
+-	guint pos_timer, bus_watch; int vrot; char *decoder; guint32 video_id; char *verror; GpMp4 *vfix;
++	GstElement *play; GdkPaintable *vpaint; gboolean want_start, playing, seeking, muted, video_ready, want_play; double pending_seek; gboolean pending_final, has_pending_seek, held, ended, stopped; double target; int tries; guint retry_id;
++	guint wait_id, waited; const char *note; /* why there is nothing to see */ guint pos_timer, bus_watch; int vrot; char *decoder; guint32 video_id; char *verror;
+ };
+ G_DEFINE_FINAL_TYPE(GpViewer, gp_viewer, GTK_TYPE_WIDGET)
+ enum { SIG_CHANGED, SIG_CLOSED, SIG_TAP, SIG_VIDEO, SIG_UP, N_SIG };
+@@ -51,6 +52,8 @@ static guint sig[N_SIG];
+ static void video_stop(GpViewer *v);
+ static void video_start(GpViewer *v);
+ static void video_size(GpViewer *v);
++static gboolean waiting(GpViewer *v);
++static void wait_stop(GpViewer *v) { if (v->wait_id) { g_source_remove(v->wait_id); v->wait_id = 0; } v->note = NULL; v->waited = 0; }
+ 
+ /* ---------- decoding (worker threads) ---------- */
+ static gboolean job_done(gpointer data) {
+@@ -171,18 +174,18 @@ static void update_wants(GpViewer *v) {
+ 	for (int i = 0; i < 3; i += 2) if (v->s[i].pos >= 0 && !v->s[i].fit && !v->s[i].fit_requested) { v->s[i].fit_requested = TRUE; request(v, &v->s[i], 0, 1); }
+ }
+ static void set_current(GpViewer *v, int pos) {
+-	video_stop(v);
++	video_stop(v); wait_stop(v); v->tries = 0;
+ 	full_clear(v);
+ 	int n = gp_grid_n_shown(v->grid);
+ 	for (int i = 0; i < 3; i++) { int p = pos - 1 + i; slot_load(v, &v->s[i], p >= 0 && p < n ? p : -1); }
+ 	v->z = 1; v->px = v->py = v->swipe_x = v->pull_y = 0;
+ 	update_wants(v);
+-	if (v->s[1].kind == GP_VIDEO && v->state != CLOSED) video_start(v);
++	if (v->state != CLOSED && !waiting(v) && v->s[1].kind == GP_VIDEO) video_start(v);
+ 	g_signal_emit(v, sig[SIG_CHANGED], 0);
+ 	gtk_widget_queue_draw(GTK_WIDGET(v));
+ }
+ static void shift(GpViewer *v, int dir) { /* dir +1: the next picture becomes current; decoded neighbours are kept */
+-	video_stop(v);
++	video_stop(v); wait_stop(v); v->tries = 0;
+ 	full_clear(v);
+ 	int n = gp_grid_n_shown(v->grid), pos = v->s[1].pos + dir;
+ 	if (dir > 0) { slot_clear(&v->s[0]); v->s[0] = v->s[1]; v->s[1] = v->s[2]; memset(&v->s[2], 0, sizeof(Slot)); slot_load(v, &v->s[2], pos + 1 < n ? pos + 1 : -1); }
+@@ -190,7 +193,7 @@ static void shift(GpViewer *v, int dir) { /* dir +1: the next picture becomes cu
+ 	v->z = 1; v->px = v->py = v->swipe_x = v->pull_y = 0;
+ 	update_wants(v);
+ 	gp_grid_scroll_to(v->grid, v->s[1].pos);
+-	if (v->s[1].kind == GP_VIDEO) video_start(v);
++	if (!waiting(v) && v->s[1].kind == GP_VIDEO) video_start(v);
+ 	g_signal_emit(v, sig[SIG_CHANGED], 0);
+ }
+ 
+@@ -271,9 +274,10 @@ static void gp_viewer_snapshot(GtkWidget *w, GtkSnapshot *snap) {
+ 		if (f.origin.x < W && f.origin.x + f.size.width > 0) draw_slot(v, snap, &v->s[i], &f, FALSE);
+ 	}
+ 	draw_slot(v, snap, &v->s[1], &r, TRUE);
+-	if (v->verror && v->s[1].kind == GP_VIDEO && v->video_id == v->s[1].id && v->swipe_x == 0 && pull == 0) { /* say why nothing plays */
++	const char *head = v->note ? v->note : v->verror && v->s[1].kind == GP_VIDEO && v->video_id == v->s[1].id ? "Не удалось открыть видео" : NULL;
++	if (head && v->swipe_x == 0 && pull == 0) { /* say why there is nothing */
+ 		PangoLayout *pl = gtk_widget_create_pango_layout(w, NULL);
+-		g_autofree char *esc = g_markup_escape_text(v->verror, -1), *mk = g_strdup_printf("<b>Не удалось открыть видео</b>\n<span size=\"smaller\">%s</span>", esc);
++		g_autofree char *esc = g_markup_escape_text(v->note || !v->verror ? "" : v->verror, -1), *mk = g_strdup_printf("<b>%s</b>%s<span size=\"smaller\">%s</span>", head, *esc ? "\n" : "", esc);
+ 		pango_layout_set_markup(pl, mk, -1); pango_layout_set_alignment(pl, PANGO_ALIGN_CENTER); pango_layout_set_width(pl, MAX(W - 48, 100) * PANGO_SCALE); pango_layout_set_wrap(pl, PANGO_WRAP_WORD_CHAR);
+ 		int tw, th; pango_layout_get_pixel_size(pl, &tw, &th);
+ 		gtk_snapshot_append_color(snap, &(GdkRGBA){ 0, 0, 0, 0.55 }, &GRAPHENE_RECT_INIT(0, (H - th) / 2 - 16, W, th + 32));
+@@ -302,7 +306,7 @@ static void gp_viewer_unrealize(GtkWidget *w) {
+ /* ---------- animation ---------- */
+ static double *avar(GpViewer *v, int i) { double *p[5] = { &v->z, &v->px, &v->py, &v->swipe_x, &v->pull_y }; return p[i]; }
+ static void finish_close(GpViewer *v) {
+-	video_stop(v); full_clear(v);
++	video_stop(v); wait_stop(v); full_clear(v);
+ 	for (int i = 0; i < 3; i++) slot_clear(&v->s[i]);
+ 	g_mutex_lock(&v->want_lock); v->want[0] = v->want[1] = v->want[2] = 0; g_mutex_unlock(&v->want_lock);
+ 	v->state = CLOSED; v->pull_y = 0;
+@@ -321,7 +325,7 @@ static gboolean anim_tick(GtkWidget *w, GdkFrameClock *c, gpointer d) {
+ 	int done = v->a_done; v->a_done = DONE_NONE;
+ 	if (done == DONE_NEXT) shift(v, 1); else if (done == DONE_PREV) shift(v, -1);
+ 	else if (done == DONE_CLOSE) finish_close(v);
+-	else if (done == DONE_OPEN) { v->state = OPEN; if (v->s[1].kind == GP_VIDEO) video_start(v); }
++	else if (done == DONE_OPEN) { v->state = OPEN; if (v->s[1].kind == GP_VIDEO && !v->note) video_start(v); }
+ 	return G_SOURCE_REMOVE;
+ }
+ static void animate(GpViewer *v, double z, double px, double py, double sx, double pull, double dur, int done) {
+@@ -360,6 +364,31 @@ static void maybe_full(GpViewer *v) {
+ 	request(v, s, 1, 3);
+ }
+ 
++/* ---------- files that are not finished ---------- */
++/* The camera may ask for a picture or film while it is being written, or before. What is on the screen is looked at ten times a
++ * second (a stat and a few headers; nothing when hidden), and when the file is whole it is opened as if it had always been. */
++static gboolean wait_tick(gpointer d) {
++	GpViewer *v = d; v->wait_id = 0; v->waited += v->waited < 1200 ? 1 : 10;
++	int li = gp_viewer_get_item(v); if (li < 0) return G_SOURCE_REMOVE;
++	guint waited = v->waited; const char *note = v->note;
++	if (waiting(v)) { v->waited = waited; if (note != v->note) gtk_widget_queue_draw(GTK_WIDGET(v)); return G_SOURCE_REMOVE; }
++	GP_MARK_ABS("file-whole");
++	g_autofree char *path = g_strdup(gp_lib_path(v->lib, li));
++	if ((li = gp_lib_ensure(v->lib, path)) >= 0 && (li = gp_grid_pos_of_item(v->grid, li)) >= 0) set_current(v, li);
++	return G_SOURCE_REMOVE;
++}
++static gboolean waiting(GpViewer *v) {
++	int li = gp_viewer_get_item(v); if (li < 0) return FALSE;
++	const char *path = gp_lib_path(v->lib, li); long age; gboolean video = v->s[1].kind == GP_VIDEO, asked = gp_lib_is_awaited(v->lib, path);
++	int is = gp_file_look(path, video, &age);
++	if (is == GP_FILE_WHOLE) { v->note = NULL; return FALSE; }
++	/* two minutes: slowed films and stars are long in the making */
++	if ((asked && v->waited < 1200) || (is == GP_FILE_PARTIAL && age < 30)) v->note = "Сохраняется…";
++	else v->note = is == GP_FILE_MISSING ? (asked ? "Камера не сохранила этот файл" : "Файл не найден") : video ? "Запись не закончена" : "Файл пуст";
++	v->wait_id = g_timeout_add(v->waited < 1200 && strstr(v->note, "…") ? 100 : 1000, wait_tick, v);
++	return TRUE;
++}
++
+ /* ---------- public ---------- */
+ void gp_viewer_open(GpViewer *v, guint pos, gboolean anim) {
+ 	if (v->tick) { gtk_widget_remove_tick_callback(GTK_WIDGET(v), v->tick); v->tick = 0; }
+@@ -377,7 +406,7 @@ void gp_viewer_open(GpViewer *v, guint pos, gboolean anim) {
+ 	}
+ 	gtk_widget_queue_draw(GTK_WIDGET(v));
+ }
+-void gp_viewer_close(GpViewer *v, gboolean anim) {
++void gp_viewer_close(GpViewer *v, gboolean anim) { /* the wait goes on until finish_close(): the note stays in the picture */
+ 	if (v->state == CLOSED || v->state == CLOSING) return;
+ 	if (v->tick) { gtk_widget_remove_tick_callback(GTK_WIDGET(v), v->tick); v->tick = 0; }
+ 	video_stop(v);
+@@ -528,23 +557,66 @@ static void click_released(GtkGestureClick *c, int n, double x, double y, GpView
+ 
+ /* ---------- video ---------- */
+ /* gst_init() every time, never gst_is_initialized(): that says yes before the list of plug-ins is loaded, and a video opened then finds no playbin */
+-static gpointer gst_warm(gpointer d) { gst_init(NULL, NULL); GstElementFactory *f = gst_element_factory_find("playbin3"); if (f) gst_object_unref(f); return NULL; }
++static int gst_ready; static GpViewer *the_viewer;
++static gboolean video_warm(gpointer d) { GpViewer *v = the_viewer; if (v && v->want_start) { v->want_start = FALSE; if (gp_viewer_is_video(v) && !v->play) video_start(v); } return G_SOURCE_REMOVE; }
++static gpointer gst_warm(gpointer d) {
++	gst_init(NULL, NULL);
++	static const char *need[] = { "playbin3", "gtk4paintablesink", "qtdemux", "h264parse", "h265parse", "v4l2h264dec", "avdec_aac", "autoaudiosink", "pulsesink" };
++	for (guint i = 0; i < G_N_ELEMENTS(need); i++) { GstElementFactory *f = gst_element_factory_find(need[i]); if (f) { GstPluginFeature *p = gst_plugin_feature_load(GST_PLUGIN_FEATURE(f)); if (p) gst_object_unref(p); gst_object_unref(f); } }
++	g_atomic_int_set(&gst_ready, 1);
++	g_idle_add_full(G_PRIORITY_HIGH, video_warm, NULL, NULL);
++	return NULL;
++}
+ void gp_viewer_prewarm_video(void) { static gsize once; if (g_once_init_enter(&once)) { g_thread_unref(g_thread_new("gp-gst", gst_warm, NULL)); g_once_init_leave(&once, 1); } }
+ gboolean gp_viewer_is_video(GpViewer *v) { return v->state != CLOSED && v->s[1].pos >= 0 && v->s[1].kind == GP_VIDEO; }
++gboolean gp_viewer_is_waiting(GpViewer *v) { return v->state != CLOSED && v->note; }
+ gboolean gp_viewer_video_playing(GpViewer *v) { return v->playing; }
+-double gp_viewer_video_position(GpViewer *v) { gint64 p = 0; if (v->has_pending_seek) return v->pending_seek; return v->play && gst_element_query_position(v->play, GST_FORMAT_TIME, &p) ? p / (double)GST_SECOND : 0; }
++/* Whatever GStreamer may block on (state changes, seeks: a decoder that does not answer takes 5 s and more) is done here, in
++ * order, by one thread; a player is let go before the next one starts, so there is never a second hardware decoder. */
++static gboolean pos_tick(gpointer d) { g_signal_emit(d, sig[SIG_VIDEO], 0); return G_SOURCE_CONTINUE; }
++typedef struct { GstElement *play; GstState state; gint64 seek; GstSeekFlags flags;  } Cmd;
++static void cmd_run(gpointer data, gpointer user) {
++	Cmd *c = data; double t0 = gp_now_ms();
++	if (c->seek >= 0) { if (!gst_element_seek_simple(c->play, GST_FORMAT_TIME, c->flags, c->seek)) gst_element_post_message(c->play, gst_message_new_application(GST_OBJECT(c->play), gst_structure_new_empty("no-seek"))); }
++	else gst_element_set_state(c->play, c->state);
++	if (gp_marks && gp_now_ms() - t0 > 50) fprintf(stderr, "VIDEO %s took %.0f ms\n", c->seek >= 0 ? "seek" : gst_element_state_get_name(c->state), gp_now_ms() - t0);
++	gst_object_unref(c->play); g_free(c);
++}
++static void cmd(GstElement *play, GstState state, gint64 seek, GstSeekFlags flags) {
++	static GThreadPool *pool; if (!pool) pool = g_thread_pool_new(cmd_run, NULL, 1, FALSE, NULL);
++	Cmd *c = g_new0(Cmd, 1); c->play = gst_object_ref(play); c->state = state; c->seek = seek; c->flags = flags;
++	g_thread_pool_push(pool, c, NULL);
++}
++static void set_playing(GpViewer *v, gboolean on) {
++	v->playing = on; cmd(v->play, on ? GST_STATE_PLAYING : GST_STATE_PAUSED, -1, 0);
++	if (on && !v->pos_timer) v->pos_timer = g_timeout_add(200, pos_tick, v);
++	if (!on && v->pos_timer) { g_source_remove(v->pos_timer); v->pos_timer = 0; }
++}
++double gp_viewer_video_position(GpViewer *v) {
++	gint64 p = 0;
++	if (v->has_pending_seek) return v->pending_seek;
++	if (v->seeking) return v->target; /* the pipeline says 0 or the old place until it is there */
++	if (v->ended) return gp_viewer_video_duration(v);
++	return v->video_ready && gst_element_query_position(v->play, GST_FORMAT_TIME, &p) ? p / (double)GST_SECOND : 0;
++}
+ double gp_viewer_video_duration(GpViewer *v) {
+-	gint64 d = 0; if (v->play && gst_element_query_duration(v->play, GST_FORMAT_TIME, &d) && d > 0) return d / (double)GST_SECOND;
++	gint64 d = 0; if (v->play && v->video_ready && gst_element_query_duration(v->play, GST_FORMAT_TIME, &d) && d > 0) return d / (double)GST_SECOND;
+ 	int li = gp_viewer_get_item(v); return li >= 0 ? gp_lib_item(v->lib, li)->duration_ms / 1000.0 : 0;
+ }
+ gboolean gp_viewer_video_get_muted(GpViewer *v) { return v->muted; }
+ const char *gp_viewer_video_decoder(GpViewer *v) { return v->decoder; }
+ void gp_viewer_video_set_muted(GpViewer *v, gboolean m) { v->muted = m; if (v->play) g_object_set(v->play, "mute", m, NULL); g_signal_emit(v, sig[SIG_VIDEO], 0); }
+-static gboolean pos_tick(gpointer d) { g_signal_emit(d, sig[SIG_VIDEO], 0); return G_SOURCE_CONTINUE; }
+ static void do_seek(GpViewer *v, double sec, gboolean final) {
+ 	if (!v->play) return;
+-	v->seeking = TRUE;
+-	if (!gst_element_seek_simple(v->play, GST_FORMAT_TIME, GST_SEEK_FLAG_FLUSH | (final ? GST_SEEK_FLAG_ACCURATE : GST_SEEK_FLAG_KEY_UNIT), (gint64)(sec * GST_SECOND))) v->seeking = FALSE;
++	v->seeking = TRUE; v->ended = FALSE; v->target = sec;
++	cmd(v->play, GST_STATE_VOID_PENDING, (gint64)(sec * GST_SECOND), GST_SEEK_FLAG_FLUSH | (final ? GST_SEEK_FLAG_ACCURATE : GST_SEEK_FLAG_KEY_UNIT));
++}
++/* a finger is on the slider: the film stands meanwhile (and cannot come to its end), and goes on after */
++void gp_viewer_video_hold(GpViewer *v, gboolean on) {
++	if (on == v->held || !v->play || !v->video_ready) { if (!on) v->held = FALSE; return; }
++	if (on && !v->playing) return;
++	v->held = on; set_playing(v, !on);
++	g_signal_emit(v, sig[SIG_VIDEO], 0);
+ }
+ void gp_viewer_video_seek(GpViewer *v, double sec, gboolean final) {
+ 	if (!v->play || !v->video_ready) return;
+@@ -555,14 +627,18 @@ static void element_added(GstBin *bin, GstBin *sub, GstElement *e, GpViewer *v)
+ 	GstElementFactory *f = gst_element_get_factory(e);
+ 	if (f && gst_element_factory_list_is_type(f, GST_ELEMENT_FACTORY_TYPE_DECODER | GST_ELEMENT_FACTORY_TYPE_MEDIA_VIDEO)) { g_free(v->decoder); v->decoder = g_strdup(GST_OBJECT_NAME(f)); if (gp_marks) fprintf(stderr, "VIDEO decoder %s\n", v->decoder); }
+ }
++static gboolean video_retry(gpointer d) { GpViewer *v = d; v->retry_id = 0; if (gp_viewer_is_video(v) && !v->play) video_start(v); return G_SOURCE_REMOVE; }
+ static gboolean bus_msg(GstBus *bus, GstMessage *m, gpointer d) {
+ 	GpViewer *v = d;
+ 	switch (GST_MESSAGE_TYPE(m)) {
+-	case GST_MESSAGE_EOS: v->playing = FALSE; gst_element_set_state(v->play, GST_STATE_PAUSED); do_seek(v, 0, TRUE); break;
+-	case GST_MESSAGE_ERROR: { GError *e = NULL; gst_message_parse_error(m, &e, NULL); g_warning("video: %s", e ? e->message : "?"); if (!v->video_ready) { g_free(v->verror); v->verror = g_strdup(e ? e->message : "Неизвестная ошибка"); gtk_widget_queue_draw(GTK_WIDGET(v)); } g_clear_error(&e); v->playing = FALSE; } break;
++	case GST_MESSAGE_EOS: if (v->seeking || v->held) break; set_playing(v, FALSE); v->ended = TRUE; break; /* the last picture stays; play begins anew */
++	case GST_MESSAGE_APPLICATION: v->seeking = FALSE; break; /* the seek was refused */
++	case GST_MESSAGE_ERROR: { GError *e = NULL; gst_message_parse_error(m, &e, NULL); g_warning("video: %s", e ? e->message : "?");
++		if (!v->video_ready && v->tries++ < 3) { g_clear_error(&e); video_stop(v); v->retry_id = g_timeout_add(700, video_retry, v); break; } /* the camera may still hold the hardware */
++		if (!v->video_ready) { g_free(v->verror); v->verror = g_strdup(e ? e->message : "Неизвестная ошибка"); gtk_widget_queue_draw(GTK_WIDGET(v)); } g_clear_error(&e); v->playing = v->seeking = v->has_pending_seek = FALSE; if (v->pos_timer) { g_source_remove(v->pos_timer); v->pos_timer = 0; } } break;
+ 	case GST_MESSAGE_ASYNC_DONE:
+ 		v->seeking = FALSE;
+-		if (!v->video_ready) { v->video_ready = TRUE; if (gp_marks) fprintf(stderr, "MARKABS video-ready    %.1f\n", gp_now_ms()); if (v->want_play) { gst_element_set_state(v->play, GST_STATE_PLAYING); v->playing = TRUE; } gtk_widget_queue_draw(GTK_WIDGET(v)); }
++		if (!v->video_ready) { v->video_ready = TRUE; if (gp_marks) fprintf(stderr, "MARKABS video-ready    %.1f\n", gp_now_ms()); if (v->want_play) set_playing(v, TRUE); gtk_widget_queue_draw(GTK_WIDGET(v)); }
+ 		if (v->has_pending_seek) { v->has_pending_seek = FALSE; do_seek(v, v->pending_seek, v->pending_final); }
+ 		break;
+ 	case GST_MESSAGE_TAG: {
+@@ -581,15 +657,14 @@ static void video_size(GpViewer *v) { /* the real frame size replaces the guess
+ 	if (w > 0 && h > 0 && v->s[1].kind == GP_VIDEO) { gboolean sw = v->vrot == 90 || v->vrot == 270; v->s[1].iw = sw ? h : w; v->s[1].ih = sw ? w : h; }
+ 	gtk_widget_queue_draw(GTK_WIDGET(v));
+ }
+-static void source_setup(GstElement *play, GstElement *src, GpViewer *v) { if (v->vfix) { gp_mp4_attach(v->vfix, src); v->vfix = NULL; } }
++/* on the thread of the player: the mended index belongs to its player, not to the viewer, who may be at the next film */
++static void source_setup(GstElement *play, GstElement *src, GpViewer *v) { GpMp4 *m = g_object_steal_data(G_OBJECT(play), "fix"); if (m) gp_mp4_attach(m, src); }
+ static void video_start(GpViewer *v) {
+ 	if (v->play && v->video_id == v->s[1].id) return;
+ 	video_stop(v);
+ 	int li = gp_viewer_get_item(v); if (li < 0) return;
+ 	g_clear_pointer(&v->verror, g_free);
+-	{ GStatBuf sb; const char *p = gp_lib_path(v->lib, li); /* an empty or vanished file: say so instead of a spinner that never ends */
+-	  if (g_stat(p, &sb) || !sb.st_size) { v->verror = g_strdup(g_file_test(p, G_FILE_TEST_EXISTS) ? "Файл пуст (0 байт): запись не состоялась" : "Файл не найден"); v->video_id = v->s[1].id; gtk_widget_queue_draw(GTK_WIDGET(v)); g_signal_emit(v, sig[SIG_VIDEO], 0); return; } }
+-	gst_init(NULL, NULL);
++	if (!g_atomic_int_get(&gst_ready)) { v->want_start = TRUE; gp_viewer_prewarm_video(); return; } /* the list of plug-ins is read on a thread, video_warm() comes back here */
+ 	GstElement *sink = gst_element_factory_make("gtk4paintablesink", NULL);
+ 	v->play = gst_element_factory_make("playbin3", NULL);
+ 	if (!v->play) v->play = gst_element_factory_make("playbin", NULL);
+@@ -598,35 +673,36 @@ static void video_start(GpViewer *v) {
+ 	g_signal_connect_swapped(v->vpaint, "invalidate-contents", G_CALLBACK(gtk_widget_queue_draw), v);
+ 	g_signal_connect_swapped(v->vpaint, "invalidate-size", G_CALLBACK(video_size), v);
+ 	g_autofree char *uri = g_filename_to_uri(gp_lib_path(v->lib, li), NULL, NULL);
+-	v->vfix = gp_mp4_open(gp_lib_path(v->lib, li)); /* an index with a nonsense length: see mp4fix.h */
+-	if (v->vfix) g_signal_connect(v->play, "source-setup", G_CALLBACK(source_setup), v);
+-	g_object_set(v->play, "uri", v->vfix ? "appsrc://" : uri, "video-sink", sink, "mute", v->muted, NULL);
++	GpMp4 *fix = gp_mp4_open(gp_lib_path(v->lib, li)); /* an index with a nonsense length: see mp4fix.h */
++	if (fix) { g_object_set_data_full(G_OBJECT(v->play), "fix", fix, (GDestroyNotify)gp_mp4_free); g_signal_connect(v->play, "source-setup", G_CALLBACK(source_setup), v); }
++	g_object_set(v->play, "uri", fix ? "appsrc://" : uri, "video-sink", sink, "mute", v->muted, NULL);
+ 	g_signal_connect(v->play, "deep-element-added", G_CALLBACK(element_added), v);
+ 	GstBus *bus = gst_element_get_bus(v->play); v->bus_watch = gst_bus_add_watch(bus, bus_msg, v); gst_object_unref(bus);
+ 	v->video_id = v->s[1].id; v->video_ready = FALSE; v->vrot = 0; v->seeking = FALSE; v->has_pending_seek = FALSE;
+ 	v->want_play = !g_getenv("GPPP_NO_AUTOPLAY"); v->playing = FALSE;
+-	gst_element_set_state(v->play, GST_STATE_PAUSED);
+-	v->pos_timer = g_timeout_add(200, pos_tick, v);
++	v->ended = v->held = FALSE;
++	cmd(v->play, GST_STATE_PAUSED, -1, 0);
+ 	g_signal_emit(v, sig[SIG_VIDEO], 0);
+ }
+ static void video_stop(GpViewer *v) {
+-	g_clear_pointer(&v->verror, g_free);
++	g_clear_pointer(&v->verror, g_free); v->want_start = FALSE;
++	if (v->retry_id) { g_source_remove(v->retry_id); v->retry_id = 0; }
+ 	if (!v->play) { v->video_id = 0; return; }
+ 	if (v->pos_timer) { g_source_remove(v->pos_timer); v->pos_timer = 0; }
+ 	if (v->bus_watch) { g_source_remove(v->bus_watch); v->bus_watch = 0; }
+-	gst_element_set_state(v->play, GST_STATE_NULL);
++	g_signal_handlers_disconnect_by_data(v->play, v);
+ 	if (v->vpaint) g_signal_handlers_disconnect_by_data(v->vpaint, v);
++	cmd(v->play, GST_STATE_NULL, -1, 0); /* the last reference is dropped there too */
+ 	g_clear_object(&v->vpaint); gst_object_unref(v->play); v->play = NULL;
+-	g_clear_pointer(&v->vfix, gp_mp4_free);
+-	v->playing = v->video_ready = v->seeking = FALSE; v->video_id = 0;
++	v->playing = v->video_ready = v->seeking = v->has_pending_seek = v->ended = v->held = FALSE; v->video_id = 0;
+ 	g_signal_emit(v, sig[SIG_VIDEO], 0);
+ }
+ void gp_viewer_video_toggle(GpViewer *v) {
+ 	if (!gp_viewer_is_video(v)) return;
+ 	if (!v->play) { video_start(v); v->want_play = TRUE; return; }
+ 	if (!v->video_ready) { v->want_play = !v->want_play; return; }
+-	v->playing = !v->playing;
+-	gst_element_set_state(v->play, v->playing ? GST_STATE_PLAYING : GST_STATE_PAUSED);
++	if (v->ended) do_seek(v, 0, TRUE);
++	set_playing(v, !v->playing);
+ 	g_signal_emit(v, sig[SIG_VIDEO], 0);
+ }
+ 
+@@ -640,7 +716,7 @@ static void gp_viewer_class_init(GpViewerClass *k) {
+ }
+ static void gp_viewer_init(GpViewer *v) {
+ 	for (int i = 0; i < 3; i++) v->s[i].pos = -1;
+-	v->z = 1; g_mutex_init(&v->want_lock);
++	v->z = 1; g_mutex_init(&v->want_lock); the_viewer = v; /* there is one, and it lives as long as the program */
+ 	v->pool = g_thread_pool_new(job_run, NULL, 2, FALSE, NULL);
+ 	g_thread_pool_set_sort_function(v->pool, job_order, NULL);
+ 	gtk_widget_set_can_target(GTK_WIDGET(v), FALSE);
+diff --git a/src/viewer.h b/src/viewer.h
+index bdcca92..bc918be 100644
+--- a/src/viewer.h
++++ b/src/viewer.h
+@@ -19,11 +19,13 @@ void gp_viewer_step(GpViewer *v, int dir);
+ void gp_viewer_trim(GpViewer *v);
+ void gp_viewer_prewarm_video(void);       /* load GStreamer on a thread */
+ gboolean gp_viewer_is_video(GpViewer *v);
++gboolean gp_viewer_is_waiting(GpViewer *v); /* the file is not finished */
+ gboolean gp_viewer_video_playing(GpViewer *v);
+ double gp_viewer_video_position(GpViewer *v);
+ double gp_viewer_video_duration(GpViewer *v);
+ void gp_viewer_video_toggle(GpViewer *v);
+ void gp_viewer_video_seek(GpViewer *v, double seconds, gboolean final);
++void gp_viewer_video_hold(GpViewer *v, gboolean on); /* while the slider is dragged */
+ void gp_viewer_video_set_muted(GpViewer *v, gboolean muted);
+ gboolean gp_viewer_video_get_muted(GpViewer *v);
+ const char *gp_viewer_video_decoder(GpViewer *v);
+diff --git a/src/whole.c b/src/whole.c
+new file mode 100644
+index 0000000..36787f9
+--- /dev/null
++++ b/src/whole.c
+@@ -0,0 +1,36 @@
++/* whole.c: see whole.h */
++#define _GNU_SOURCE
++#include "whole.h"
++#include <fcntl.h>
++#include <stdint.h>
++#include <string.h>
++#include <strings.h>
++#include <sys/stat.h>
++#include <time.h>
++#include <unistd.h>
++
++static uint32_t r32(const uint8_t *p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
++int gp_mp4_moov(int fd, off_t size, off_t *off, unsigned long long *len) {
++	off_t p = 0;
++	for (int i = 0; i < 64 && p + 8 <= size; i++) { /* the top-level boxes */
++		uint8_t h[16] = {0}; if (pread(fd, h, 16, p) < 8) break;
++		unsigned long long sz = r32(h); int hl = 8;
++		if (sz == 1) { sz = (unsigned long long)r32(h + 8) << 32 | r32(h + 12); hl = 16; } else if (sz == 0) sz = size - p;
++		if (sz < (unsigned)hl || sz > (unsigned long long)(size - p)) break; /* not written to its end yet */
++		if (!memcmp(h + 4, "moov", 4)) { *off = p + hl; *len = sz - hl; return *len > 0; }
++		p += sz;
++	}
++	return 0;
++}
++int gp_file_look(const char *path, int video, long *age) {
++	struct stat st; *age = 0;
++	if (stat(path, &st)) return GP_FILE_MISSING;
++	*age = time(NULL) - st.st_mtime;
++	if (!st.st_size) return GP_FILE_PARTIAL;
++	const char *dot = strrchr(path, '.');
++	if (!video || !dot || (strcasecmp(dot, ".mp4") && strcasecmp(dot, ".mov") && strcasecmp(dot, ".m4v"))) return GP_FILE_WHOLE; /* photos get their name when they are complete */
++	int fd = open(path, O_RDONLY | O_CLOEXEC); if (fd < 0) return GP_FILE_MISSING;
++	off_t o; unsigned long long n; int ok = gp_mp4_moov(fd, st.st_size, &o, &n);
++	close(fd);
++	return ok ? GP_FILE_WHOLE : GP_FILE_PARTIAL;
++}
+diff --git a/src/whole.h b/src/whole.h
+new file mode 100644
+index 0000000..7c7c466
+--- /dev/null
++++ b/src/whole.h
+@@ -0,0 +1,8 @@
++/* whole.h: is a file ready to be shown, or is the camera still writing it? Plain libc, see bench/test_whole.c */
++#pragma once
++#include <sys/types.h>
++enum { GP_FILE_MISSING, GP_FILE_PARTIAL, GP_FILE_WHOLE };
++/* the payload of the moov box of an open mp4; 0 if there is no whole one */
++int gp_mp4_moov(int fd, off_t size, off_t *off, unsigned long long *len);
++/* age: seconds since the last write */
++int gp_file_look(const char *path, int video, long *age);

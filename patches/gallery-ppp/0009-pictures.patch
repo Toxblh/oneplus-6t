@@ -1,0 +1,70 @@
+Pictures: decoded in eighths, carried to the GPU one a frame while nothing moves; the size is known before the scan
+
+diff --git a/src/img.c b/src/img.c
+index e786b1a..bbf5e20 100644
+--- a/src/img.c
++++ b/src/img.c
+@@ -15,13 +15,12 @@ uint8_t *gp_jpeg_decode(const uint8_t *buf, size_t len, int need_w, int need_h,
+ 	if (!tj_dec) tj_dec = tjInitDecompress();
+ 	int fw, fh, ss, cs;
+ 	if (tjDecompressHeader3(tj_dec, buf, len, &fw, &fh, &ss, &cs)) return NULL;
+-	int denom = 1;
+-	if (need_w > 0 && need_h > 0)
+-		for (int d = 8; d > 1; d /= 2) { if ((fw + d - 1) / d >= need_w && (fh + d - 1) / d >= need_h) { denom = d; break; } }
+-	int sw = (fw + denom - 1) / denom, sh = (fh + denom - 1) / denom;
++	int n = 8; /* eighths: 3/8 is half the pixels of 1/2, and it is they that are carried to the GPU on the main thread */
++	if (need_w > 0 && need_h > 0) for (n = 1; n < 8; n++) if ((fw * n + 7) / 8 >= need_w && (fh * n + 7) / 8 >= need_h) break;
++	int sw = (fw * n + 7) / 8, sh = (fh * n + 7) / 8;
+ 	uint8_t *out = malloc((size_t)sw * sh * 4);
+ 	if (!out) return NULL;
+-	if (tjDecompress2(tj_dec, buf, len, out, sw, sw * 4, sh, TJPF_RGBX, denom > 1 ? TJFLAG_FASTDCT : 0) && tjGetErrorCode(tj_dec) == TJERR_FATAL) { free(out); return NULL; }
++	if (tjDecompress2(tj_dec, buf, len, out, sw, sw * 4, sh, TJPF_RGBX, n < 8 ? TJFLAG_FASTDCT : 0) && tjGetErrorCode(tj_dec) == TJERR_FATAL) { free(out); return NULL; }
+ 	*w = sw; *h = sh;
+ 	return out;
+ }
+diff --git a/src/lib.c b/src/lib.c
+index 0c71e6b..788b9de 100644
+--- a/src/lib.c
++++ b/src/lib.c
+@@ -472,6 +472,7 @@ int gp_lib_ensure(GpLib *l, const char *path) {
+ 		int fd = open(path, O_RDONLY | O_CLOEXEC); guint8 head[65536]; ssize_t n = fd >= 0 ? read(fd, head, sizeof head) : 0;
+ 		if (fd >= 0) close(fd);
+ 		GpExif x; if (n > 0 && gp_exif_parse(head, n, &x)) { it.orient = x.orientation; gint64 t = gp_exif_time(x.datetime); if (t) it.time = t; }
++		int fw, fh, ow, oh; if (n > 0 && gp_jpeg_size(head, n, &fw, &fh)) { gp_orient_size(it.orient, fw, fh, &ow, &oh); it.width = MIN(ow, 65535); it.height = MIN(oh, 65535); }
+ 	}
+ 	gboolean inside = FALSE;
+ 	for (char **r = l->roots; *r; r++) { gsize n = strlen(*r); if (!strncmp(path, *r, n) && path[n] == '/') inside = TRUE; }
+diff --git a/src/viewer.c b/src/viewer.c
+index 5410ee4..4d354d1 100644
+--- a/src/viewer.c
++++ b/src/viewer.c
+@@ -24,7 +24,7 @@ typedef struct {
+ 	int pos; guint32 id; int kind;
+ 	int iw, ih;                 /* upright size of the original (or of the thumbnail if unknown) */
+ 	GdkTexture *thumb, *fit;
+-	gboolean fit_requested;
++	gboolean fit_requested, uploaded;
+ } Slot;
+ typedef struct { guint32 id; int w, h; GBytes *bytes; GPtrArray *tiles; gboolean requested; } Full;
+ typedef struct { GpViewer *v; guint32 id; char *path; int level, need_w, need_h, orient, prio; guint serial; GBytes *bytes; GdkTexture *tex; int w, h; double ms; } Job;
+@@ -246,6 +246,7 @@ static void lerp_rect(const graphene_rect_t *a, const graphene_rect_t *b, double
+ 	*o = GRAPHENE_RECT_INIT(a->origin.x + (b->origin.x - a->origin.x) * t, a->origin.y + (b->origin.y - a->origin.y) * t,
+ 	                        a->size.width + (b->size.width - a->size.width) * t, a->size.height + (b->size.height - a->size.height) * t);
+ }
++static gboolean draw_again(GtkWidget *w, GdkFrameClock *c, gpointer d) { gtk_widget_queue_draw(w); return G_SOURCE_REMOVE; }
+ static void gp_viewer_snapshot(GtkWidget *w, GtkSnapshot *snap) {
+ 	GpViewer *v = GP_VIEWER(w);
+ 	if (v->state == CLOSED || v->s[1].pos < 0) return;
+@@ -264,6 +265,12 @@ static void gp_viewer_snapshot(GtkWidget *w, GtkSnapshot *snap) {
+ 	double pull = MAX(0, v->pull_y), pk = 1 - MIN(pull / H, 1) * 0.45;
+ 	gtk_snapshot_append_color(snap, &(GdkRGBA){ 0, 0, 0, 1 - MIN(1, pull / (H * 0.5)) }, &all);
+ 	gtk_snapshot_push_clip(snap, &all);
++	/* carrying a picture to the GPU takes 30 ms: the neighbours go one at a time while nothing moves, under this one as a single pixel, and not all in the frame that begins the swipe */
++	if (v->s[1].fit && !v->s[1].uploaded) { v->s[1].uploaded = TRUE; gtk_widget_add_tick_callback(w, draw_again, NULL, NULL); }
++	else if (v->swipe_x == 0 && v->drag == D_NONE) for (int i = 0; i < 3; i += 2) if (v->s[i].fit && !v->s[i].uploaded) {
++		v->s[i].uploaded = TRUE; gtk_snapshot_append_texture(snap, v->s[i].fit, &GRAPHENE_RECT_INIT(W / 2, H / 2, 1, 1));
++		gtk_widget_add_tick_callback(w, draw_again, NULL, NULL); break;
++	}
+ 	graphene_rect_t r; cur_rect(v, &v->s[1], &r);
+ 	if (pull > 0 || v->pull_y < 0) { /* follow the finger and shrink */
+ 		double cx = r.origin.x + r.size.width / 2, cy = r.origin.y + r.size.height / 2 + v->pull_y;

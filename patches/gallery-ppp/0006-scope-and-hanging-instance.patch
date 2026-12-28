@@ -1,0 +1,87 @@
+A scope of its own when started by the camera; an instance that hangs is asked to end and replaced
+
+diff --git a/src/app.c b/src/app.c
+index b9806de..c2ffdeb 100644
+--- a/src/app.c
++++ b/src/app.c
+@@ -667,7 +667,17 @@ static void on_open(GApplication *app, GFile **files, int n, const char *hint) {
+ 		break;
+ 	}
+ }
++/* Out of the scope of whoever started us: the camera is not to be our parent for the shell, and what lives in
++ * an app-*.scope stands still while a film is made */
++static void own_scope(GDBusConnection *bus) {
++	g_autofree char *cg = NULL;
++	if (!bus || !g_file_get_contents("/proc/self/cgroup", &cg, NULL, NULL) || strstr(cg, "gallery-ppp")) return;
++	g_autofree char *name = g_strdup_printf("gallery-ppp-%d.scope", getpid());
++	g_dbus_connection_call(bus, "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "StartTransientUnit",
++		g_variant_new_parsed("(%s, 'fail', [('PIDs', <[%u]>)], @a(sa(sv)) [])", name, (guint32)getpid()), NULL, G_DBUS_CALL_FLAGS_NONE, -1, NULL, NULL, NULL);
++}
+ static void on_startup(GApplication *app) {
++	own_scope(g_application_get_dbus_connection(app));
+ 	const GActionEntry app_actions[] = { { "quit", act_quit }, { "test", act_test, "s" } };
+ 	g_action_map_add_action_entries(G_ACTION_MAP(app), app_actions, G_N_ELEMENTS(app_actions), NULL);
+ 	g_application_hold(app); /* resident: the window is hidden, not destroyed, when closed */
+diff --git a/src/main.c b/src/main.c
+index 29f9366..4fbe84e 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -13,6 +13,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <signal.h>
+ #include <sys/file.h>
+ #include <sys/stat.h>
+ #include <time.h>
+@@ -50,7 +51,24 @@ static int forward(int argc, char **argv) {
+ 	void *args[2], *tuple;
+ 	if (n) { args[0] = g_variant_builder_end(uris); args[1] = g_variant_builder_end(pd); tuple = g_variant_new_tuple(args, 2); }
+ 	else { args[0] = g_variant_builder_end(pd); tuple = g_variant_new_tuple(args, 1); }
+-	return g_dbus_connection_call_sync(bus, APP_ID, "/ru/toxblh/GalleryPPP", "org.freedesktop.Application", n ? "Open" : "Activate", tuple, NULL, 0, 3000, NULL, NULL) != NULL;
++	SYM(void *, g_variant_ref_sink, void *);
++	g_variant_ref_sink(tuple);
++	/* one that is just starting has no name yet and is refused at once: ask again. One that hangs does not answer at all */
++	for (double end = now_ms() + 2000; now_ms() < end; usleep(30000))
++		if (g_dbus_connection_call_sync(bus, APP_ID, "/ru/toxblh/GalleryPPP", "org.freedesktop.Application", n ? "Open" : "Activate", tuple, NULL, 1 /* no second one from the bus */, 1500, NULL, NULL)) return 1;
++	return 0;
++}
++/* the holder of the lock did not answer for two seconds: it hangs, and would be in the way for ever */
++static int take_over(int fd) {
++	char b[32] = "", link[64], exe[PATH_MAX] = ""; if (pread(fd, b, sizeof b - 1, 0) <= 0) return 0;
++	int pid = atoi(b); if (pid <= 1) return 0;
++	snprintf(link, sizeof link, "/proc/%d/exe", pid);
++	if (readlink(link, exe, sizeof exe - 1) <= 0 || !strstr(exe, "/gallery-ppp")) return 0;
++	fprintf(stderr, "gallery-ppp: %d hangs and is ended\n", pid);
++	/* never SIGKILL: a decoder torn off at the wrong moment takes the video hardware down until a reboot. It may take its time */
++	kill(pid, SIGTERM); kill(pid, SIGCONT);
++	for (int i = 0; i < 1000; i++, usleep(10000)) if (!flock(fd, LOCK_EX | LOCK_NB)) return 1;
++	return 0;
+ }
+ 
+ int main(int argc, char **argv) {
+@@ -64,18 +82,20 @@ int main(int argc, char **argv) {
+ 		else if (argv[i][0] != '-') files++;
+ 	}
+ 	/* one instance holds this lock; a second start only forwards its request and must not flash a snapshot */
+-	const char *rt = getenv("XDG_RUNTIME_DIR"); int primary = 1;
++	const char *rt = getenv("XDG_RUNTIME_DIR"); int primary = 1, fd = -1;
+ 	if (rt) {
+ 		char lock[PATH_MAX]; snprintf(lock, sizeof lock, "%s/gallery-ppp.lock", rt);
+-		int fd = open(lock, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+-		if (fd >= 0 && flock(fd, LOCK_EX | LOCK_NB)) { primary = 0; close(fd); }
++		fd = open(lock, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
++		if (fd >= 0 && flock(fd, LOCK_EX | LOCK_NB)) primary = 0;
+ 	}
++	if (!primary && background) return 0; /* there is one already */
++	if (!primary) { if (forward(argc, argv)) return 0; if (!take_over(fd)) return 1; primary = 1; }
++	if (fd >= 0 && !ftruncate(fd, 0)) dprintf(fd, "%d", getpid());
+ 	if (primary && !background && !files && !getenv("GPPP_NO_SPLASH")) {
+ 		char dir[PATH_MAX]; const char *c = getenv("GPPP_CACHE"), *x = getenv("XDG_CACHE_HOME"), *h = getenv("HOME");
+ 		if (c) snprintf(dir, sizeof dir, "%s", c); else if (x && *x) snprintf(dir, sizeof dir, "%s/gallery-ppp", x); else snprintf(dir, sizeof dir, "%s/.cache/gallery-ppp", h ? h : "");
+ 		splash_start(dir, APP_ID, "Галерея", t0);
+ 	}
+-	if (!primary && !background && forward(argc, argv)) return 0;
+ 	/* the application proper: next to the executable (build tree) or in the installed library directory */
+ 	char exe[PATH_MAX], path[PATH_MAX + 64]; ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+ 	void *core = NULL;
