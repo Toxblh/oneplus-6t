@@ -1,0 +1,144 @@
+From ce68072ed37889d09f2c78538af372dcc8ca5b37 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Mon, 28 Dec 2026 12:39:38 +0000
+Subject: [PATCH] Films: the viewfinder goes on at the speed it had instead of
+ standing and leaping; jerks of up to 448 px a step are found
+
+The viewfinder's follower stood still and leapt in every quick move: 177 jolts of 30 px in a film whose hand had made 13. Now a spring that keeps
+its speed: 8, 76 and 87 jolts in three films where it had made 177, 289 and 213, without waiting for a picture.
+
+The whole picture was looked for up to 256 px a step; a hand that shakes the phone hard passes that. While it is quick already the search goes
+to 448 by 320, and a match is believed sooner. Against a correlation without limit: 21 of 72 steps over 256 px wrong, before 33.
+---
+ src/isp.c         |  1 +
+ src/steady.c      | 16 +++++++++++++---
+ src/steady.h      |  2 ++
+ src/video.c       | 10 +++++-----
+ tools/test-calm.c | 10 +++++++++-
+ 5 files changed, 30 insertions(+), 9 deletions(-)
+
+diff --git a/src/isp.c b/src/isp.c
+index 96f81af..ab7e352 100644
+--- a/src/isp.c
++++ b/src/isp.c
+@@ -274,6 +274,7 @@ gboolean ppp_isp_light(PppCamera *c, gint64 ts, float cells[48 * 64][3])
+ gboolean ppp_isp_draw(PppCamera *c, const View *v, float z, double ev, int w, int h, int part)
+ {
+ 	Isp *p = c->isp; Mark s; float map[6]; const int i = p && v->ok ? same(p, v->ts, 5e6 / c->film->fps, &s) : -1; const float k = i < 0 ? 0 : s.k; /* one that is missing: its neighbour, RAW drawn by the GPU between the others is a flash in the dark */ if (i < 0 || k <= 0) return FALSE;
++	if (part == 2 && !c->native) { static int all, other; g_mutex_lock(&p->lock); for (int j = 0; j < p->nheld; j++) if (p->held[j].i == i) other += ABS(p->held[j].ts - v->ts) > 3000; g_mutex_unlock(&p->lock); if (++all == 150) { g_debug("viewfinder: %d of %d were the picture beside", other, all); all = other = 0; } }
+ 	if (!c->iprog) { GError *e = NULL; if (!(c->iprog = ppp_program_gl("#version 310 es\nvoid main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.-1.,0,1);}", IFS, &e))) { g_warning("%s", e->message); g_clear_error(&e); return FALSE; } glGenVertexArrays(1, &c->ivao); }
+ 	glActiveTexture(GL_TEXTURE0); EGLDisplay d = eglGetCurrentDisplay(); if (!c->from && !c->itex[i][1] && (!ppp_plane(d, p->dma[i], p->ten ? 0x20363152 : 0x20203852, p->w, p->h, p->stride, 0, &c->itex[i][0], &c->iimg[i][0]) || !ppp_plane(d, p->dma[i], p->ten ? 0x32335247 : 0x38385247, p->w / 2, p->h / 2, p->stride, p->stride * p->h, &c->itex[i][1], &c->iimg[i][1]))) return FALSE;
+ 	ppp_mapping(c, z, 0, 0, map); ppp_sway(map, v->sway, 1, c->m->eng); const guint g = c->iprog; float place[6]; memcpy(place, map, sizeof map); guint tex[2] = { c->itex[i][0], c->itex[i][1] }; if (c->from) { float m[6]; memcpy(m, map, sizeof m); ppp_ipe_picture(c, m, tex, map); } else ppp_lean(map, v->lean, c->m->eng);
+diff --git a/src/steady.c b/src/steady.c
+index 0faa948..87a2a3a 100644
+--- a/src/steady.c
++++ b/src/steady.c
+@@ -50,20 +50,20 @@ static int alike(const signed char *p, const signed char *q, int n) { int r = 0;
+ static float peak(float l, float m, float r) { const float d = 2 * m - l - r; return d > 1e-6f ? CLAMP(.5f * (r - l) / d, -.5f, .5f) : 0; }
+ static gboolean whole(const guint8 *p8, const guint8 *q8, int W8, int H8, float d[2])
+ {
+-	enum { RX = 16, RY = 14, W = 160, H = 128, B = 4, P = 80 }; const int w = MIN(W8 / 2, W), h = MIN(H8 / 2, H); if (w < 3 * RX || h < 3 * RY) return FALSE;
++	const gboolean quick = MAX(fabsf(d[0]), fabsf(d[1])) > 110; /* it may pass 256 px a step */ enum { MX = 28, MY = 20, W = 160, H = 128, B = 4, P = 80 }; const int RX = quick ? MX : 16, RY = quick ? MY : 14, w = MIN(W8 / 2, W), h = MIN(H8 / 2, H); if (w < 3 * RX || h < 3 * RY) return FALSE;
+ 	static __thread signed char a[2][H * W]; static __thread int sum[H + 1][W + 1], all[2][H + 1][W + 1]; static __thread short t[H][W];
+ 	for (int k = 0; k < 2; k++) { const guint8 *s = k ? q8 : p8;
+ 		for (int y = 0; y < h; y++) for (int x = 0, l = 0; x < w; x++) { const guint8 *q = s + 2 * y * W8 + 2 * x; l += t[y][x] = q[0] + q[1] + q[W8] + q[W8 + 1]; sum[y + 1][x + 1] = sum[y][x + 1] + l; }
+ 		for (int y = 0; y < h; y++) for (int x = 0, l = 0; x < w; x++) { const int x0 = MAX(x - B, 0), x1 = MIN(x + B + 1, w), y0 = MAX(y - B, 0), y1 = MIN(y + B + 1, h), m = (sum[y1][x1] - sum[y0][x1] - sum[y1][x0] + sum[y0][x0]) * (1.f / ((x1 - x0) * (y1 - y0))), z = a[k][y * w + x] = CLAMP(t[y][x] - m, -P, P); l += z * z; all[k][y + 1][x + 1] = all[k][y][x + 1] + l; } }
+ #define IN(k, x0, y0, x1, y1) (all[k][y1][x1] - all[k][y0][x1] - all[k][y1][x0] + all[k][y0][x0])
+ 	/* every second shift by every second row, then all around the best */
+-	float e[2 * RY + 3][2 * RX + 3], best = -1, other = -1, near[5][5]; int bu = 0, bv = 0, near0 = 0, near1 = 0;
++	float e[MY + 2][MX + 2], best = -1, other = -1, near[5][5]; int bu = 0, bv = 0, near0 = 0, near1 = 0;
+ 	for (int fine = 0; fine < 2; fine++) { const int cu = fine ? bu : 0, cv = fine ? bv : 0, ru = fine ? 2 : RX, rv = fine ? 2 : RY, by = 2 - fine; float top = -1;
+ 		for (int v = cv - rv; v <= cv + rv; v += by) for (int u = cu - ru; u <= cu + ru; u += by) {
+ 			const int x0 = MAX(0, -u), x1 = w - MAX(0, u), y0 = MAX(0, -v), y1 = h - MAX(0, v); int s = 0; for (int y = y0; y < y1; y += by) s += alike(a[0] + y * w + x0, a[1] + (y + v) * w + x0 + u, x1 - x0);
+ 			const float f = by * s / sqrtf((float) IN(0, x0, y0, x1, y1) * IN(1, x0 + u, y0 + v, x1 + u, y1 + v) + 1); if (fine) near[v - cv + 2][u - cu + 2] = f; else e[(v + RY) / 2][(u + RX) / 2] = f; if (f > top) { top = f; bu = u; bv = v; } }
+ 		if (fine) { best = MAX(best, top); near0 = bu - cu; near1 = bv - cv; } else { best = top; for (int v = -RY; v <= RY; v += 2) for (int u = -RX; u <= RX; u += 2) if (abs(u - bu) > 2 || abs(v - bv) > 2) other = MAX(other, e[(v + RY) / 2][(u + RX) / 2]); } }
+-	const float away = MAX(fabsf(16 * bu - d[0]), fabsf(16 * bv - d[1])); if (best < other + (away > 56 ? .25f : .08f)) return FALSE; /* what the blocks would not have reached has to be plain */
++	const float away = MAX(fabsf(16 * bu - d[0]), fabsf(16 * bv - d[1])); if (best < other + (away > 56 ? quick ? .12f : .25f : .08f)) return FALSE; /* what the blocks would not have reached has to be plain */
+ 	const float *m = &near[near1 + 2][near0 + 2]; d[0] = 16 * bu; d[1] = 16 * bv; if (abs(near0) < 2) d[0] += 16 * peak(m[-1], m[0], m[1]); if (abs(near1) < 2) d[1] += 16 * peak(m[-5], m[0], m[5]); return TRUE;
+ }
+ /* returns whether it was measured; otherwise d is only a guess */
+@@ -110,6 +110,16 @@ void steady_smooth(const float (*path)[3], int hist, unsigned n, unsigned first,
+ 	for (int i = -4; i <= 4; i++) { unsigned m = CLAMP((long long) n + i, first, last); double s[3] = { 0 }, r[3] = { 0 }, sw = 0, s1 = 0, s2 = 0; for (int j = -2 * ahead; j <= ahead; j++) { long long t = (long long) m + j; if (t < first || t > last) continue; const double u = j > 0 ? j / (last - m + 1.) : 0, w = exp(-j * j / (2. * sg * sg)) * (1 - taper * u * u); for (int a = 0; a < 3; a++) { s[a] += w * path[t % hist][a]; r[a] += w * j * path[t % hist][a]; } sw += w; s1 += w * j; s2 += w * j * j; } const double det = sw * s2 - s1 * s1; for (int a = 0; a < 3; a++) { float p = path[m % hist][a]; pass[i + 4][a] = CLAMP((float) (s[a] / sw + (det > 1e-3 * sw * sw ? .9 * s1 / sw * (s1 * s[a] - sw * r[a]) / det : 0)), p - lim[a], p + lim[a]); } }
+ 	for (int a = 0; a < 3; a++) { float s = 0, sw = 0; for (int i = 0; i < 9; i++) { float w = expf(-(i - 4) * (i - 4) / 8.f); s += w * pass[i][a]; sw += w; } float p = path[n % hist][a]; S[a] = CLAMP(s / sw, p - lim[a], p + lim[a]); }
+ }
++/* The viewfinder cannot wait for the future as the film does. It goes on at the speed it had and is drawn after the camera as by a spring that does not
++ * swing over, stiffer towards the border. One that only made up a part of the distance, the more the nearer the border, stood and leapt in every
++ * quick move: 177 jolts of 30 px in a film whose hand had made 13. */
++void steady_follow(const float P[3], const float lim[3], float S[3], float V[3])
++{
++	for (int a = 0; a < 3; a++) {
++		const float e = P[a] - S[a] - V[a], w = .08f + .12f * MIN(fabsf(e) / lim[a], 1.5f), s = S[a] + V[a] + e * w * (2 - w);
++		V[a] += w * w * e; S[a] = CLAMP(s, P[a] - lim[a], P[a] + lim[a]); V[a] += .5f * (S[a] - s);
++	}
++}
+ /* Is the hand turning or does it only tremble? P: where the camera is, was: where it was 12 steps, .4 s ago; went: the longest such way lately, in
+  * borders, kept by the caller, and late; returns the share of the turn, 0..1, that comes softly, over q steps twice. was_share: the one before. */
+ float steady_turn(const float P[3], const float was[3], const float lim[3], float q, float *went, float *late, float was_share)
+diff --git a/src/steady.h b/src/steady.h
+index 67ebef6..27f1b71 100644
+--- a/src/steady.h
++++ b/src/steady.h
+@@ -5,3 +5,5 @@ int steady_motion(const unsigned char *p4, const unsigned char *p8, const unsign
+ long long steady_beat(long long was, long long t, double period);
+ void steady_smooth(const float (*path)[3], int hist, unsigned n, unsigned first, unsigned last, int ahead, float sigma, float taper, const float lim[3], float S[3]);
+ float steady_turn(const float P[3], const float was[3], const float lim[3], float q, float *went, float *late, float was_share);
++/* The viewfinder's place S for the camera at P, one picture after the last; V: how it moves, kept by the caller */
++void steady_follow(const float P[3], const float lim[3], float S[3], float V[3]);
+diff --git a/src/video.c b/src/video.c
+index bc4ec8c..f3177fa 100644
+--- a/src/video.c
++++ b/src/video.c
+@@ -34,7 +34,7 @@ struct Video {
+ 	int dump, dumped; guint8 *shot[16]; /* experiment: full ISP frames for tools/isp-photo.c */
+ 	struct { guint8 *map; size_t len; int fd; guint n; } b[NB]; int nb, held[2], nheld;
+ 	/* camera path: x, y in canvas px, roll in radians; index is the frame number % HIST */
+-	float path[HIST][3], soft[3], turn[HIST] /* 0: at this step the hand only trembled, 1: a turn */, went, late; gboolean plain /* PPP_CALM=0: one filter for both */; FILE *way /* PPP_WAY_LOG */; gboolean blind[HIST]; /* the way to this one is a guess */ gint64 stamp[HIST], came, tick /* from one picture to the next, us */; guint n, unsure;  float rho, gain; int level;
++	float path[HIST][3], soft[3], pace[3] /* of the viewfinder */, turn[HIST] /* 0: at this step the hand only trembled, 1: a turn */, went, late; gboolean plain /* PPP_CALM=0: one filter for both */; FILE *way /* PPP_WAY_LOG */; gboolean blind[HIST]; /* the way to this one is a guess */ gint64 stamp[HIST], came, tick /* from one picture to the next, us */; guint n, unsure;  float rho, gain; int level;
+ 	guint8 *lum[2][2]; guint8 *low[2][2]; /* 4K: an eighth and a sixteenth of the picture, for the chosen thing alone */ float vel[3]; int fifo[NB], nfifo; gboolean stopping; GAsyncQueue *jobs; GQueue line; struct Encoder *enc; GThread *filmer, *film_thread;
+ 	struct rkisp1_params_cfg *par[NP]; size_t plen; gboolean pbusy[NP]; gboolean pon;
+ 	guint8 lin[256]; float linf[256];
+@@ -159,8 +159,7 @@ static void smooth(const PppCamera *c, guint n, guint first, guint last, float S
+ /* the viewfinder cannot wait for the future */
+ static void follow(PppCamera *c)
+ {
+-	Video *v = c->v; float lim[3]; room(c, lim); const float *P = v->path[v->n % HIST], g = v->level == 2 ? .035f : .07f;
+-	for (int a = 0; a < 3; a++) { float e = P[a] - v->soft[a], f = fabsf(e) / lim[a]; v->soft[a] += e * MIN(g + .5f * f * f * f, 1); v->soft[a] = CLAMP(v->soft[a], P[a] - lim[a], P[a] + lim[a]); }
++	Video *v = c->v; float lim[3]; room(c, lim); const float *P = v->path[v->n % HIST]; steady_follow(P, lim, v->soft, v->pace);
+ }
+ 
+ static void measure(PppCamera *c, const guint8 *y, int stride)
+@@ -422,8 +421,9 @@ static void prey(PppCamera *c, const guint8 *q4, int w, int h, const float d[3])
+ /* shift and roll since the last picture, 30 times a second; the green samples of every fourth row, evenly lit whatever the exposure does */
+ static void path_add(PppCamera *c, const float d[3], gboolean sure)
+ {
+-	Video *v = c->v; float lim[3]; film_room(c, lim); const guint n = ++v->n; const float *old = v->path[(n - 1) % HIST], g = v->level == 2 ? .035f : .07f; float *P = v->path[n % HIST]; v->blind[n % HIST] = !sure; v->unsure += !sure;
+-	for (int a = 0; a < 3; a++) { v->vel[a] = d[a]; P[a] = old[a] + d[a]; const float x = P[a] - v->soft[a], f = fabsf(x) / lim[a]; v->soft[a] = CLAMP(v->soft[a] + x * MIN(g + .5f * f * f * f, 1), P[a] - lim[a], P[a] + lim[a]); }
++	Video *v = c->v; float lim[3]; film_room(c, lim); const guint n = ++v->n; const float *old = v->path[(n - 1) % HIST]; float *P = v->path[n % HIST]; v->blind[n % HIST] = !sure; v->unsure += !sure;
++	for (int a = 0; a < 3; a++) { v->vel[a] = d[a]; P[a] = old[a] + d[a]; }
++	steady_follow(P, lim, v->soft, v->pace);
+ 	v->turn[n % HIST] = steady_turn(P, v->path[(n > 12 ? n - 12 : 0) % HIST], lim, c->film->fps > 30 || c->film->h > 1080 ? 8 : 3 /* 1080p 30 looks further ahead */, &v->went, &v->late, v->turn[(n - 1) % HIST]);
+ 	if (v->way) fprintf(v->way, "p %.4f %.4f %.7f %d\n", d[0], d[1], d[2], sure);
+ }
+diff --git a/tools/test-calm.c b/tools/test-calm.c
+index fea31e3..6663675 100644
+--- a/tools/test-calm.c
++++ b/tools/test-calm.c
+@@ -122,9 +122,17 @@ static int rates(void)
+ 	c->rolling = TRUE; ASK(.1f, 99, 30, "light within a film"); c->rolling = FALSE; ASK(.1f, 15, 60, "after it"); c->rolling = TRUE; ASK(2, 99, 60, "dark within a film"); c->rolling = FALSE; ASK(2, 15, 30, "after it"); c->man.gain = 4; ASK(2, 1, 60, "set by hand"); c->man.gain = 0; ASK(2, 15, 30, "no longer"); ppp_film_dark(FALSE); ASK(2, 1, 60, "switched off"); ppp_film_dark(TRUE);
+ 	f.slow = 4; ASK(2, 99, 60, "slowed films"); f.slow = 1; c->full = f.fps = 30; ASK(2, 99, 30, "films of 30"); return bad;
+ }
++/* The viewfinder does not leap in a swing that grows to 200 pixels a picture (what it had before steady_follow() did 145 times), and holds a tremble back. */
++static int glass(void)
++{
++	const float lim[3] = { 209, 93, .016f }; float S[3] = { 0 }, V[3] = { 0 }, p[2][2] = { { 0 } }, o[2][2] = { { 0 } }; int hand = 0, seen = 0; double in = 0, out = 0;
++	for (int i = 0; i < 900; i++) { const float t = i / 30.f, big = MAX(i - 300, 0) * 1.5f, P[3] = { big * sinf(t * 6.8f) + 6 * sinf(t * 31), .4f * big * sinf(t * 5.3f + 1) + 5 * sinf(t * 37 + 2), .004f * sinf(t * 5) }; steady_follow(P, lim, S, V);
++		float a = 0, b = 0; for (int k = 0; k < 2; k++) { a = hypotf(a, P[k] - 2 * p[0][k] + p[1][k]); b = hypotf(b, S[k] - 2 * o[0][k] + o[1][k]); if (i > 60 && i < 300) { in += P[k] * P[k]; out += S[k] * S[k]; } p[1][k] = p[0][k]; p[0][k] = P[k]; o[1][k] = o[0][k]; o[0][k] = S[k]; } if (i > 2) { hand += a > 60; seen += b > 60; } }
++	const gboolean ok = seen < 20 && out < .1 * in; printf("viewfinder: leaps %d, the hand's %d; of a tremble %.2f is left  %s\n", seen, hand, sqrt(out / in), ok ? "ok" : "BAD"); return !ok;
++}
+ int main(int argc, char **v)
+ {
+-	if (argc == 2) return replay(v[1]); if (argc < 4) { int bad = check() + jerks() + rates() + hands(); LEVEL = 2; puts("the strong one"); return bad + hands(); } char *d, *t = NULL; gsize len, tl; const float rows = g_getenv("ROWS") ? atof(g_getenv("ROWS")) : .967f, noise = g_getenv("NOISE") ? atof(g_getenv("NOISE")) : 1;
++	if (argc == 2) return replay(v[1]); if (argc < 4) { int bad = check() + glass() + jerks() + rates() + hands(); LEVEL = 2; puts("the strong one"); return bad + hands(); } char *d, *t = NULL; gsize len, tl; const float rows = g_getenv("ROWS") ? atof(g_getenv("ROWS")) : .967f, noise = g_getenv("NOISE") ? atof(g_getenv("NOISE")) : 1;
+ 	if (!g_file_get_contents(v[2], &d, &len, NULL)) return 1; way = (const float (*)[3]) d; const int n = len / 12; float (*out)[9] = g_malloc0((n / SUB + 9) * sizeof *out);
+ 	if (atoi(v[1])) { if (argc < 5 || !g_file_get_contents(v[4], &t, &tl, NULL) || tl < 1920 * 1080) return 1; TW = 1920; TH = 1080; tex = (guint8 *) t; turn_in(n); }
+ 	const int m = calm(&FILMS[g_getenv("FILM") ? atoi(g_getenv("FILM")) & 3 : 0], atoi(v[1]), n, out, rows, noise); return !g_file_set_contents(v[3], (char *) out, m * sizeof *out, NULL);
