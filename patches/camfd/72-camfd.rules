@@ -1,0 +1,2 @@
+# /etc/udev/rules.d/72-camfd.rules: the face finder of the camera block, for who sits at the screen (and the group video, over ssh)
+KERNEL=="camfd", SUBSYSTEM=="misc", GROUP="video", MODE="0660", TAG+="uaccess"

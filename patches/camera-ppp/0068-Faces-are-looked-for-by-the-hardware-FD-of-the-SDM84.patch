@@ -1,0 +1,333 @@
+From 7d08248851275770a2812decf87b26d7e542c3f6 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Mon, 28 Dec 2026 00:23:39 +0000
+Subject: [PATCH] Faces are looked for by the hardware (FD of the SDM845), the
+ net confirms them once
+
+---
+ src/camfd.h       | 46 +++++++++++++++++++++++
+ src/faces.c       | 94 ++++++++++++++++++++++++++++++++++++++---------
+ tools/face-pair.c | 44 ++++++++++++++++++++++
+ tools/test-fd.c   | 55 +++++++++++++++++++++++++++
+ 4 files changed, 222 insertions(+), 17 deletions(-)
+ create mode 100644 src/camfd.h
+ create mode 100644 tools/face-pair.c
+ create mode 100644 tools/test-fd.c
+
+diff --git a/src/camfd.h b/src/camfd.h
+new file mode 100644
+index 0000000..42e30fb
+--- /dev/null
++++ b/src/camfd.h
+@@ -0,0 +1,46 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++/* Interface of the experimental driver of the face detector FD 4.1: /dev/camfd */
++#ifndef CAMFD_H
++#define CAMFD_H
++#include <linux/ioctl.h>
++#include <linux/types.h>
++
++#define CAMFD_MAX_STRIDE	864
++#define CAMFD_MAX_H		480
++#define CAMFD_FACES		35
++#define CAMFD_RAW		512
++#define CAMFD_WORK		(1 << 20)	/* far more than the 282 KB known for 854x480 */
++
++/* the only pictures the block knows; the number is the value of its size register */
++enum { CAMFD_320x240, CAMFD_640x480, CAMFD_427x240, CAMFD_854x480 };
++
++struct camfd_info {
++	__u32 core_version, wrapper_version;	/* expected 0x410 and 0x10020000 */
++	__u32 control, irq_status;
++	__u32 clock_hz;
++};
++
++struct camfd_run {
++	/* in */
++	__u64 image;			/* user address, Y8, stride x height bytes */
++	__u32 size;			/* CAMFD_320x240 .. */
++	__u32 stride;			/* bytes, a multiple of 16 */
++	__u32 min_face;			/* 0..3: 20, 25, 32, 40 pixels */
++	__u32 direction;		/* 0..3: upright, 90, 270, 180 within 45 degrees; 4..7: within 135; 8: any */
++	__u32 threshold;		/* 0..9 */
++	__u32 want_raw;			/* read the 512 raw words too */
++	/* out */
++	__s32 result;			/* 0, -ETIMEDOUT */
++	__u32 us;			/* start to the frame-done interrupt */
++	__u32 irqs, irq_status;		/* interrupts of the run and all the bits they carried */
++	__u32 count;			/* the count register as it is; the faces are its low 6 bits */
++	__u32 face[CAMFD_FACES][4];	/* as they are: x, y, confidence << 9 | size, pose << 9 | angle */
++	__u32 raw[CAMFD_RAW];
++	__u32 work_used;		/* end of what the block wrote to its work buffer */
++	__u32 core[0x3c / 4];		/* registers after the run */
++};
++
++#define CAMFD_IOC_INFO	_IOR('F', 0x40, struct camfd_info)	/* power, read versions, power off */
++#define CAMFD_IOC_RESET	_IO('F', 0x41)				/* power, halt and reset, power off */
++#define CAMFD_IOC_RUN	_IOWR('F', 0x42, struct camfd_run)	/* power, reset, one picture, power off */
++#endif
+diff --git a/src/faces.c b/src/faces.c
+index d0bc40e..20b2940 100644
+--- a/src/faces.c
++++ b/src/faces.c
+@@ -1,15 +1,21 @@
+ /* Faces in the live picture: found by the net of face.c a few times a second in a thread of its own, followed in between as a tapped thing
+  * is (prey() in films, the movement of the camera in photos). The biggest one near the middle is what focus and metering go by, unless
+- * something was tapped. */
++ * something was tapped.
++ * With /dev/camfd (the FD block of the SDM845) that one looks, for next to nothing and at faces of any turn, and the net only confirms: what the
++ * block sees anew, once; what it has lost of the face that is followed; and once in BLIND of itself, small faces being the net's alone. What only
++ * the block says moves neither focus nor light. PPP_FACE_CPU=1: the net alone, as without the block. */
+ #include "camera-private.h"
+ #include "face.h"
++#include "camfd.h"
+ #define SURE .7f        /* a new face: twice in a row, or once with SEEN */
+ #define SEEN .85f
+ #define KNOWN .5f       /* one that was there before */
+ #define MANY 8
++#define BLIND 1000000   /* us */
+ struct Faces {
+ 	GThread *thread; GMutex lock; GCond call; gboolean quit, busy; FaceNet *net; int w, h; guint8 *pic;
+-	/* of the picture that is being looked at */ Buf *b; float rg, bg, k /* 1 of linear light to white */, gain, zoom, x0, y0 /* where the followed point was then */; int turn;
++	int fd; struct camfd_run run; gint64 asked; /* when the net looked last */ gboolean denied, eye, other; /* the net sees nobody where the block does; the block was the last to find it; and the one before was not the same */ guint nets;
++	/* of the picture that is being looked at */ Buf *b; float rg, bg, k /* 1 of linear light to white */, gain, zoom, cut, x0, y0 /* where the followed point was then */; int turn, base; gboolean upright, had;
+ 	gint64 next, seen; int misses, tries, hits, calm; float last[2]; gint64 at, was; /* when this picture was taken, and the last with the face */
+ 	/* under the camera's lock: the faces, middles from the chosen one */ struct { float x, y, w, h; } f[MANY]; int n; double ms; guint count;
+ 	};
+@@ -51,20 +57,69 @@ static void look(PppCamera *c, struct Faces *s)
+ 		for (int i = 0; i < sw; i++, d += on) { d[0] = q[2][i]; d[1] = q[1][i]; d[2] = q[0][i]; }
+ 	}
+ }
++/* What the net says of its upright picture of w x h, as parts of the picture as the sensor lies */
++static void lay(Face *f, int n, const float *r, float w, float h)
++{
++	for (; n--; f++) { const float x = f->x / w, y = f->y / h, a = f->w / w, b = f->h / h; f->x = r[0] * x + r[2] * y + r[4]; f->y = r[1] * x + r[3] * y + r[5]; f->w = r[0] ? a : b; f->h = r[0] ? b : a; }
++}
++/* The same of a face of the block in its picture of w x h, which is never turned. Its size is the width of the net's frame, its middle lies .08 of that
++ * nearer to the chin, and the frame is 1.3 times as high (eight drawn faces, tools/test-fd.c). side: the turn in which those that lie stand
++ * upright, 1 or 3: which way the block counts its angle is not known. Returns the turn of this one */
++static int block_face(const guint32 *q, int side, float w, float h, Face *f)
++{
++	const int size = q[2] & 511, way = ((q[3] & 511) + 45) / 90 & 3, turn = way & 1 ? side : way; const float *r = R[turn];
++	*f = (Face) { ((q[0] & 1023) - .08f * size * r[2]) / w, ((q[1] & 511) - .08f * size * r[3]) / h, (r[0] ? 1 : 1.3f) * size / w, (r[0] ? 1.3f : 1) * size / h, .9f }; return turn;
++}
++static gboolean near(const Face *a, const Face *b) { return fabsf(a->x - b->x) < .6f * MAX(a->w, b->w) && fabsf(a->y - b->y) < .6f * MAX(a->h, b->h); }
++/* A small grey picture for the block, as the sensor lies: greens, as bright as on the screen. Films have sums of four in memory already (the next
++ * picture goes over them 33 ms later: a thread as late as that sees a bit of it), photos the unpacked picture, one row of it for a line as in look().
++ * FALSE: neither is there. ponytail: corners stay darker than the lens
++ * correction would have them, the block goes by contrast */
++static gboolean grey(PppCamera *c, struct Faces *s, guint8 *o, int w, int h, int stride)
++{
++	const PppEngine *e = c->m->eng; const Buf *b = s->b; const guint16 *four = c->quarter; if (!four && b->raw && !b->whole) return FALSE;
++	const int W = four ? e->w / 4 & ~1 : e->w / 2, H = four ? e->h / 4 & ~1 : e->h / 2; const float part = 1 / s->zoom, cut = cut_of(c), u0 = .5f - part / 2, v0 = .5f - part * cut / 2;
++	float m[9], g[3], over[4]; e->color(s->rg, s->bg, m, g); e->black_sites(s->gain, over); const float black = (e->black10 + (over[1] + over[2]) / 2) / 4 - .375f; guint8 tone[1024]; for (int i = 0; i < 1024; i++) tone[i] = 255 * sqrtf(CLAMP((i / 4.f - black) * s->k * g[1] / 239, 0, 1));
++	for (int j = 0; j < h; j++, o += stride) {
++		const int y0 = CLAMP((int) ((v0 + part * cut * j / h) * H), 0, H - 1), y1 = MIN((int) ((v0 + part * cut * (j + 1) / h) * H), H), rows = four && y1 - y0 > 1 ? 2 : 1; guint32 sum[2400] = { 0 }; /* up to each sample, so a mean over any stretch is two of them */
++		for (int k = 0; k < rows; k++) { const int y = y0 + k * (y1 - y0) / 2; if (four) { const guint16 *q = four + (size_t) y * W; for (int i = 0; i < W; i++) sum[i + 1] += q[i]; } else { const guint8 *q = b->map + (size_t) (c->m->oy + 2 * y) * c->stride + 2 * c->m->ox + 2; for (int i = 0; i < W; i++) sum[i + 1] += q[4 * i]; } }
++		for (int i = 0; i < W; i++) sum[i + 1] += sum[i];
++		const float d = part * W / w, one = 4 / (d * rows * (four ? 4 : 1)); float was = 0; for (int i = 0; i <= w; i++) { const float x = CLAMP(u0 * W + d * i, 0, W - .01f); const int z = x; const guint32 full = sum[z + 1] - sum[z]; const float now = sum[z] - sum[(int) (u0 * W)] + full * (x - z); if (i) o[i - 1] = tone[CLAMP((int) ((now - was) * one), 0, 1023)]; was = now; }
++	}
++	return TRUE;
++}
++/* One look of the block. Films are 16:9. Returns how many, turns beside them; -1: it cannot */
++static int block(PppCamera *c, struct Faces *s, Face f[MANY], int turn[MANY])
++{
++	const int w = c->film ? 427 : 320, stride = (w + 15) & ~15; struct camfd_run *q = &s->run; guint8 p[240 * 432] __attribute__((aligned(16)));
++	if (!grey(c, s, p, w, 240, stride)) return -1;
++	*q = (struct camfd_run) { .image = (guintptr) p, .size = c->film ? CAMFD_427x240 : CAMFD_320x240, .stride = stride, .min_face = 0, .direction = 8, .threshold = 1 };
++	if (ioctl(s->fd, CAMFD_IOC_RUN, q) || q->result) { g_message("faces: the block gave up (%s), the net goes on alone", q->result ? "no answer" : g_strerror(errno)); close(s->fd); s->fd = -1; return -1; }
++	const int n = MIN(q->count & 63, MANY); for (int i = 0; i < n; i++) turn[i] = block_face(q->face[i], s->base & 1 ? s->base : 1, w, 240, f + i); return n;
++}
++/* Whom of them the net has seen before stays in the list; the biggest of the others goes to *anew, a width of 0: none. Returns whether the one that is followed is there */
++static gboolean known(const struct Faces *s, Face *f, int *n, const int *turn, Face *anew, int *way)
++{
++	const float part = 1 / s->zoom; gboolean first = FALSE; int k = 0; *anew = (Face) { 0 };
++	for (int i = 0; i < *n; i++) {
++		int j = 0; for (; s->had && j < s->n; j++) { const Face a = { (s->x0 + s->f[j].x - .5f) / part + .5f, (s->y0 + s->f[j].y - .5f) / (part * s->cut) + .5f, s->f[j].w / part, s->f[j].h / (part * s->cut) }; if (near(&a, f + i)) break; }
++		if (s->had && j < s->n) { first |= !j; f[k++] = f[i]; } else if (f[i].w * f[i].h > anew->w * anew->h) { *anew = f[i]; *way = turn[i]; } }
++	*n = k; return first;
++}
+ static void found(PppCamera *c, struct Faces *s, const Face *f, int n)
+ {
+-	const float *r = R[s->turn], part = 1 / s->zoom, cut = cut_of(c);
++	const float part = 1 / s->zoom, cut = cut_of(c);
+ 	const gboolean had = c->faced > 0; const float dx = had ? c->roix - s->x0 : 0, dy = had ? c->roiy - s->y0 : 0; float at[MANY][4], best = 0; int b = -1; n = MIN(n, MANY);
+ 	for (int i = 0; i < n; i++) {
+-		const float x = f[i].x / s->w, y = f[i].y / s->h, w = f[i].w / s->w, h = f[i].h / s->h; at[i][0] = (r[0] * x + r[2] * y + r[4] - .5f) * part + .5f + dx; at[i][1] = (r[1] * x + r[3] * y + r[5] - .5f) * part * cut + .5f + dy; at[i][2] = (r[0] ? w : h) * part; at[i][3] = (r[0] ? h : w) * part * cut;
+-		const float off = hypotf(x - .5f, y - .5f), near = had ? hypotf(at[i][0] - c->roix, at[i][1] - c->roiy) : 9; const gboolean same = near < .6f * MAX(at[i][2], c->faced); if (!same && f[i].score < SURE) continue;
++		at[i][0] = (f[i].x - .5f) * part + .5f + dx; at[i][1] = (f[i].y - .5f) * part * cut + .5f + dy; at[i][2] = f[i].w * part; at[i][3] = f[i].h * part * cut;
++		const float off = hypotf(f[i].x - .5f, f[i].y - .5f), near = had ? hypotf(at[i][0] - c->roix, at[i][1] - c->roiy) : 9; const gboolean same = near < .6f * MAX(at[i][2], c->faced); if (!same && f[i].score < SURE) continue;
+ 		const float v = f[i].w * (1 - .6f * off) * (same ? 1.4f : 1); if (v > best) { best = v; b = i; } }
+ 	s->count++; const gint64 now = g_get_monotonic_time();
+ 	if (b < 0) { s->hits = 0; s->misses++; /* turned away, but still followed: two seconds */ if (had && (s->misses >= 3 && !(c->film && c->prey.state == TRACK_ON && now - s->seen < 2 * G_USEC_PER_SEC))) { ppp_subject(c, 0, 0, 0, 0); s->n = 0; } s->next = now + (had ? 100000 : 250000); return; }
+ 	const float x = at[b][0] - dx, y = at[b][1] - dy, before[2] = { s->last[0], s->last[1] }; const gboolean again = s->hits && hypotf(x - s->last[0], y - s->last[1]) < at[b][2]; s->hits = again ? s->hits + 1 : 1; s->last[0] = x; s->last[1] = y;
+ 	if (!had && s->hits < 2 && f[b].score < SEEN) { s->next = now; return; } /* look again at once */
+ 	/* the finder itself is unsure by a hundredth of the face */
+-	const double ms = (s->at - s->was) / 1e3, v = again && ms > 20 && ms < 700 ? hypotf(x - before[0], (y - before[1]) * c->m->eng->h / c->m->eng->w) * c->m->eng->w / ms : 0, sure = .012 * at[b][2] * c->m->eng->w / MAX(ms, 20); s->was = s->at;
++	const double ms = (s->at - s->was) / 1e3, v = again && !s->other && ms > 20 && ms < 700 ? hypotf(x - before[0], (y - before[1]) * c->m->eng->h / c->m->eng->w) * c->m->eng->w / ms : 0, sure = .012 * at[b][2] * c->m->eng->w / MAX(ms, 20); s->was = s->at;
+ 	c->fspeed += (v > c->fspeed ? .7f : .3f) * (MAX(v - sure, 0) - c->fspeed); /* in steps of two, down at once, up after a second: every change of the exposure breaks the row of frames a photo is made of */
+ 	const float want = 3000 / MAX(c->fspeed, .01f); if (want >= 2.5f * c->fcap) { if (++s->calm > 5) { c->fcap = MIN(2 * c->fcap, 10000); s->calm = 0; } } else { s->calm = 0; while (c->fcap > 1250 && want < .7f * c->fcap) c->fcap /= 2; }
+ 	s->misses = 0; s->seen = now; s->next = now + 180000; ppp_subject(c, at[b][0], at[b][1], at[b][2], at[b][3]); if (!had && c->faced > 0) g_message("face: %.2f %.2f, %.0f %% of the picture, %.1f ms", at[b][0], at[b][1], at[b][2] * 100, s->ms);
+@@ -72,32 +127,37 @@ static void found(PppCamera *c, struct Faces *s, const Face *f, int n)
+ }
+ static gpointer work(gpointer p)
+ {
+-	PppCamera *c = p; struct Faces *s = c->faces; Face f[MANY]; double cpu = 0, eye = 0; struct timespec t0, t1, t2;
++	PppCamera *c = p; struct Faces *s = c->faces; Face f[MANY], anew; int turn[MANY], way = 0; double cpu = 0, eye = 0; struct timespec t0, t1, t2;
+ 	for (;;) {
+ 		g_mutex_lock(&s->lock); while (!s->busy && !s->quit) g_cond_wait(&s->call, &s->lock); const gboolean quit = s->quit; g_mutex_unlock(&s->lock); if (quit) break;
+-		clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t0); look(c, s); clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t2); eye += (t2.tv_sec - t0.tv_sec) * 1e3 + (t2.tv_nsec - t0.tv_nsec) / 1e6; const int n = face_find(s->net, s->pic, s->w * 3, KNOWN, f, MANY); clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t1);
++		clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t0); const gboolean loose = !s->had && !s->hits; /* nobody is there, nor may be */ int n = s->fd >= 0 && (s->had || loose) ? block(c, s, f, turn) : -1; anew.w = 0; const gboolean first = n >= 0 && known(s, f, &n, turn, &anew, &way), old = s->at - s->asked >= BLIND;
++		const gboolean net = n < 0 || (s->had ? !first || (anew.w > 0 && !s->denied && old) : old || (anew.w > 0 && !s->denied)); if (n >= 0 && anew.w <= 0) s->denied = FALSE;
++		if (net) {
++			s->asked = s->at; s->nets++; /* Nothing found: the screen may stay upright with the phone on its side, and of faces that lie the net finds one in ten. A dark one it finds */
++			if (loose && anew.w > 0) s->turn = way; else if (loose) { const int k = s->tries++ % 4; s->turn = !s->upright ? s->base : k == 1 ? 0 : k == 3 ? 2 : s->base; }
++			if ((s->turn & 1) == (s->w > s->h)) { const int w = s->w; s->w = s->h; s->h = w; face_turn(s->net); }
++			struct timespec t3; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t3); look(c, s); clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t2); eye += (t2.tv_sec - t3.tv_sec) * 1e3 + (t2.tv_nsec - t3.tv_nsec) / 1e6; n = face_find(s->net, s->pic, s->w * 3, KNOWN, f, MANY); lay(f, n, R[s->turn], s->w, s->h);
++			/* two finders that know nothing of each other are sure at once */ gboolean both = FALSE; for (int i = 0; anew.w > 0 && i < n; i++) if (near(f + i, &anew)) { both = TRUE; f[i].score = MAX(f[i].score, SEEN); } s->denied = anew.w > 0 && !both;
++		} s->other = s->eye != !net; s->eye = !net;
++		clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t1);
+ 		cpu += s->ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6; const char *to = g_getenv("PPP_FACE_DUMP"); /* tests: the small picture itself */ if (to) g_file_set_contents(to, (char *) s->pic, s->w * s->h * 3, NULL);
+-		static int tell = -1; if (tell < 0) tell = g_getenv("PPP_FACES") != NULL; const gint64 w = g_get_monotonic_time(); g_mutex_lock(&c->lock); found(c, s, f, n); if (tell) g_message("faces: %d, the best %.2f; %.0f ms since the picture, %.0f of it waiting; %.2f px/ms, no longer than %.0f us, turn %d", n, n ? f[0].score : 0, (g_get_monotonic_time() - s->at) / 1e3, (g_get_monotonic_time() - w) / 1e3, c->fspeed, c->fcap, s->turn); g_mutex_unlock(&c->lock); g_atomic_int_set(&s->busy, FALSE);
++		static int tell = -1; if (tell < 0) tell = g_getenv("PPP_FACES") != NULL; const gint64 w = g_get_monotonic_time(); g_mutex_lock(&c->lock); found(c, s, f, n); if (tell) g_message("faces: %s%s, %d, the best %.2f; %.0f ms since the picture, %.0f of it waiting; %.2f px/ms, no longer than %.0f us, turn %d", net ? "the net" : "the block", anew.w > 0 ? ", someone new" : "", n, n ? f[0].score : 0, (g_get_monotonic_time() - s->at) / 1e3, (g_get_monotonic_time() - w) / 1e3, c->fspeed, c->fcap, s->turn); g_mutex_unlock(&c->lock); g_atomic_int_set(&s->busy, FALSE);
+ 	}
+-	if (s->count) g_message("faces: looked %u times, %.1f ms of a processor each, %.1f of it for the small picture", s->count, cpu / s->count, eye / s->count); return NULL;
++	if (s->count) g_message("faces: looked %u times, %u of them with the net, %.1f ms of a processor each, %.1f of it for the net's small picture", s->count, s->nets, cpu / s->count, eye / s->count); return NULL;
+ }
+ void ppp_faces_free(PppCamera *c)
+ {
+ 	struct Faces *s = c->faces; if (!s) return; if (s->thread) { g_mutex_lock(&s->lock); s->quit = TRUE; g_cond_signal(&s->call); g_mutex_unlock(&s->lock); g_thread_join(s->thread); }
+-	face_free(s->net); g_free(s->pic); g_mutex_clear(&s->lock); g_cond_clear(&s->call); g_free(s); c->faces = NULL;
++	if (s->fd >= 0) close(s->fd); face_free(s->net); g_free(s->pic); g_mutex_clear(&s->lock); g_cond_clear(&s->call); g_free(s); c->faces = NULL;
+ }
+ /* for every picture the viewfinder lives on; the driver has the buffer back only several pictures later, so the thread reads it by itself */
+ void ppp_faces_look(PppCamera *c, Buf *b, gint64 t)
+ {
+ 	struct Faces *s = c->faces;
+ 	if (!s) {
+-		if (g_getenv("PPP_NO_FACES")) return; s = c->faces = g_new0(struct Faces, 1); c->fcap = 10000; g_mutex_init(&s->lock); g_cond_init(&s->call); s->w = 320; s->h = c->film ? 192 : 256; s->pic = g_malloc((size_t) s->w * s->h * 3); if ((s->net = face_new(s->w, s->h))) s->thread = g_thread_new("faces", work, c); }
++		if (g_getenv("PPP_NO_FACES")) return; s = c->faces = g_new0(struct Faces, 1); s->fd = g_getenv("PPP_FACE_CPU") ? -1 : open("/dev/camfd", O_RDWR | O_CLOEXEC); if (s->fd >= 0) g_message("faces: the block looks, the net confirms"); c->fcap = 10000; g_mutex_init(&s->lock); g_cond_init(&s->call); s->w = 320; s->h = c->film ? 192 : 256; s->pic = g_malloc((size_t) s->w * s->h * 3); if ((s->net = face_new(s->w, s->h))) s->thread = g_thread_new("faces", work, c); }
+ 	if (!s->net || g_atomic_int_get(&s->busy) || t < s->next || c->settle || c->tapped || c->locked || c->want || c->white <= 0) return;
+-	/* Nothing found: the screen may stay upright with the phone on its side, and of faces that lie the net finds one in ten. A dark one it finds */
+-	if (c->faced <= 0 && !s->hits) {
+-		const int base = c->m->front && c->rot == 1 ? 3 : c->rot, way = s->tries++ % 4; s->turn = c->rot != 1 ? base : way == 1 ? 0 : way == 3 ? 2 : base; }
+-	if ((s->turn & 1) == (s->w > s->h)) { const int w = s->w; s->w = s->h; s->h = w; face_turn(s->net); }
+-	s->at = t; s->b = b; s->rg = c->rg; s->bg = c->bg; s->gain = b->gain; s->zoom = MAX(c->zoom, 1); s->x0 = c->roix; s->y0 = c->roiy; s->k = 1 / MAX(c->white, .015f);
++	s->base = c->m->front && c->rot == 1 ? 3 : c->rot; s->upright = c->rot == 1; s->had = c->faced > 0; s->cut = cut_of(c); s->at = t; s->b = b; s->rg = c->rg; s->bg = c->bg; s->gain = b->gain; s->zoom = MAX(c->zoom, 1); s->x0 = c->roix; s->y0 = c->roiy; s->k = 1 / MAX(c->white, .015f);
+ 	g_mutex_lock(&s->lock); s->busy = TRUE; g_cond_signal(&s->call); g_mutex_unlock(&s->lock);
+ }
+ /* One of the faces, on the screen as it is drawn now, 0..1: 0: no such, 1: the chosen one, 2: another */
+diff --git a/tools/face-pair.c b/tools/face-pair.c
+new file mode 100644
+index 0000000..8202436
+--- /dev/null
++++ b/tools/face-pair.c
+@@ -0,0 +1,44 @@
++/* Both finders of faces on the same pictures of the live camera: the block (/dev/camfd) and the net. Numbers only, no picture is kept, and neither
++ * leads focus or light. face-pair CAMERA photo|FILM [SECONDS] [ZOOM] [TURN]: camera 0 rear, 1 front; FILM: a kind of film by its number; TURN: how
++ * the phone is held, 1 upright, 0 or 2 on its side. MIN=0..3: the smallest face, 20, 25, 32, 40 pixels; THR=0..9; EVERY=N: one line for so many looks.
++ * Places are parts of the picture as the sensor lies, sizes parts of its width. The net looks in one turn after another until it finds somebody. */
++#include "../src/camera-private.h"
++#include "../src/camfd.h"
++static int asked(int fd, unsigned long what, struct camfd_run *q) { const char *m = g_getenv("MIN"), *t = g_getenv("THR"); if (m) q->min_face = atoi(m); if (t) q->threshold = atoi(t); return ioctl(fd, what, q); }
++#define ioctl asked
++#define ppp_faces_look unused_look
++#include "../src/faces.c"
++#undef ppp_faces_look
++#undef ioctl
++static double now(clockid_t k) { struct timespec t; clock_gettime(k, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
++static int by(const void *a, const void *b) { const double d = *(const double *) a - *(const double *) b; return (d > 0) - (d < 0); }
++static struct { double wall[4096], cpu[4096]; int n; } T[2]; /* the block, the net */
++static int seen[2], both, angles[4][4], done; static double off, wide, high, shift[2];
++static double mid(double *v, int n) { if (!n) return 0; qsort(v, n, sizeof *v, by); return v[n / 2]; }
++static int most(const Face *f, int n) { int k = -1; for (int i = 0; i < n; i++) if (f[i].score >= .7f && (k < 0 || f[i].w * f[i].h > f[k].w * f[k].h)) k = i; return k; }
++void ppp_faces_look(PppCamera *c, Buf *b, gint64 t)
++{
++	static struct Faces *s; if (!s) { s = g_new0(struct Faces, 1); s->fd = open("/dev/camfd", O_RDWR | O_CLOEXEC); if (s->fd < 0) { printf("/dev/camfd: %s\n", g_strerror(errno)); exit(1); } s->w = 320; s->h = c->film ? 192 : 256; s->pic = g_malloc((size_t) s->w * s->h * 3); s->net = face_new(s->w, s->h); s->turn = -1; }
++	if (t < s->next || c->settle || c->white <= 0 || done >= 4096) return; s->next = t + 250000;
++	s->base = c->m->front && c->rot == 1 ? 3 : c->rot; s->cut = cut_of(c); s->at = t; s->b = b; s->rg = c->rg; s->bg = c->bg; s->gain = b->gain; s->zoom = MAX(c->zoom, 1); s->k = 1 / MAX(c->white, .015f); s->x0 = c->roix; s->y0 = c->roiy;
++	Face f[2][MANY]; int turn[MANY], n[2]; double w0 = now(CLOCK_MONOTONIC), p0 = now(CLOCK_THREAD_CPUTIME_ID); n[0] = block(c, s, f[0], turn); T[0].wall[T[0].n] = now(CLOCK_MONOTONIC) - w0; T[0].cpu[T[0].n++] = now(CLOCK_THREAD_CPUTIME_ID) - p0;
++	if (n[0] < 0) { puts("the block cannot look: no picture for it, or no answer (dmesg)"); exit(1); }
++	if (s->turn < 0) s->turn = s->base; if ((s->turn & 1) == (s->w > s->h)) { const int w = s->w; s->w = s->h; s->h = w; face_turn(s->net); }
++	w0 = now(CLOCK_MONOTONIC); p0 = now(CLOCK_THREAD_CPUTIME_ID); look(c, s); n[1] = face_find(s->net, s->pic, s->w * 3, KNOWN, f[1], MANY); lay(f[1], n[1], R[s->turn], s->w, s->h); T[1].wall[T[1].n] = now(CLOCK_MONOTONIC) - w0; T[1].cpu[T[1].n++] = now(CLOCK_THREAD_CPUTIME_ID) - p0;
++	const int a = most(f[0], n[0]), e = most(f[1], n[1]), at = s->turn; gboolean same = FALSE; seen[0] += a >= 0; seen[1] += e >= 0;
++	if (a >= 0 && e >= 0 && near(&f[0][a], &f[1][e])) { const Face *x = &f[0][a], *y = &f[1][e]; const float *r = R[at], dx = (x->x - y->x) / y->w, dy = (x->y - y->y) / y->h; same = TRUE; both++; off += hypotf(dx, dy); wide += x->w / y->w; high += x->h / y->h; shift[0] += dx * r[2] + dy * r[3]; shift[1] += dx * r[0] + dy * r[1]; angles[at][((s->run.face[a][3] & 511) + 45) / 90 & 3]++; }
++	const char *ev = g_getenv("EVERY"); if (done++ % MAX(ev ? atoi(ev) : 1, 1) == 0) {
++		printf("block %d in %4.1f ms (%.1f of it the block)", n[0], T[0].wall[T[0].n - 1], s->run.us / 1e3); if (a >= 0) printf(": %.3f %.3f size %.3f, angle %d, sure %d", f[0][a].x, f[0][a].y, f[0][a].w, s->run.face[a][3] & 511, s->run.face[a][2] >> 9 & 15);
++		printf(" | net %d in %4.1f ms, turn %d", n[1], T[1].wall[T[1].n - 1], at); if (e >= 0) printf(": %.3f %.3f size %.3f, sure %.2f", f[1][e].x, f[1][e].y, f[1][e].w, f[1][e].score); puts(same ? " | the same" : a >= 0 && e >= 0 ? " | DIFFERENT" : a >= 0 ? " | only the block" : e >= 0 ? " | only the net" : ""); }
++	if (e < 0) { static const int next[4] = { 1, 2, 3, 0 }; s->turn = next[at]; }
++}
++int main(int argc, char **v)
++{
++	setvbuf(stdout, NULL, _IOLBF, 0); if (argc < 3) { puts("face-pair CAMERA photo|FILM [SECONDS] [ZOOM] [TURN]"); return 2; } const int film = strcmp(v[2], "photo") ? atoi(v[2]) : -1, secs = argc > 3 ? atoi(v[3]) : 20; GError *e = NULL;
++	if (film >= 0) ppp_film_choose(film); PppCamera *c = ppp_camera_new(atoi(v[1]), film >= 0, &e); if (!c) { puts(e->message); return 1; } ppp_camera_set_rotation(c, argc > 5 ? atoi(v[5]) : 1); if (argc > 4) ppp_camera_set_zoom(c, atof(v[4]));
++	for (int i = 0; i < secs * 100; i++) { g_usleep(10000); g_main_context_iteration(NULL, FALSE); } ppp_camera_free(c); if (!done) { puts("no looks: is the camera running?"); return 1; }
++	printf("\n%d looks; a face: the block %d, the net %d, both the same one %d\n", done, seen[0], seen[1], both);
++	for (int k = 0; k < 2; k++) printf("%s: %.1f ms in the middle, %.1f at worst; of a processor %.1f\n", k ? "the net  " : "the block", mid(T[k].wall, T[k].n), T[k].wall[T[k].n - 1], mid(T[k].cpu, T[k].n));
++	if (both) { printf("the block's frame against the net's: %.2f as wide, %.2f as high; middles %.3f of a face apart, on the whole %+.3f towards the chin, %+.3f across\n", wide / both, high / both, off / both, shift[0] / both, shift[1] / both); puts("the block's angle (0, 90, 180, 270) for each turn of the net:"); for (int t = 0; t < 4; t++) printf("  turn %d: %d %d %d %d\n", t, angles[t][0], angles[t][1], angles[t][2], angles[t][3]); }
++	return 0;
++}
+diff --git a/tools/test-fd.c b/tools/test-fd.c
+new file mode 100644
+index 0000000..eff297d
+--- /dev/null
++++ b/tools/test-fd.c
+@@ -0,0 +1,55 @@
++/* The block that looks for faces (/dev/camfd), without it and without a camera: test-fd FACE.bgr W H, as test-faces, whose scenes these are. In
++ * place of the block the net looks at the grey picture in all four turns and answers in the block's words, so the picture, the turns, the way
++ * from the block's answer to the screen and who is asked when are checked; the angle is counted both ways round. What the real block said of
++ * drawn faces comes first. */
++#define _GNU_SOURCE
++#include "../src/camera-private.h"
++#include "../src/camfd.h"
++static int block_ioctl(int fd, unsigned long what, struct camfd_run *q); static int looks, blind, liar, way = 1;
++#define ioctl block_ioctl
++#define open(...) dup(0)
++#include "../src/faces.c"
++#undef ioctl
++#undef open
++static int block_ioctl(int fd, unsigned long what, struct camfd_run *q)
++{
++	const int w = q->size == CAMFD_320x240 ? 320 : 427, h = 240; const guint8 *p = (const guint8 *) (guintptr) q->image; float best = .6f; q->count = q->result = 0; looks++; if (blind) return 0; if (liar) { q->count = 1; q->face[0][0] = 100; q->face[0][1] = 90; q->face[0][2] = 9 << 9 | 50; q->face[0][3] = 0; return 0; }
++	for (int t = 0; t < 4; t++) {
++		const float *r = R[t]; const int W = r[0] ? 448 : 256, H = r[0] ? 256 : 448, uw = r[0] ? w : h, uh = r[0] ? h : w; FaceNet *n = face_new(W, H); guint8 *b = g_malloc0(W * H * 3); Face f;
++		for (int y = 0; y < uh; y++) for (int x = 0; x < uw; x++) { const float u = (x + .5f) / uw, v = (y + .5f) / uh; memset(b + (y * W + x) * 3, p[(int) ((r[1] * u + r[3] * v + r[5]) * h) * q->stride + (int) ((r[0] * u + r[2] * v + r[4]) * w)], 3); }
++		if (face_find(n, b, W * 3, best, &f, 1)) { best = f.score; lay(&f, 1, r, uw, uh); const float size = r[0] ? f.w * w : f.h * h; q->count = 1; q->face[0][0] = lrintf(f.x * w + .08f * size * r[2]); q->face[0][1] = lrintf(f.y * h + .08f * size * r[3]); q->face[0][2] = 9 << 9 | (int) size; q->face[0][3] = 1 << 9 | (way * t * 90 + 360) % 360; }
++		face_free(n); g_free(b); }
++	return 0;
++}
++/* drawn faces, 320x240: what the block said (27.12.2026) and where the net sees the same; upright, upside down */
++static int said(void)
++{
++	static const int A[8][5] = { { 159, 134, 95, 0 }, { 160, 126, 36, 0 }, { 159, 130, 53, 0 }, { 239, 160, 63, 0 }, { 229, 151, 71, 0 }, { 79, 89, 54, 0 }, { 80, 99, 57, 0 }, { 161, 106, 90, 180 } }, B[8][4] = { { 161, 127, 90, 118 }, { 160, 124, 38, 48 }, { 161, 125, 55, 73 }, { 240, 155, 62, 81 }, { 230, 145, 69, 93 }, { 80, 85, 54, 74 }, { 81, 95, 64, 81 }, { 160, 112, 90, 112 } }; int bad = 0;
++	for (int i = 0; i < 8; i++) for (int lying = 0; lying < 2; lying++) { /* the same picture turned by a quarter: x to the right becomes y down */
++		const int *a = A[i], *b = B[i]; Face f; const guint32 q[4] = { lying ? 240 - a[1] : a[0], lying ? a[0] : a[1], a[2], (a[3] + 90 * lying) % 360 }; const float W = lying ? 240 : 320, H = lying ? 320 : 240, x = lying ? 240 - b[1] : b[0], y = lying ? b[0] : b[1], w = b[2 + lying], h = b[3 - lying];
++		const int t = block_face(q, a[3] ? 1 : 3, W, H, &f); const float off = hypotf(f.x * W - x, f.y * H - y) / b[2]; const gboolean ok = off < .06f && fabsf(f.w * W / w - 1) < .13f && fabsf(f.h * H / h - 1) < .13f && (t & 1) == lying; bad += !ok; printf("%s drawn face %d%s: off by %.3f of its width, %.2f x %.2f of the size, turn %d\n", ok ? "ok " : "BAD", i, lying ? " lying" : "", off, f.w * W / w, f.h * H / h, t); }
++	return bad;
++}
++static int wrong;
++static void look_fd(PppCamera *c, Buf *b, gint64 t)
++{
++	const PppEngine *e = c->m->eng; if (b->raw && !c->film && !b->whole) { b->map = g_malloc0((size_t) c->stride * c->h); for (int y = 0; y < c->h; y++) for (int x = 0; x < c->w; x++) b->map[(size_t) y * c->stride + 2 * x] = b->raw[(size_t) y * c->rstride + x + x / 4]; b->whole = TRUE; }
++	if (c->film && !c->quarter) { const int w = e->w / 4 & ~1, h = e->h / 4 & ~1; c->quarter = g_malloc0(w * h * 2); for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) for (int k = 0; k < 4; k++) { const int X = c->m->ox + 4 * x + 1 + (k & 1) * 2; c->quarter[y * w + x] += b->raw[(size_t) (c->m->oy + 4 * y + (k & 2)) * c->rstride + X + X / 4]; } }
++	ppp_faces_look(c, b, t);
++}
++static guint some(PppCamera *c, Buf *b, int n) { struct Faces *s = c->faces; const guint was = s->nets; while (n--) { s->next = 0; g_mutex_lock(&c->lock); ppp_faces_look(c, b, g_get_monotonic_time()); g_mutex_unlock(&c->lock); while (g_atomic_int_get(&s->busy)) g_usleep(1000); } return s->nets - was; }
++/* It is followed by the block alone, and stays where the net had put it; what the block loses the net still sees; what only the block sees is nobody */
++static void free_fd(PppCamera *c)
++{
++	struct Faces *s = c->faces; Buf *b = s->b; const guint first = s->nets; const float x = c->roix, y = c->roiy, w = c->faced; const guint near_ = some(c, b, 3); const float off = hypotf(c->roix - x, (c->roiy - y) * c->m->eng->h / c->m->eng->w) / w, big = c->faced / w;
++	blind = 1; const guint lost = some(c, b, 3); blind = 0; const gboolean there = c->faced > 0; ppp_subject(c, 0, 0, 0, 0); s->n = s->hits = 0; if (c->quarter) memset(c->quarter, 0, (size_t) (c->m->eng->w / 4 & ~1) * (c->m->eng->h / 4 & ~1) * 2); if (b->map) memset(b->map, 0, (size_t) c->stride * c->h); if (b->raw) memset(b->raw, 0, (size_t) c->rstride * c->h);
++	liar = 1; const guint asked = some(c, b, 6); liar = 0; const gboolean ok = first <= 3 && !near_ && off < .1f && big > .85f && big < 1.15f && lost == 3 && there && asked == 1 && c->faced <= 0; wrong += !ok;
++	if (!ok) printf("BAD the net looked %u times until it was found, %u of 3 while followed (moved by %.2f, size %.2f), %u of 3 while the block was blind, still there: %d; asked %u times about nobody, believed: %d\n", first, near_, off, big, lost, there, asked, c->faced > 0);
++	ppp_faces_free(c); g_clear_pointer(&c->quarter, g_free);
++}
++#define ppp_faces_look look_fd
++#define ppp_faces_free free_fd
++#define main scenes
++#include "test-faces.c"
++#undef main
++int main(int n, char **v) { int bad = said(); for (way = 1; way >= -1; way -= 2) bad += scenes(n, v); printf("%d looks of the block; %s\n", looks, bad + wrong ? "BAD" : "all is well"); return bad + wrong != 0; }
+-- 
+2.50.1
+

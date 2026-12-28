@@ -1,0 +1,63 @@
+From b72ed755bcb29148a52b8cacd705ad7907370df0 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Mon, 28 Dec 2026 00:23:39 +0000
+Subject: [PATCH] The camera stops whenever the screen goes off, also over the
+ lock screen
+
+---
+ src/window.vala | 18 +++++++++++++++++-
+ 1 file changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/src/window.vala b/src/window.vala
+index ff17d36..e22f98a 100644
+--- a/src/window.vala
++++ b/src/window.vala
+@@ -12,6 +12,7 @@ interface CameraPpp.Feedback : DBusProxy {
+ [DBus (name = "org.gnome.ScreenSaver")]
+ interface CameraPpp.ScreenSaver : DBusProxy {
+ 	public abstract async void set_active (bool active) throws Error;
++	public signal void active_changed (bool active);
+ }
+ 
+ public class CameraPpp.Window : Adw.ApplicationWindow {
+@@ -73,6 +74,8 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 	private const int HOME_BAR = 15; /* PHOSH_HOME_BAR_HEIGHT */
+ 	private string? last_path;
+ 	private bool locked;           /* over the lock screen */
++	private ScreenSaver? saver;
++	private bool dark;             /* the screen is off */
+ 	private string[] taken = {};   /* since then, newest first */
+ 	private SensorProxy? sensor;
+ 	private Feedback? feedback;
+@@ -567,6 +570,19 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 		} catch (Error e) {
+ 			message ("no orientation sensor: %s", e.message);
+ 		}
++		/* "suspended" does not come if the screen goes off within seconds of the start, nor to a layer: the camera ran on in the dark */
++		try {
++			saver = yield Bus.get_proxy (BusType.SESSION, "org.gnome.ScreenSaver", "/org/gnome/ScreenSaver");
++			saver.active_changed.connect ((off) => {
++				dark = off;
++				if (off)
++					stop ();
++				else if (!suspended)
++					start ();
++			});
++		} catch (Error e) {
++			message ("no word of the screen: %s", e.message);
++		}
+ 	}
+ 
+ 	private void buzz () {
+@@ -954,7 +970,7 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
+ 
+ 	/* ---- camera ---- */
+ 	private void start () {
+-		if (camera != null)
++		if (camera != null || dark)
+ 			return;
+ 		show_kinds ();
+ 		Ppp.film_ten (settings.hdr);
+-- 
+2.50.1
+

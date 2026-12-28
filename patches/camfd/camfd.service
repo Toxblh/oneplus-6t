@@ -1,0 +1,14 @@
+# /etc/systemd/system/camfd.service: loaded late and not from modules-load.d. If the phone dies while the block is touched for the first
+# time, the mark stays and the next start leaves it alone: rm /var/lib/camfd.loading to try again.
+[Unit]
+Description=Hardware face finder of the camera (camfd)
+After=multi-user.target
+ConditionPathExists=!/var/lib/camfd.loading
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'touch /var/lib/camfd.loading && sync; /sbin/modprobe camfd_node && /sbin/modprobe camfd; r=$?; rm -f /var/lib/camfd.loading; exit $r'
+
+[Install]
+WantedBy=graphical.target
