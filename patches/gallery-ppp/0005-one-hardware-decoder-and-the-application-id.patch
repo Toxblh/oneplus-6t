@@ -1,0 +1,32 @@
+One hardware decoder at a time: thumbnails of films are made in software. Player and thumbnail each opened one for
+a film just taken; the video firmware stopped answering until the reboot (28.12.2026). And the window has the id
+ru.toxblh.GalleryPPP when started with a file: phosh did not find the application 'gallery-ppp'.
+
+diff --git a/src/app.c b/src/app.c
+index 09be451..b9806de 100644
+--- a/src/app.c
++++ b/src/app.c
+@@ -690,6 +690,7 @@ static void gp_app_init(GpApp *a) {}
+ int gp_main(int argc, char **argv, double t0_ms, void (*splash_done)(void), int primary, int show_now) {
+ 	gp_t0_ms = t0_ms; gp_marks = g_getenv("GPPP_MARK") != NULL;
+ 	GP_MARK("core-loaded");
++	g_set_prgname(APP_ID); /* the window takes its application id from here: by the name of the program the shell finds no application */
+ 	A.splash_done = splash_done;
+ 	A.trash = g_array_new(FALSE, FALSE, sizeof(Trashed));
+ 	A.lib = gp_lib_new();
+diff --git a/src/lib.c b/src/lib.c
+index d65ff38..76127e5 100644
+--- a/src/lib.c
++++ b/src/lib.c
+@@ -291,9 +291,9 @@ static gboolean thumb_video_try(GpLib *l, Job *j, GpItem *it, gboolean software)
+ }
+ static gboolean thumb_video(GpLib *l, Job *j, GpItem *it) {
+ 	if (!j->size) return FALSE; /* an empty file: nothing to try */
+-	g_mutex_lock(&l->video_lock); /* one at a time: there is one hardware decoder */
++	g_mutex_lock(&l->video_lock); /* one at a time, and never in hardware: that is the player's. Two decoders at once stopped the video firmware until a reboot */
+ 	gst_init(NULL, NULL);
+-	gboolean ok = thumb_video_try(l, j, it, FALSE) || thumb_video_try(l, j, it, TRUE);
++	gboolean ok = thumb_video_try(l, j, it, TRUE);
+ 	g_mutex_unlock(&l->video_lock);
+ 	return ok;
+ }

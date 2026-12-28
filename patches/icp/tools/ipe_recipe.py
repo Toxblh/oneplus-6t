@@ -19,7 +19,7 @@ import argparse, hashlib, math, struct, sys
 LIB_SHA = '9b4ef981c6d19ffccdf3a100f1201eca029320417bb8ae34f6314d5cd4214292'   # OxygenOS 11.1.2.2, 32 bit
 MAGIC, VERSION, HEADER = 0x52455049, 1, 40
 CFGIO, IQ = 0x4b8, 0xa04
-NV12, P010, TP10 = 20, 19, 18
+NV12, P010, TP10, PD10 = 20, 19, 18, 10
 # enum ipe_prog_set, program types of the firmware
 PRELTM, POSTLTM, ANR, TF, ICA1, ICA2 = 0, 1, 2, 6, 10, 11
 T_ICA1, T_ICA2, T_GAMMA, T_ASF_LUT, T_ANR, T_TF, T_GENERIC = 9, 10, 12, 14, 18, 19, 20
@@ -165,9 +165,10 @@ class Tuning:
             i = u32(s.d, o); s.sym[i] = (s.d[o + 4:o + 36].split(b'\0')[0].decode(), *struct.unpack_from('<2I', s.d, o + 56)); s.order.append(i); o += 64
         s.base = o
     def data(s, i): _, o, n = s.sym[i]; return s.d[s.base + o:s.base + o + n]
-    def module(s, name, gain):
-        """default mode of a module -> (its fixed part, the region tuned for the sensor gain nearest to `gain`)"""
-        root = s.data(next(i for i in s.order if s.sym[i][0] == name)); d = root
+    def module(s, name, gain, mode=0):
+        """mode of a module, 0: the default, 1: video of the first sensor mode that has one (IMX519)
+        -> (its fixed part, the region tuned for the sensor gain nearest to `gain`)"""
+        root = s.data([i for i in s.order if s.sym[i][0] == name][mode]); d = root
         while True:
             # every level: records {trigger ranges, count, first child}; only the light level has several
             i = u32(d, len(d) - 4); d = s.data(i)
@@ -277,30 +278,32 @@ class Lib:
         o = s.alloc(0x7000); s.wr(o + section, 1, 1); s.uc.mem_write(o + cct, parts[0]); s.uc.mem_write(o + reserve, parts[1]); s.wr(s.inp + 0x9c4, o)
 
     @staticmethod
-    def stronger(tuning, luma, limits, chroma):
+    def stronger(tuning, luma, limits, chroma, radius=0):
         """The full pass of the factory does not clean light at all: the radius of its filter is 0 there and 4 in the passes of the small
         pictures. luma: the radius, 0..4; limits, chroma: times what may differ in a neighbour that is averaged, for light and for colour"""
         root, cct = map(bytearray, tuning); put = lambda b, o, f, v: struct.pack_into('<' + f, b, o, v)
         if luma: put(cct, 8 + 4 * 12, 'f', luma); put(root, 0x40 + 4 * 16, 'I', 0)      # and the even weights of the small passes
+        if radius: put(cct, 8 + 4 * 27, 'f', radius); put(root, 0x40 + 4 * 16, 'I', 1)  # a wider filter for colour; only with the weights of the full pass
         for k, at, top in ((limits, 339, 1023), (limits, 376, 255), (limits, 407, 255), (chroma, 438, 1023), (chroma, 467, 255), (chroma, 498, 255)):
             for i in range(17): o = 8 + 4 * (at + i); put(cct, o, 'f', min(struct.unpack_from('<f', cct, o)[0] * k, top))
         return bytes(root), bytes(cct)
 
-    def anr(s, w, h, tuning, luma=0, limits=1, chroma=1, passes=1):
+    def anr(s, w, h, tuning, luma=0, limits=1, chroma=1, radius=0, passes=1):
         t = s.this; dims = s.put(words(w, h)); s.wr(t + 8, 1); assert not s.call(0x160ae8, t)
-        root, cct = s.stronger(tuning, luma, limits, chroma); s.oem(0x4664, 0x6830, 0x6824, cct[8:], root[0x40:0x3d0]); s.wr(t + 0x1530, 1)
+        root, cct = s.stronger(tuning, luma, limits, chroma, radius); s.oem(0x4664, 0x6830, 0x6824, cct[8:], root[0x40:0x3d0]); s.wr(t + 0x1530, 1)
         s.wr(t + 0x58, passes, 0, 10); s.wr(t + 0x90, dims, dims, t + 0x1534)      # 10 bit
         assert not s.call(0x161614, t, s.inp), 'ANR calculation failed'
         s.call(0x160bd0, t, s.inp); s.call(0x160d9c, t, s.inp)
         return [s.rec[9 * p:9 * p + 9] for p in range(passes)], [s.rd(s.iq + 0x180 + 0x38 * p, 14) for p in range(passes)]
 
-    def tf(s, w, h, tuning):
+    def tf(s, w, h, tuning, passes=1):
         t = s.this; s.wr(t + 8, 1); assert not s.call(0x1762a8, t); i = t + 0x28
         root, cct = tuning; s.oem(0x3388, 0x4520, 0x4518, cct[8:], root[0x58:0x198]); s.wr(t + 0x69c, 1)
-        s.wr(i + 0x2c, w, h, 1); s.wr(i + 0x3c, 1, 5); s.wr(i + 0x48, fbits(1.0)); s.wr(i + 0x5c, s.iq + 0x994, s.iq + 0x260)
+        s.wr(i + 0x2c, w, h, passes); s.wr(i + 0x3c, 1, 5); s.wr(i + 0x48, fbits(1.0)); s.wr(i + 0x5c, s.iq + 0x994, s.iq + 0x260)
         assert not s.call(0x176d6c, t, s.inp), 'TF calculation failed'
-        s.wr(s.iq + 0x180, 1); s.call(0x17776c, t, s.inp); s.call(0x176394, t, s.inp)
-        return s.rec[:1], s.rd(s.iq + 0x260, 86)
+        for k in range(passes): s.wr(s.iq + 0x180 + 0x38 * k, 1)
+        s.call(0x17776c, t, s.inp); s.call(0x176394, t, s.inp)
+        return [s.rec[k:k + 1] for k in range(passes)], [s.rd(s.iq + 0x260 + 0x158 * k, 86) for k in range(passes)]
 
     def asf(s, tuning, strength):
         f = list(struct.unpack('<1014f', tuning[1][:0xfd8]))
@@ -320,6 +323,37 @@ class Lib:
 
 
 # --------------------------------------------------------------------------- recipe
+
+# words of the TF settings, 86 a pass; the firmware makes TF_CONFIG_0 and _1 out of the first ones
+TF_WORDS = ('EN invalidMctfp disOutInd disUseInd disLumaGhost disChromaGhost smear anrDecY anrDecC enableLNR nEstL nEstC padRefl sadMode sadC5x3 '
+            'lnrShY lnrShC isDCI indDominate fsRank fsLpf takeOof sameBlend fsFreeY fsFreeC oofConf blendMode enIndDec indDec invW dithY dithCb dithCr '
+            'useAnroAsImg useImgAsMctfp erode dilate prng lnrH lnrV lnrSH lnrSV enTConf tConf').split() + [f'{n}{i}' for n in ('A1Y', 'A1C') for i in range(9)]
+
+PAST4 = 125, 91, 144        # weights of the reduction of the past picture by 4, ds4to1v10_ipe of the tuning file, the same for all
+
+def tf_alone(tuning, k):
+    """the settings of small pass k for the full one: it looks for motion itself, while the full pass of the factory asks the small ones"""
+    root, cct = map(bytearray, tuning); n, m = (len(cct) - 8) // 4, 80
+    cct[12:8 + n] = cct[12 + k * n:8 + (k + 1) * n]; root[0x5c:0x58 + m] = root[0x5c + k * m:0x58 + (k + 1) * m]
+    return bytes(root), bytes(cct)
+
+def tf_range(rec, lo, hi):
+    """the difference up to which a point stands still (node 8) and from which it moves (node 0), of 1023. The default settings have
+    20 and 307, whatever tf_limits() says: there the limits are multiplied by 0 (bits 0-4 and 15-19) and these are added (5-14, 21-31, in halves)"""
+    out = []
+    for kind, reg, v in rec:
+        v = list(v); at = (0x2f54 - reg) // 4; v[at:at + 9] = [int(lo * 2) << 5 | int(hi * 2) << 21] * 9; out.append((kind, reg, v))
+    return out
+
+def tf_limits(rec, limits):
+    """what may differ from the past picture and still count as standing still: Y, U, V of 1023, one for all brightnesses"""
+    out = []
+    for kind, reg, v in rec:
+        v = list(v); at = (0x2eb4 - reg) // 4
+        one = limits[0] | limits[1] << 12 | limits[2] << 22
+        v[at:at + 17] = [one] * 17; v[at + 30:at + 32] = [one] * 2; out.append((kind, reg, v))      # 2f2c, 2f30: not above, not below
+    return out
+
 
 class Recipe:
     def __init__(s): s.b = bytearray(); s.progs = []; s.tables = []
@@ -351,7 +385,11 @@ class Recipe:
 def image(fmt, w, h): st = {P010: 2 * w, TP10: (w + 2) // 3 * 4}.get(fmt, w); st = (st + 63) & ~63; return words(fmt, w, h, *[0] * 10, st, h, st, h // 2, *[0] * 4)
 
 
-def make(blob, w, h, anr=None, tf=None, asf=None, bands=0, out=None, sharp=.5, blend=.88, gain=16, ten=False, past=TP10, gamma=None, clean=(0, 1, 1), passes=1):
+def packed(w, h):
+    """PD10, 8 bytes for 2 x 2 points, one plane: the only format of small past pictures; only the IPE itself reads them"""
+    return words(PD10, w, h, *[0] * 10, (4 * w + 255) & ~255, h // 2, 0, 0, *[0] * 4)
+
+def make(blob, w, h, anr=None, tf=None, asf=None, bands=0, out=None, sharp=.5, blend=.88, gain=16, ten=False, past=TP10, gamma=None, clean=(0, 1, 1, 0), passes=1, limits=None, words_tf=(), pyramid=False, span=None):
     """anr, tf, asf: Tuning.module(); bands: number of ICA matrices, 0 = no warp;
     gamma: curves of R, G, B after the cleaning; out: output size; the warp has to be on if its proportions are not those of the input"""
     assert not (tf and not anr), 'TF works only together with ANR in the same pass'
@@ -378,8 +416,17 @@ def make(blob, w, h, anr=None, tf=None, asf=None, bands=0, out=None, sharp=.5, b
         r.cdm(ICA2, T_ICA2, [('dmi', 0x1608, 1, ica_table([still] * bands, w, h, ow, oh))])
     if anr:
         for k, (rec, q) in enumerate(zip(*Lib(blob).anr(w, h, anr, *clean, passes))): r.cdm(ANR + k, T_ANR, rec); put(0x180 + 0x38 * k, 1, *q[1:])
-    if tf: rec, q = Lib(blob).tf(w, h, tf); r.cdm(TF, T_TF, rec); put(0x260, 1, *q[1:])
-    if tf:
+    if tf and pyramid:                                      # as the factory: the small passes find what moves and tell the next one
+        for k in range(1, passes): ports[4 + k] = ports[10 + k] = packed(*struct.unpack_from('<2I', ports[k], 4))
+        cfgio = b''.join(ports) + cfgio[14 * 0x54:]
+        for k, (rec, q) in enumerate(zip(*Lib(blob).tf(w, h, tf, passes))):
+            r.cdm(TF + k, T_TF, rec); put(0x260 + 0x158 * k, 1, 0, *q[2:])
+            put(0x26c + 0x158 * k, k == passes - 1)         # ask the smaller pass; the smallest has nobody to ask. The library leaves this off
+            if k: put(0x7c8 + 20 * (k - 1), *PAST4)
+        put(0x260 + 0x88, 0)
+    elif tf:
+        (rec,), (q,) = Lib(blob).tf(w, h, tf); r.cdm(TF, T_TF, tf_range(tf_limits(rec, limits) if limits else rec, *span or (20, 307)))
+        put(0x260, 1, 0, 1, 1, *q[4:])                      # past picture valid, nothing told and nobody asked
         # The factory full pass hardly blends (6/256) and takes the frame itself for the previous one: the work is done in
         # the DS4 and DS16 passes, which we do not have. So: the real reference, and a share that grows with stillness.
         put(0x260 + 0x88, 0); put(0x260 + 0x58, 1)          # the same share for all frequencies: less noise left, no worse trails
@@ -392,6 +439,7 @@ def make(blob, w, h, anr=None, tf=None, asf=None, bands=0, out=None, sharp=.5, b
         for o, t, dark in ((0xb0, L, .67), (0xd4, C, .8)):
             c = [x + (g - i) * (y - x) for x, y in zip(t[i], t[i + 1])]; k = max(g - 4, 0)     # real noise beyond gain 16 looks like slight motion
             put(0x260 + o, *[round(256 * blend * x) for x in (0, 0, 0, 0, .27 * k, dark * k, *c)])
+    for name, v in words_tf: k, name = (int(name[0]), name[2:]) if name[1] == '.' else (0, name); put(0x260 + 0x158 * k + 4 * TF_WORDS.index(name), v)
     if asf:
         rec, q = Lib(blob).asf(asf, sharp); put(0x890, *q)
         r.cdm(POSTLTM, T_GENERIC, [x for x in rec if x[0] == 'reg']); r.cdm(POSTLTM, T_ASF_LUT, [x for x in rec if x[0] == 'dmi'])
@@ -424,6 +472,8 @@ def test():
     k = cs_regs([1, 1]); assert len(k) == 42 and k[8:16] == [683 | 683 << 16] * 8 and KNEES == sorted(KNEES) and len(KNEES) == 16
     r = Recipe(); r.cdm(POSTLTM, T_GAMMA, [('dmi', 0x6008, k, gamma_table([0, 1])) for k in (1, 2, 3)]); b = r.build(b'1234', b'1234', b'1234', 5)
     c = set_gamma(b, [[0, 1], [0, .5], [.5, 1]]); at = gamma_at(c); assert [u32(c, a + 4 * 235) & 1023 for a in at] == [502, 940, 940] and [u32(c, a + 64) & 1023 for a in at] == [64, 502, 64]
+    root = bytes(0x58) + b''.join(words(p, *[p * 100 + i for i in range(1, 20)]) for p in range(4)); cct = bytes(8) + b''.join(words(p, *[p * 1000 + i for i in range(1, 281)]) for p in range(4))
+    a, c = tf_alone((root, cct), 2); assert len(a) == len(root) and len(c) == len(cct) and u32(a, 0x58) == 0 == u32(c, 8) and u32(a, 0x5c) == 201 and u32(c, 12) == 2001 and u32(c, 8 + 4 * 280) == 2280 and c[8 + 4 * 281:] == cct[8 + 4 * 281:]
     print('ok')
 
 
@@ -438,7 +488,13 @@ def main():
     p.add_argument('--luma', type=int, default=0, metavar='RADIUS', help='clean light in space too, radius 1..4; the factory: 0')
     p.add_argument('--luma-limits', type=float, default=1, metavar='K', help='times the factory difference of neighbours that are averaged')
     p.add_argument('--chroma-limits', type=float, default=1, metavar='K')
+    p.add_argument('--chroma', type=int, default=0, metavar='RADIUS', help='a test: a wider filter for colour, 1..4')
     p.add_argument('--passes', type=int, default=1, choices=(1, 2, 3, 4), help='clean in small pictures too, which the driver has to be given')
+    p.add_argument('--tf-mode', default='default', choices=('default', 'video1', 'video2', 'pyramid'), help='settings of the filter in time: the '
+                   'default ones; those of the factory video, of small pass 1 or 2 in the full pass; of all --passes')
+    p.add_argument('--tf-limits', type=int, nargs=3, metavar=('Y', 'U', 'V'), help='a difference that still counts as noise, of 1023')
+    p.add_argument('--tf-range', type=float, nargs=2, metavar=('STILL', 'MOVES'), help='difference up to which a point stands still and from which it moves, of 1023; the factory: 20 307')
+    p.add_argument('--tf-set', nargs='*', default=[], metavar='WORD=N', help='words of TF_WORDS for tests; 1.WORD: of pass 1')
     p.add_argument('--asf', type=float, nargs='?', const=.4, default=0, metavar='STRENGTH', help='sharpening, 1 = as the factory')
     p.add_argument('--ica', type=int, nargs='?', const=1, default=0, metavar='BANDS', help='enable the warp with 1..9 matrices')
     p.add_argument('--gamma', nargs='?', const='', metavar='FILE', help='curves after the cleaning, see gamma_curves(); no file: they change nothing')
@@ -455,11 +511,15 @@ def main():
         blob = open(a.lib, 'rb').read(); w, h = map(int, a.size.split('x'))
         if hashlib.sha256(blob).hexdigest() != LIB_SHA: sys.exit('another build of camera.qcom.so: function addresses will not match')
         if not 0 <= a.ica <= 9: p.error('1..9 matrices')
-        if not 0 <= a.luma <= 4: p.error('--luma 0..4')
+        if not (0 <= a.luma <= 4 and 0 <= a.chroma <= 4): p.error('--luma, --chroma 0..4')
+        if a.tf_range and (not 0 <= a.tf_range[0] < a.tf_range[1] < 1024 or a.tf_range[0] >= 512): p.error('--tf-range')
         if not 0 <= a.tf < 1: p.error('--tf below 1')
         if (a.anr or a.tf or a.asf) and not a.tuning: p.error('--tuning is needed')
         t = Tuning(a.tuning) if a.tuning else None; mod = lambda on, n: t.module(n, a.gain) if on else None
-        out = make(blob, w, h, mod(a.anr or a.tf, 'anr10_ipe'), mod(a.tf, 'tf10_ipe'), mod(a.asf, 'asf30_ipe'), a.ica, tuple(map(int, a.out_size.split('x'))) if a.out_size else None, a.asf, a.tf, a.gain, a.ten, {'p010': P010, 'tp10': TP10, 'nv12': NV12}[a.past], None if a.gamma is None else gamma_curves(a.gamma), (a.luma, a.luma_limits, a.chroma_limits), a.passes)
+        mtf = t.module('tf10_ipe', a.gain, a.tf_mode != 'default') if a.tf else None
+        if a.tf_mode in ('video1', 'video2'):               # and blend in time, decide by what ANR has cleaned, as the default settings do
+            mtf = tf_alone(mtf, int(a.tf_mode[-1])); a.tf_set = ['blendMode=0', 'useAnroAsImg=1', 'anrDecY=1', 'anrDecC=1', 'fsFreeY=3', 'fsFreeC=3'] + a.tf_set
+        out = make(blob, w, h, mod(a.anr or a.tf, 'anr10_ipe'), mtf, mod(a.asf, 'asf30_ipe'), a.ica, tuple(map(int, a.out_size.split('x'))) if a.out_size else None, a.asf, a.tf, a.gain, a.ten, {'p010': P010, 'tp10': TP10, 'nv12': NV12}[a.past], None if a.gamma is None else gamma_curves(a.gamma), (a.luma, a.luma_limits, a.chroma_limits, a.chroma), a.passes, a.tf_limits, [(x.split('=')[0], int(x.split('=')[1])) for x in a.tf_set], a.tf_mode == 'pyramid', a.tf_range)
     open(a.o, 'wb').write(out); print('%s: %d bytes, %d programs' % (a.o, len(out), u32(out, 36)))
 
 
