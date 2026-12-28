@@ -1,0 +1,113 @@
+From dff83b9f954f5f1106a5cf681830da2775aae9eb Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Mon, 28 Dec 2026 09:17:21 +0000
+Subject: [PATCH] Clipped windows: no torn white dots and no violet on the way
+ to white
+
+A cold window in a warm room at gain 14 came out lavender with ragged white patches, their rims dotted. How far a place is taken for
+clipped was decided by single merged pixels over 30 steps of red or blue, and on that way the balanced blue falls from three times green
+to green: the noise came out several times stronger, in dots of the mosaic. Now the mean of 3x3 decides, and over 85 steps, only where
+green is full. A clipped green is put between red and blue, not at the lesser of them; where all is clipped, as before.
+tools/test-clip.c draws such a burst and tells dots, violet and dark rings.
+---
+ src/process.c     | 17 +++++++++-------
+ tools/test-clip.c | 52 +++++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 62 insertions(+), 7 deletions(-)
+ create mode 100644 tools/test-clip.c
+
+diff --git a/src/process.c b/src/process.c
+index cf3c434..ad6418a 100644
+--- a/src/process.c
++++ b/src/process.c
+@@ -1127,8 +1127,8 @@ static void reconstruct(int t, void *p)
+ 			if (y < y0+2) continue;
+ 			float (*b)[M] = row[(y+3)%5], (*c)[M] = row[(y+2)%5], (*d)[M] = row[(y+4)%5];
+ 			float (*e)[M] = row[(y+1)%5];
+-			float avg[5][P];
+-			for (int k = 0; k < 5; k++) for (int x = G; x < w+G; x++) {
++			float avg[7][P];
++			for (int k = 0; k < 7; k++) for (int x = G; x < w+G; x++) {
+ #define COL(i) (c[k][i]+2*b[k][i]+d[k][i])
+ 				avg[k][x-G] = (COL(x-1)+2*COL(x)+COL(x+1))*(1.f/16);
+ #undef COL
+@@ -1150,11 +1150,14 @@ static void reconstruct(int t, void *p)
+ 				float hi = MAX(MAX(b[0][q-1],b[0][q+1]),MAX(c[0][q],d[0][q]));
+ 				l = CLAMP(l,MIN(lo,b[0][q]),MAX(hi,b[0][q]));
+ 				float g = l-.25f*(u+v), r = g+u, blue = g+v;
+-				/* Both unsaturated colours must support lifting a clipped green. */
+-				g += CLAMP((b[5][q]-222.f)/16.f,0.f,1.f)*MAX(MIN(r/j->rim[0],blue/j->rim[1])-g,0.f);
+-				/* Ratios are unreliable once two channels hit the sensor ceiling.
+-				 * Taper their differences instead of producing a coloured rim. */
+-				float clip = CLAMP((MIN(b[5][q],b[6][q])-205.f)/30.f,0.f,1.f);
++				/* Ratios are unreliable once two channels hit the sensor ceiling. Taper their differences instead of producing a coloured
++				 * rim, by the mean of 3x3 and slowly: on the way balanced blue falls from three times green to green, and over few steps of
++				 * single pixels the noise of a high gain tore the edge of what is clipped to white dots. */
++				const float clip = CLAMP((avg[5][x]-205.f)*(1.f/30),0.f,1.f)*CLAMP((avg[6][x]-150.f)*(1.f/85),0.f,1.f);
++				/* Both unsaturated colours must support lifting a clipped green. It lies between them: from lamp light to blue sky they change
++				 * against it by about the same factor, one up, one down. The lesser alone left a cold window in a warm room violet. */
++				const float ru = MAX(r/j->rim[0],0.f), bu = MAX(blue/j->rim[1],0.f), least = MIN(ru,bu);
++				g += CLAMP((avg[5][x]-222.f)*(1.f/16),0.f,1.f)*MAX(least+(1-clip)*(sqrtf(ru*bu)-least)-g,0.f);
+ 				r += clip*(g*j->rim[0]-r); blue += clip*(g*j->rim[1]-blue);
+ 				int i = (y-2)*W+x0+x;
+ 				j->clean[0][i] = CLAMP(r*SCALE+512.5f,0.f,65535.f);
+diff --git a/tools/test-clip.c b/tools/test-clip.c
+new file mode 100644
+index 0000000..c6bb5a6
+--- /dev/null
++++ b/tools/test-clip.c
+@@ -0,0 +1,52 @@
++/* Clipped parts of a photo against a drawn burst: a dim warm room, and in it a window with cold light that grows downwards from half of
++ * what fills green to four times it, in three tints (left to right: daylight, shade, blue sky). The colour must go over to white
++ * smoothly: no dots, no torn rims, no violet and no dark ring. SKY=1: the white balance of the first tint, daylight. FINE=1: zoomed twice, the finer
++ * grid. DIM=.2: nothing is
++ * clipped, and the picture must be the same to the byte as before a change (cmp of two out.ppm, FULL=1 writes all of it).
++ * gcc -O3 -ffast-math -w -std=gnu11 tools/test-clip.c src/process-imx519.c -lm -lpthread -o test-clip; [FINE=1] [SKY=1] [GAIN=14] [N=12] [ROWS=1] ./test-clip [out.ppm] */
++#include "../src/process.h"
++#include <math.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#define E ppp_imx519
++enum { X0 = 1300, X1 = 4300, Y0 = 500, Y1 = 3100, LANES = 3, LANE = (X1 - X0) / LANES };
++int main(int argc, char **argv)
++{
++	const int W = E.w, H = E.h, sky = getenv("SKY") != 0, all_of = getenv("FULL") != 0, fine = getenv("FINE") != 0, n = getenv("N") ? atoi(getenv("N")) : 12; const float dim = getenv("DIM") ? atof(getenv("DIM")) : 1, gain = getenv("GAIN") ? atof(getenv("GAIN")) : 14, A = .027f * gain, R = .03f + .0024f * gain * gain;
++	static const float cold[LANES][2] = { { .55f, .507f }, { .451f, .646f }, { .38f, .80f } }, lamp[2] = { .80f, .335f }; static float g[65536]; uint8_t *f[32]; srand(1);
++	for (int i = 0; i < 65536; i++) g[i] = sqrt(-2 * log((rand() + 1.) / (RAND_MAX + 2.))) * cos(6.2831853 * rand() / RAND_MAX);
++	const float *lens[3] = { E.lens_table(0), E.lens_table(1), E.lens_table(2) };
++	for (int i = 0; i < n; i++) {
++		uint16_t *o = malloc((size_t) W * H * 2); f[i] = (uint8_t *) o; const float dx = 3 * sinf(i * 1.7f), dy = 2.5f * cosf(i * 2.3f); uint32_t z = 88172645u * (i + 1) + 7;
++		for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
++			const float u = fine ? 2 * (x - (W / 4 + 8) / 16 * 16) + dx : x + dx, v = fine ? 2 * (y - (H / 4 + 8) / 16 * 16) + dy : y + dy; const int c = (y & 1) + (x & 1); float l, tint;
++			if (u > X0 && u < X1 && v > Y0 && v < Y1) { l = 120 * exp2f(3 * (v - Y0) / (Y1 - Y0)) * dim; const float *t = cold[(int) (u - X0) / LANE]; tint = c == 1 ? 1 : t[c / 2]; }
++			else { const int b = ((int) (u + 64) / 90 * 7919 + (int) (v + 64) / 70 * 104729) % 97; l = sky ? 60 + .6f * b : 6 + .2f * b; const float *t = sky ? cold[0] : lamp; tint = c == 1 ? 1 : t[c / 2]; }
++			const float gx = x * 16.f / W, gy = y * 16.f / H; const int a = gx, b = gy; const float s = gx - a, t = gy - b, *q = lens[c] + b * 17 + a; l *= tint / ((1 - t) * ((1 - s) * q[0] + s * q[1]) + t * ((1 - s) * q[17] + s * q[18]));
++			z ^= z << 13; z ^= z >> 17; z ^= z << 5; const float w = 64.5f + 4 * (l + g[z >> 16] * sqrtf(A * l + R)); o[(size_t) y * W + x] = w < 0 ? 0 : w > 1023 ? 1023 : w;
++		}
++	}
++	uint8_t *rgb = malloc((size_t) E.out_w * E.out_h * 3); PppShot s = { gain, sky ? cold[0][0] : lamp[0], sky ? cold[0][1] : lamp[1] }; s.bits = 10; s.superres = fine ? 2 : 0; PppReport r; if (E.develop(f, n, &s, rgb, &r)) return 1;
++	const int crop = (W - E.out_w) / 2; int bad = 0; printf("used %d/%d light %.3f %.3f merge %.0f of %.0f ms\n", r.used, n, r.wb_r, r.wb_b, r.ms_merge, r.ms_total);
++#define AT(x, y, c) rgb[((size_t) ((y) - crop) * E.out_w + (x) - crop) * 3 + (c)]
++	for (int k = 0; k < LANES; k++) {
++		enum { S = 40 }; const int a = X0 + k * LANE + 60, b = a + LANE - 160; long dots = 0, all = 0; float worst = 0, grain = 0; int at = 0, violet = 0, dark = 0, top = 0;
++		for (int y = Y0 + 60; y + S < Y1 - 40; y += S) { long out = 0, seen = 0; int show[3];
++			for (int x = a; x + S <= b; x += S) { /* what stands out of the median of a small place, blue against green */
++				int h[3][256] = { { 0 } }, med[3]; for (int v = y; v < y + S; v++) for (int u = x; u < x + S; u++) for (int c = 0; c < 3; c++) h[c][AT(u, v, c)]++;
++				for (int c = 0; c < 3; c++) { int q = 0; med[c] = 0; while ((q += h[c][med[c]]) < S * S / 2) med[c]++; }
++				if (x < (a + b) / 2) memcpy(show, med, sizeof med);
++				double sum = 0; for (int v = y; v < y + S; v++) for (int u = x; u < x + S; u++) { const int d = (AT(u, v, 2) - med[2]) - (AT(u, v, 1) - med[1]); out += abs(d) > 12; sum += d * d; } seen += S * S; grain = fmaxf(grain, sqrt(sum / (S * S)));
++			}
++			dots += out; all += seen; if (100.f * out / seen > worst) { worst = 100.f * out / seen; at = y; }
++			{ const int v = (show[0] < show[2] ? show[0] : show[2]) - show[1]; if (v > violet) violet = v; if (show[1] > top) top = show[1]; if (top - show[1] > dark) dark = top - show[1]; }
++			if (getenv("ROWS") && !((y - Y0 - 60) % (2 * S))) printf("   %4d light %3.0f: %3d %3d %3d  out %.2f%%\n", y, 120 * exp2f(3.f * (y + S / 2 - Y0) / (Y1 - Y0)), show[0], show[1], show[2], 100. * out / seen);
++		}
++		const int wrong = 100. * dots / all > .05 || worst > 1 || violet > 12 || dark > 6; bad |= wrong; printf("tint %d: out of place %.3f%%, worst rows %.2f%% at %d, colour rms in a place at most %.1f, violet by %d, darker again by %d%s\n", k, 100. * dots / all, worst, at, grain, violet, dark, wrong ? "  WRONG" : "");
++	}
++	if (argc > 1 && all_of) { FILE *o = fopen(argv[1], "wb"); fprintf(o, "P6 %d %d 255\n", E.out_w, E.out_h); fwrite(rgb, 3, (size_t) E.out_w * E.out_h, o); fclose(o); }
++	else if (argc > 1) { /* the window at a quarter */
++		FILE *o = fopen(argv[1], "wb"); fprintf(o, "P6 %d %d 255\n", (X1 - X0) / 4, (Y1 - Y0) / 4); for (int y = Y0; y < Y1; y += 4) for (int x = X0; x < X1; x += 4) fwrite(&AT(x, y, 0), 3, 1, o); fclose(o); }
++	return bad ? puts("BAD"), 1 : puts("ok"), 0;
++}
+-- 
+2.50.1
+
