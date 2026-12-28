@@ -1,0 +1,74 @@
+From e1b4e420677fb9d1d72f688e4e5df008f9cfccd2 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Mon, 28 Dec 2026 09:06:07 +0000
+Subject: [PATCH] Night bursts: a camera that turns away is no drift of the
+ black level, the photo no longer comes out yellow
+
+The drift was the middle of what the patches differ by from the last frame, whatever they show. With another view in them it ran into its limit of 4 steps, taken from every colour alike: most of all from blue, the weakest under lamps. Now a wide spread of the differences means another view and no drift is taken; patches are picked by both frames alike. tools/test-black.c
+---
+ src/camera.c       | 18 +++++++++++++-----
+ tools/test-black.c | 18 ++++++++++++++++++
+ 2 files changed, 31 insertions(+), 5 deletions(-)
+ create mode 100644 tools/test-black.c
+
+diff --git a/src/camera.c b/src/camera.c
+index 9f4981c..8621049 100644
+--- a/src/camera.c
++++ b/src/camera.c
+@@ -800,16 +800,24 @@ static void black_found(const Shot *s, float o[4])
+ {
+ 	float *d = g_new(float, PATCHES); for (int k = 0; k < 4; k++) { for (int i = 0; i < PATCHES; i++) d[i] = s->bk[i][k] / MAX(s->nbk, 1); o[k] = CLAMP(middle(d, PATCHES), -6, 6); } g_free(d);
+ }
+-/* The frames without light come last. How far the level had moved before is seen by the scene itself: same exposure, same light. */
++/* How far the level stood from where it was with the last frame, by the scene itself: same exposure, same light, if it is the same view. In a
++ * camera that turns away the patches differ by what they show, up and down, and the middle of that is no black level: a photo lost four
++ * steps of every colour, a fifth of its blue, and came out yellow. Noise alone spreads them by up to 3 steps from quarter to quarter at
++ * gain 16, a hand that holds still by 3; from 5 on nothing is known. Picked by both frames alike, or the middle leans to the picked one. */
++static float black_moved(float now[PATCHES][4], float last[PATCHES][4])
++{
++	float *d = g_new(float, PATCHES * 4), o = 0; int n = 0; for (int i = 0; i < PATCHES; i++) for (int k = 0; k < 4; k++) { const float a = now[i][k], b = last[i][k]; if (a > -1e5f && b > -1e5f && a + b < 120) d[n++] = a - b; }
++	if (n >= 200) { o = CLAMP(middle(d, n), -4, 4); if (d[n * 3 / 4] - d[n / 4] > 5) o = 0; } g_free(d); return o;
++}
++/* The frames without light come last. */
+ static void black_fix(Shot *s)
+ {
+-	if (!s->nbk || !s->seen || s->n < 1) return; float o[4], *d = g_new(float, PATCHES * 4), lo = 9, hi = -9; black_found(s, o); const size_t w = s->m->eng->w, h = s->m->eng->h;
++	if (!s->nbk || !s->seen || s->n < 1) return; float o[4], lo = 9, hi = -9; black_found(s, o); const size_t w = s->m->eng->w, h = s->m->eng->h;
+ 	for (int f = 0; f < s->n; f++) {
+-		int n = 0; for (int i = 0; i < PATCHES; i++) for (int k = 0; k < 4; k++) { float a = s->seen[f][i][k], b = s->seen[s->n - 1][i][k]; if (a > -1e5f && b > -1e5f && b < 60) d[n++] = a - b; }
+-		const float moved = n < 200 ? 0 : CLAMP(middle(d, n), -4, 4); lo = MIN(lo, moved); hi = MAX(hi, moved); guint16 *q = (guint16 *) s->f[f];
++		const float moved = black_moved(s->seen[f], s->seen[s->n - 1]); lo = MIN(lo, moved); hi = MAX(hi, moved); guint16 *q = (guint16 *) s->f[f];
+ 		for (size_t y = 0; y < h; y++, q += w) { const float u = (((y >> 1) * 5 + f * 3) & 7) / 8.f + .0625f; const int a = floorf(o[(y & 1) * 2] + moved + u), b = floorf(o[(y & 1) * 2 + 1] + moved + u); if (a || b) for (size_t x = 0; x < w; x += 2) { int e = q[x], g = q[x + 1]; q[x] = e < 1023 ? CLAMP(e - a, 0, 1022) : e; q[x + 1] = g < 1023 ? CLAMP(g - b, 0, 1022) : g; } }
+ 	}
+-	g_free(d); g_message("black level: R %+.2f G %+.2f %+.2f B %+.2f against the table, moved %+.2f..%+.2f", o[0], o[1], o[2], o[3], lo, hi);
++	g_message("black level: R %+.2f G %+.2f %+.2f B %+.2f against the table, moved %+.2f..%+.2f", o[0], o[1], o[2], o[3], lo, hi);
+ }
+ /* On the way every colour site is brought to the same black level. The correction is a fraction of a step, so it is dithered over
+  * rows and frames: eight frames, or eight rows of a colour, add up to the exact value. */
+diff --git a/tools/test-black.c b/tools/test-black.c
+new file mode 100644
+index 0000000..8022969
+--- /dev/null
++++ b/tools/test-black.c
+@@ -0,0 +1,18 @@
++/* A night burst in which the camera turned away: the black level must follow its own drift and not what the patches show. No camera, no phone.
++ * From the root:
++ * P="gio-2.0 epoxy egl libjpeg gstreamer-app-1.0 gstreamer-video-1.0"; gcc -O2 -w -std=gnu11 tools/test-black.c $(grep -o 'src/[a-z0-9-]*\.c' meson.build | sort -u | grep -v /camera.c) $(pkg-config --cflags --libs $P) -lm -lpthread -o /tmp/test-black */
++#include "../src/camera.c"
++static float rnd(void) { return g_random_double_range(-1, 1); }
++static void view(float o[PATCHES][4], int turned, float drift) /* lamp light, half of the patches twice as bright, noise of gain 16 */
++{
++	const float lamp[4] = { .8f, 1, 1, .3f }; for (int i = 0; i < PATCHES; i++) { const int j = (i + turned) % PATCHES; const float l = 25 + (j * 7919 % 97) * (turned ? 1.3f : 1.f); for (int k = 0; k < 4; k++) o[i][k] = l * lamp[k] + drift + 2.5f * rnd(); }
++}
++int main(void)
++{
++	g_random_set_seed(1); const Model *m = &OP6T[0]; const size_t n = (size_t) m->eng->w * m->eng->h; Shot s = { .m = m, .n = 4, .nbk = 1 }; s.seen = g_malloc0(sizeof *s.seen * 32);
++	view(s.seen[0], 301, 0); view(s.seen[1], 0, 2); view(s.seen[2], 0, -1.5f); view(s.seen[3], 0, 0); /* turned away; drifted twice; the last */
++	for (int i = 0; i < PATCHES; i++) for (int k = 0; k < 4; k++) s.bk[i][k] = 1; const float want[4] = { 1, 3, -.5f, 1 }; int bad = 0;
++	for (int f = 0; f < 4; f++) { guint16 *q = g_new(guint16, n); for (size_t i = 0; i < n; i++) q[i] = 500; s.f[f] = (guint8 *) q; }
++	black_fix(&s); for (int f = 0; f < 4; f++) { double t = 0; const guint16 *q = (guint16 *) s.f[f]; for (size_t i = 0; i < n; i++) t += 500 - q[i]; t /= n; const int ok = fabs(t - want[f]) < .4; bad += !ok; printf("frame %d: %+.2f taken away, %+.2f wanted %s\n", f, t, want[f], ok ? "ok" : "WRONG"); g_free(s.f[f]); }
++	g_free(s.seen); return bad > 0;
++}
+-- 
+2.50.1
+
