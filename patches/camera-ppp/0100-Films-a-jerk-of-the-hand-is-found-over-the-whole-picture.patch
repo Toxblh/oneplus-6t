@@ -1,0 +1,142 @@
+From db9ea4b28dca3445d172c86fdb09070f0ee6fd8b Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Mon, 28 Dec 2026 11:49:57 +0000
+Subject: [PATCH] Films: a jerk of the hand is found over the whole picture
+ first, no steps on quick diagonals
+
+On diagonals and sharp moves up or down the film went in steps. The pictures and their stamps are even; what the phone took for the
+movement was not: in the film of 10:11 a third of the steps of 50 to 150 px a picture were wrong by more than 25 px, four of five beyond
+that, nearly always too short and in the right direction. The blocks look only 56 px round the last speed, a quick hand changes it by more
+in 11 to 15 of 100 steps, and one step taken too short sends the next search to the wrong place.
+
+Now the whole picture says first where it has gone (what is finer than nine px at 1/32, compared at every shift up to 256 px across and
+224 px down), and the blocks only refine that. When no place stands out it is as before. A block without any contrast has no vote.
+
+The same films made raw again (noise and shade of the lens, three seeds, two strengths of the shade), old -> new:
+10:11, over the 401 pictures known in the iPhone's film too: jerks over 30 px 24 -> 4 (iPhone 7); off the mean of eleven pictures by
+over 40 px 26 -> 0 (iPhone 0). 10:08: 27 -> 24 and 25 -> 20, the hand itself has 22 and 12. The calm film: 1 -> 0 and 3 -> 2.5.
+Not yet filmed with on the phone.
+
+Cost: steady_motion 0.60 -> 1.13 ms on a big core, 2.68 -> 4.65 ms on a little one, 30 times a second.
+
+test-calm: quick moves on the diagonal in poor light, 87 of 119 steps wrong before, none now. Its noise ran over as a whole number and
+was a darkening, not a noise.
+---
+ src/steady.c      | 38 +++++++++++++++++++++++++++++++++-----
+ tools/test-calm.c | 16 ++++++++++++++--
+ 2 files changed, 47 insertions(+), 7 deletions(-)
+
+diff --git a/src/steady.c b/src/steady.c
+index d876004..0faa948 100644
+--- a/src/steady.c
++++ b/src/steady.c
+@@ -38,18 +38,46 @@ static int together(const guint8 *p4, const guint8 *q4, int W4, int H4, int W8,
+ 	for (int v = -1; v <= 1; v++) for (int u = -1; u <= 1; u++) if (c[v + 2][u + 2] < c[v4 + 2][u4 + 2]) { u4 = u; v4 = v; }
+ 	const long *m = &c[v4 + 2][u4 + 2]; d[0] = 4 * (2 * (pu + bu) + u4 + top3(m[-1], m[0], m[1])); d[1] = 4 * (2 * (pv + bv) + v4 + top3(m[-5], m[0], m[5])); d[2] = 0; return TRUE;
+ }
++/* Where the picture as a whole has gone, whatever it did before. In a jerk of the hand the speed changes by more than the 56 px
++ * the blocks look round the last one, and in noise and smear they held on to what stands still in every picture, the shade of the lens: a third of the quick
++ * steps came out far too short, the next search began from there, and the film got what was missing as a jolt. So all that is finer than nine px at half their scale is compared at every shift up to a ninth of the width and a sixth of
++ * the height. Believed when no other place comes near. */
++#ifdef __ARM_NEON
++static int alike(const signed char *p, const signed char *q, int n) { int32x4_t s = vdupq_n_s32(0); int x = 0, r; for (; x + 16 <= n; x += 16) { const int8x16_t a = vld1q_s8(p + x), b = vld1q_s8(q + x); s = vpadalq_s16(s, vmlal_high_s8(vmull_s8(vget_low_s8(a), vget_low_s8(b)), a, b)); } for (r = vaddvq_s32(s); x < n; x++) r += p[x] * q[x]; return r; }
++#else
++static int alike(const signed char *p, const signed char *q, int n) { int r = 0; for (int x = 0; x < n; x++) r += p[x] * q[x]; return r; }
++#endif
++static float peak(float l, float m, float r) { const float d = 2 * m - l - r; return d > 1e-6f ? CLAMP(.5f * (r - l) / d, -.5f, .5f) : 0; }
++static gboolean whole(const guint8 *p8, const guint8 *q8, int W8, int H8, float d[2])
++{
++	enum { RX = 16, RY = 14, W = 160, H = 128, B = 4, P = 80 }; const int w = MIN(W8 / 2, W), h = MIN(H8 / 2, H); if (w < 3 * RX || h < 3 * RY) return FALSE;
++	static __thread signed char a[2][H * W]; static __thread int sum[H + 1][W + 1], all[2][H + 1][W + 1]; static __thread short t[H][W];
++	for (int k = 0; k < 2; k++) { const guint8 *s = k ? q8 : p8;
++		for (int y = 0; y < h; y++) for (int x = 0, l = 0; x < w; x++) { const guint8 *q = s + 2 * y * W8 + 2 * x; l += t[y][x] = q[0] + q[1] + q[W8] + q[W8 + 1]; sum[y + 1][x + 1] = sum[y][x + 1] + l; }
++		for (int y = 0; y < h; y++) for (int x = 0, l = 0; x < w; x++) { const int x0 = MAX(x - B, 0), x1 = MIN(x + B + 1, w), y0 = MAX(y - B, 0), y1 = MIN(y + B + 1, h), m = (sum[y1][x1] - sum[y0][x1] - sum[y1][x0] + sum[y0][x0]) * (1.f / ((x1 - x0) * (y1 - y0))), z = a[k][y * w + x] = CLAMP(t[y][x] - m, -P, P); l += z * z; all[k][y + 1][x + 1] = all[k][y][x + 1] + l; } }
++#define IN(k, x0, y0, x1, y1) (all[k][y1][x1] - all[k][y0][x1] - all[k][y1][x0] + all[k][y0][x0])
++	/* every second shift by every second row, then all around the best */
++	float e[2 * RY + 3][2 * RX + 3], best = -1, other = -1, near[5][5]; int bu = 0, bv = 0, near0 = 0, near1 = 0;
++	for (int fine = 0; fine < 2; fine++) { const int cu = fine ? bu : 0, cv = fine ? bv : 0, ru = fine ? 2 : RX, rv = fine ? 2 : RY, by = 2 - fine; float top = -1;
++		for (int v = cv - rv; v <= cv + rv; v += by) for (int u = cu - ru; u <= cu + ru; u += by) {
++			const int x0 = MAX(0, -u), x1 = w - MAX(0, u), y0 = MAX(0, -v), y1 = h - MAX(0, v); int s = 0; for (int y = y0; y < y1; y += by) s += alike(a[0] + y * w + x0, a[1] + (y + v) * w + x0 + u, x1 - x0);
++			const float f = by * s / sqrtf((float) IN(0, x0, y0, x1, y1) * IN(1, x0 + u, y0 + v, x1 + u, y1 + v) + 1); if (fine) near[v - cv + 2][u - cu + 2] = f; else e[(v + RY) / 2][(u + RX) / 2] = f; if (f > top) { top = f; bu = u; bv = v; } }
++		if (fine) { best = MAX(best, top); near0 = bu - cu; near1 = bv - cv; } else { best = top; for (int v = -RY; v <= RY; v += 2) for (int u = -RX; u <= RX; u += 2) if (abs(u - bu) > 2 || abs(v - bv) > 2) other = MAX(other, e[(v + RY) / 2][(u + RX) / 2]); } }
++	const float away = MAX(fabsf(16 * bu - d[0]), fabsf(16 * bv - d[1])); if (best < other + (away > 56 ? .25f : .08f)) return FALSE; /* what the blocks would not have reached has to be plain */
++	const float *m = &near[near1 + 2][near0 + 2]; d[0] = 16 * bu; d[1] = 16 * bv; if (abs(near0) < 2) d[0] += 16 * peak(m[-1], m[0], m[1]); if (abs(near1) < 2) d[1] += 16 * peak(m[-5], m[0], m[5]); return TRUE;
++}
+ /* returns whether it was measured; otherwise d is only a guess */
+ int steady_motion(const guint8 *p4, const guint8 *p8, const guint8 *q4, const guint8 *q8, int W4, int H4, const float vel[3], float d[3])
+ {
+ 	const int W8 = W4 / 2, H8 = H4 / 2; d[0] = d[1] = d[2] = 0;
+-	enum { GX = 9, GY = 6, R = 7, S = 16 }; struct { float x, y, dx, dy, w; } g[GX * GY]; int k = 0; const int pu = lrintf(vel[0] / 8), pv = lrintf(vel[1] / 8); long all[225] = { 0 }; int nall = 0;
++	enum { GX = 9, GY = 6, R = 7, S = 16 }; struct { float x, y, dx, dy, w; } g[GX * GY]; int k = 0; float to[3] = { vel[0], vel[1], vel[2] }; const gboolean known = whole(p8, q8, W8, H8, to); const int pu = lrintf(to[0] / 8), pv = lrintf(to[1] / 8); const int near = known ? 3 : R; long all[225] = { 0 }; int nall = 0;
+ 	for (int gy = 0; gy < GY; gy++) for (int gx = 0; gx < GX; gx++) {
+ 		int x = (W8 - S) * (gx * 2 + 1) / (GX * 2), z = (H8 - S) * (gy * 2 + 1) / (GY * 2), best = 1 << 30, bu = 0, bv = 0, one[225]; const guint8 *p = p8 + z * W8 + x; long sum = 0; int cnt = 0;
+-		for (int dv = -R; dv <= R; dv++) for (int du = -R; du <= R; du++) { int u = x + pu + du, t = z + pv + dv; if (u < 0 || t < 0 || u + S > W8 || t + S > H8) continue; int e = one[(dv + R) * 15 + du + R] = block(p, q8 + t * W8 + u, W8, S); sum += e; cnt++; if (e < best) { best = e; bu = pu + du; bv = pv + dv; } }
++		for (int dv = -R; dv <= R; dv++) for (int du = -R; du <= R; du++) { int u = x + pu + du, t = z + pv + dv; if (u < 0 || t < 0 || u + S > W8 || t + S > H8) continue; int e = one[(dv + R) * 15 + du + R] = block(p, q8 + t * W8 + u, W8, S); sum += e; cnt++; if (e < best && abs(du) <= near && abs(dv) <= near) { best = e; bu = pu + du; bv = pv + dv; } }
+ 		/* A pattern that repeats, or a change of the light, can pass for a movement, and the search would then follow it for good: a camera at rest is always looked at too. */
+-		if (abs(pu) > R || abs(pv) > R) for (int v = -2; v <= 2; v++) for (int u = -2; u <= 2; u++) { if (x + u < 0 || z + v < 0 || x + u + S > W8 || z + v + S > H8) continue; int e = block(p, q8 + (z + v) * W8 + x + u, W8, S); if (e < best) { best = e; bu = u; bv = v; } }
++		if (!known && (abs(pu) > R || abs(pv) > R)) for (int v = -2; v <= 2; v++) for (int u = -2; u <= 2; u++) { if (x + u < 0 || z + v < 0 || x + u + S > W8 || z + v + S > H8) continue; int e = block(p, q8 + (z + v) * W8 + x + u, W8, S); if (e < best) { best = e; bu = u; bv = v; } }
+ 		if (cnt == 225) { nall++; for (int i = 0; i < 225; i++) all[i] += one[i]; }
+-		if (cnt < 60 || best * 1.8f > (float) sum / cnt) continue; /* flat, or nothing like it */
++		if (cnt < 60 || best * 1.8f >= (float) sum / cnt) continue; /* flat, or nothing like it */
+ 		int x4 = 2 * x, y4 = 2 * z, c9[5][5], b4 = 1 << 30, u4 = 0, v4 = 0; p = p4 + y4 * W4 + x4; gboolean ok = TRUE;
+ 		for (int dv = -2; dv <= 2 && ok; dv++) for (int du = -2; du <= 2; du++) { int u = x4 + 2 * bu + du, t = y4 + 2 * bv + dv; if (u < 0 || t < 0 || u + 32 > W4 || t + 32 > H4) { ok = FALSE; break; } int e = block(p, q4 + t * W4 + u, W4, 32); c9[dv + 2][du + 2] = e; if (ABS(du) < 2 && ABS(dv) < 2 && e < b4) { b4 = e; u4 = du; v4 = dv; } }
+ 		if (!ok) continue; int *m = &c9[v4 + 2][u4 + 2]; g[k].x = (x4 + 16) * 4 - W4 * 2.f; g[k].y = (y4 + 16) * 4 - H4 * 2.f; g[k].dx = 4 * (2 * bu + u4 + top3(m[-1], b4, m[1])); g[k].dy = 4 * (2 * bv + v4 + top3(m[-5], b4, m[5])); g[k].w = 1; k++;
+@@ -66,7 +94,7 @@ int steady_motion(const guint8 *p4, const guint8 *p8, const guint8 *q4, const gu
+ out:;
+ 		return TRUE;
+ 	}
+-	for (int a = 0; a < 3; a++) d[a] = vel[a] * .7f; /* nothing to hold on to: coast */
++	for (int a = 0; a < 3; a++) d[a] = known && a < 2 ? to[a] : vel[a] * .7f; /* nothing finer to hold on to; or nothing at all: coast */
+ 	return together(p4, q4, W4, H4, W8, H8, pu, pv, all, nall, d);
+ }
+ 
+diff --git a/tools/test-calm.c b/tools/test-calm.c
+index a1336ed..e128882 100644
+--- a/tools/test-calm.c
++++ b/tools/test-calm.c
+@@ -10,13 +10,15 @@ static const guint8 *tex; static int TW, TH; static const float (*way)[3]; stati
+ static int fold(int x, int n) { x %= 2 * n; if (x < 0) x += 2 * n; return x < n ? x : 2 * n - 1 - x; }
+ static float at(double x, double y) { const int i = floor(x), j = floor(y); const float a = x - i, b = y - j; const guint8 *p = tex + fold(j, TH) * TW, *q = tex + fold(j + 1, TH) * TW; const int k = fold(i, TW), l = fold(i + 1, TW); return (1 - b) * ((1 - a) * p[k] + a * p[l]) + b * ((1 - a) * q[k] + a * q[l]); }
+ /* the sums of four greens as quarter() makes them; every row has a time of its own */
++static gboolean shaded; /* the corners darker, as the lens leaves them */
+ static void see(PppCamera *c, int k, int n, float rows, float noise)
+ {
+ 	const PppEngine *e = c->m->eng; const int W4 = e->w / 4 & ~1, H4 = e->h / 4 & ~1;
+ 	for (int j = 0; j < H4; j++) {
+ 		const double t = CLAMP(k * SUB + ((j + .5) / H4 - .5) * rows * SUB, 0, n - 1.001); const int m = t; const double f = t - m; double T[3]; for (int a = 0; a < 3; a++) T[a] = pose[m][a] + f * (pose[m + 1][a] - pose[m][a]);
+ 		const double s = sin(T[2]), o = cos(T[2]); for (int i = 0; i < W4; i++) { float v = 0; for (int h = 0; h < 4; h++) { const double x = 4 * i + 1 + 2 * (h & 1) - e->w / 2. - T[0], y = 4 * j + 1 + 2 * (h >> 1) - e->h / 2. - T[1]; v += at((o * x + s * y) / 2 + TW / 2., (o * y - s * x) / 2 + TH / 2.); }
+-			const float u = (rand() + rand() + rand() - 1.5f * RAND_MAX) / RAND_MAX; c->quarter[j * W4 + i] = MAX(4 * e->black + v * .8f + noise * 2 * u * sqrtf(v * .2f + 1), 0); }
++			if (shaded) v /= c->m->eng->lens_table(1)[MIN(j * 17 / H4, 16) * 17 + MIN(i * 17 / W4, 16)];
++			const float u = ((float) rand() + rand() + rand() - 1.5f * RAND_MAX) / RAND_MAX; /* as whole numbers they ran over, and the noise was a darkening */ c->quarter[j * W4 + i] = MAX(4 * e->black + v * .8f + noise * 2 * u * sqrtf(v * .2f + 1), 0); }
+ 	}
+ }
+ static const Film FILMS[] = { { "4K 60", { "imx519", &ppp_imx519_4k60 }, 3840, 2160, 60, 1, 1 }, { "4K 30", { "imx519", &ppp_imx519_4k }, 3840, 2160, 30, 1, 1 }, { "1080p 60", { "imx519", &ppp_imx519_film }, 1920, 1080, 60, 1, 1 }, { "1080p 30", { "imx519", &ppp_imx519_film }, 1920, 1080, 30, 1, 1 }, { "4K 60 at 30", { "imx519", &ppp_imx519_4k60 }, 3840, 2160, 30, 1, 1 } };
+@@ -52,6 +54,16 @@ static int check(void)
+ 	double b = 0, off = 0; long long beat = 0; int m = 0; srand(1); for (int k = 0; k < 2000; k++) { if (k % 97 == 50) continue; const double real = 1e6 + k * 16670.; beat = steady_beat(beat, real + 3000. * (rand() / (double) RAND_MAX - .5) * 2, 1e6 / 60); if (k > 200) { off += beat - real; b += (beat - real) * (beat - real); m++; } }
+ 	b = sqrt(b / m - off / m * off / m); off = fabs(off / m); printf("%-14s off by %.2f ms, uneven by %.2f of 1.73: %s\n", "stamps", off / 1e3, b / 1e3, b < 500 && off < 500 ? "ok" : "BAD"); return bad + !(b < 500 && off < 500);
+ }
++/* Quick moves to and fro on the diagonal in poor light, up to 137 px a picture and 110 more or less from one step to the next: how many of the steps come out wrong by over 25 px a picture? The film gets each as a jolt */
++static int jerks(void)
++{
++	enum { N = 60 * 4 }; static float p[(N + 1) * SUB][3]; guint8 *t = g_malloc(1920 * 1080); int wrong = 0, n = 0; way = p; tex = t; TW = 1920; TH = 1080; srand(1); shaded = TRUE;
++	memset(t, 15, 1920 * 1080); for (int i = 0; i < 400; i++) { const int w = 10 + rand() % 150, h = 10 + rand() % 150, x0 = rand() % (TW - w), y0 = rand() % (TH - h), g = 8 + rand() % 24; for (int y = y0; y < y0 + h; y++) memset(t + y * TW + x0, g, w); }
++	for (int i = 1; i < (N + 1) * SUB; i++) { const double w = 2 * G_PI * 2.3 * i / (60. * SUB); p[i][0] = p[i - 1][0] + 115 * sin(w) / SUB; p[i][1] = p[i - 1][1] + 74 * sin(.8 * w) / SUB; }
++	turn_in((N + 1) * SUB); PppCamera *c = g_new0(PppCamera, 1); g_mutex_init(&c->lock); c->m = &FILMS[0].m; c->film = &FILMS[0]; c->steadiness = LEVEL; c->track = 12; c->bin = 1; ppp_film_new(c);
++	for (int k = 0; k < N; k += 2) { see(c, k, N * SUB, .967f, 12); ppp_film_path(c); if (!k) continue; const float *d = c->v->vel, x = p[k * SUB][0] - p[(k - 2) * SUB][0], y = p[k * SUB][1] - p[(k - 2) * SUB][1]; n++; wrong += hypotf(d[0] - x, d[1] - y) > 50; }
++	shaded = FALSE; g_free(pose); const gboolean ok = wrong * 20 < n; printf("quick moves    %d of %d steps wrong: %s\n", wrong, n, ok ? "ok" : "BAD"); return !ok;
++}
+ /* What is seen of a film: the slow sway (all that is faster than a second), the shake (than a fifth), the jolts (change of the speed from picture to picture), all in
+  * px of a picture 4096 wide, and how much of the border is used, the lean of the rows too */
+ typedef struct { double sway, shake, jolt, worst, border; } Seen;
+@@ -112,7 +124,7 @@ static int rates(void)
+ }
+ int main(int argc, char **v)
+ {
+-	if (argc == 2) return replay(v[1]); if (argc < 4) { int bad = check() + rates() + hands(); LEVEL = 2; puts("the strong one"); return bad + hands(); } char *d, *t = NULL; gsize len, tl; const float rows = g_getenv("ROWS") ? atof(g_getenv("ROWS")) : .967f, noise = g_getenv("NOISE") ? atof(g_getenv("NOISE")) : 1;
++	if (argc == 2) return replay(v[1]); if (argc < 4) { int bad = check() + jerks() + rates() + hands(); LEVEL = 2; puts("the strong one"); return bad + hands(); } char *d, *t = NULL; gsize len, tl; const float rows = g_getenv("ROWS") ? atof(g_getenv("ROWS")) : .967f, noise = g_getenv("NOISE") ? atof(g_getenv("NOISE")) : 1;
+ 	if (!g_file_get_contents(v[2], &d, &len, NULL)) return 1; way = (const float (*)[3]) d; const int n = len / 12; float (*out)[9] = g_malloc0((n / SUB + 9) * sizeof *out);
+ 	if (atoi(v[1])) { if (argc < 5 || !g_file_get_contents(v[4], &t, &tl, NULL) || tl < 1920 * 1080) return 1; TW = 1920; TH = 1080; tex = (guint8 *) t; turn_in(n); }
+ 	const int m = calm(&FILMS[g_getenv("FILM") ? atoi(g_getenv("FILM")) & 3 : 0], atoi(v[1]), n, out, rows, noise); return !g_file_set_contents(v[3], (char *) out, m * sizeof *out, NULL);
+-- 
+2.50.1
+

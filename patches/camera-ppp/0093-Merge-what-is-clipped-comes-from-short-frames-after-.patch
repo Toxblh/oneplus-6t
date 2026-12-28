@@ -1,0 +1,537 @@
+From 1faaac0eef61ca1c369092fa64c319031fde3666 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Mon, 28 Dec 2026 10:24:01 +0000
+Subject: [PATCH 93/94] Merge: what is clipped comes from short frames after
+ the burst, with its colour and its detail; the room keeps its light and its
+ noise
+
+---
+ src/process.c     | 183 ++++++++++++++++++++++++++++++++++++----------
+ src/process.h     |   2 +-
+ tools/develop.c   |   2 +-
+ tools/test-clip.c |  39 ++++++----
+ 4 files changed, 173 insertions(+), 53 deletions(-)
+
+diff --git a/src/process.c b/src/process.c
+index 3a0f6d2..5e37b89 100644
+--- a/src/process.c
++++ b/src/process.c
+@@ -3,7 +3,8 @@
+  * 1. align:  global offset, then 64 px tiles down to sub-pixel, fitted to an
+  *            affine motion plus a smooth local rest
+  *            Longer frames of a bracket are brought down to the light of the
+- *            short ones first; the reference is always a short one
++ *            short ones first; the reference is always a short one.
++ *            Shorter ones give only what is clipped in the others
+  * 2. merge:  gather actual CFA samples around their subpixel positions,
+  *            then reconstruct shared detail and recover clipped green.
+  *            At 2x sample four interleaved grids in the centre crop.
+@@ -389,16 +390,16 @@ typedef struct { float lens[3][17][W]; } Rows;
+ typedef struct { uint16_t *l[5]; int w[5], h[5]; } Pyr;
+ typedef struct {
+ 	atomic_int failed;
+-	int n, ref, wide, bracket, nlong; uint8_t **raw; float shot, read, black; Pyr pyr[MAXN];
++	int n, ref, wide, bracket, nlong, nshort; uint8_t **raw; float shot, read, black; Pyr pyr[MAXN];
+ 	float light[MAXN], shots[MAXN], reads[MAXN];   /* of each frame: light over the short ones, noise when brought down to them */
+ 	float fu[MAXN][TY][TX], fv[MAXN][TY][TX];   /* flow, half-size pixels */
+ 	float ca[2][4];   /* red and blue against green: shift, growth by the radius and by its cube; per 1000 pixels from the axis, see fringes() */
+ 	float (*trust)[BY][BX]; int blind[MAXN]; const float *look, *face; double seen[MAXN][2]; float shake[MAXN], drop[MAXN], sharp[MAXN];
+ 	float wb[3], m[9], rim[2]; Rows *rows;
+-	uint16_t *mrg[3], *clean[3]; float power[BY][BX], clear[BY][BX], width[BY][BX], means[BY][BX][4], band[MAXN][BY];
+-	float tone[161], head, much; /* tone curve of this photo; how far its lights reach over white, stops; how much of it is light: 1.2 stops under white and up */
++	uint16_t *mrg[3], *clean[3]; float power[BY][BX], clear[BY][BX], width[BY][BX], means[BY][BX][4], band[MAXN][BY], fill[4][BY][BX], own[BY][BX]; /* what stands in for the clipped, see fill_from() */
++	float tone[161], head, bare /* the same without the short frames */, much; /* tone curve of this photo; how far its lights reach over white, stops; how much of it is light: 1.2 stops under white and up */
+ 	uint8_t *gain; float gain_max, p97; /* white, once found */
+-	float norm, spread, ev, white; int fine, x0, y0; float *ab[6]; int lw, lh; float shade /* wish: more or less light in the shadows */, lift[161]; int lifted; float glow; /* see lift_for() */
++	float norm, spread, ev, white, top, over; /* what the short frames see up to, of what the others do; the planes after merge() are that much smaller */ int fine, x0, y0; float *ab[6]; int lw, lh; float shade /* wish: more or less light in the shadows */, lift[161]; int lifted; float glow; /* see lift_for() */
+ 	uint8_t *rgb; int (*warm)[WARM+1];
+ 	float lit /* 1, less where white is little over the noise */, width2 /* of the finer grid's kernel */, stuck /* 0..1, see stuck() */, undo[UNDO+1][UNDO+1]; /* what takes the blur back, see undo_for */
+ } Job;
+@@ -417,7 +418,7 @@ static inline void repair(uint8_t *r, int k, int wide, int dx, int dy)
+ /* Specialise the hot loops for the two sample widths. Keep the alignment
+  * pyramid in quarter DN too, including in the dark parts of a 10-bit shot.
+  * Rows y0..y1 of the pyramid: the samples under them are cleaned on the way, while they are in the cache. Everything fits 16 bits. */
+-static inline void prepare_raw(uint8_t *r, int wide, int tol, uint16_t *g, int y0, int y1)
++static inline void prepare_raw(uint8_t *r, int wide, int tol, float up, float black, uint16_t *g, int y0, int y1)
+ {
+ 	int bytes = wide + 1;
+ 	uint16_t line[W], t[3][GW], v[GW];   /* three half-width lines keep the 3x3 binomial in cache */
+@@ -435,7 +436,12 @@ static inline void prepare_raw(uint8_t *r, int wide, int tol, uint16_t *g, int y
+ 		}
+ 		const uint8_t *restrict a = r + (size_t)2*MIN(k,GH-1)*W*bytes, *restrict b = a + W*bytes;
+ 		uint16_t *restrict next = t[k%3];
+-		for (int x = 0; x < GW; x++) {
++		if (up > 1) { /* a short frame as the others would have it, clipped where they are */
++			const int k = lrintf(256*up), lift = lrintf(256*(black-black*up))+128, most = wide ? 1023 : 255;
++#define UP(p,i) MIN(((int)sample(p,i,wide)*k+lift)>>8,most)
++			for (int x = 0; x < GW; x++) { const int s = UP(a,2*x)+UP(a,2*x+1)+UP(b,2*x)+UP(b,2*x+1); next[x] = MAX(wide ? (s+2)>>2 : s,0); }
++#undef UP
++		} else for (int x = 0; x < GW; x++) {
+ 			const uint16_t s = sample(a,2*x,wide)+sample(a,2*x+1,wide)+sample(b,2*x,wide)+sample(b,2*x+1,wide);
+ 			next[x] = wide ? (uint16_t)(s+2)>>2 : s;
+ 		}
+@@ -519,7 +525,7 @@ static void remosaic(int i, void *p)
+  * can make it, lifts the four samples next to it by a quarter of its height; a warm pixel stands alone. */
+ static void find_warm(int t, void *p)
+ {
+-	Job *j = p; const int n = MIN(j->n-j->nlong,4), one = j->wide ? 4 : 1, b = j->black*one*n; int *list = j->warm[t], k = 0; uint16_t row[7][W];
++	Job *j = p; const int n = MIN(j->n-j->nlong-j->nshort,4), one = j->wide ? 4 : 1, b = j->black*one*n; int *list = j->warm[t], k = 0; uint16_t row[7][W];
+ 	const float v = j->read*n*one*one, s = j->shot*one; uint8_t odd[W];
+ 	for (int y = t*32-3; y < MIN(t*32+35,H); y++) {
+ 		uint16_t *restrict o = row[(y+7)%7]; if (y < 0) continue;
+@@ -542,7 +548,7 @@ static void prep(int i, int step, void *p)
+ 	Job *j = p; uint8_t *r = j->raw[i]; int wide = j->wide; Pyr *P = &j->pyr[i]; const float s = j->light[i]; if (j->failed) return;
+ 	if (step) {
+ 		const int tol = CLAMP((int)(3.20f*sqrtf(j->shots[i]*s*20+j->reads[i]*s*s)),8,60), y0 = GH*(step-1)/PREP, y1 = GH*step/PREP;
+-		if (wide) prepare_raw(r,1,tol*4,P->l[0],y0,y1); else prepare_raw(r,0,tol,P->l[0],y0,y1);
++		const float up = s < 1 ? 1/s : 1; if (wide) prepare_raw(r,1,tol*4,up,j->black*4,P->l[0],y0,y1); else prepare_raw(r,0,tol,up,j->black,P->l[0],y0,y1);
+ 		if (s > 1) { const float b = j->black*4, k = 1/s; for (size_t q = (size_t)y0*GW; q < (size_t)y1*GW; q++) P->l[0][q] = b + (P->l[0][q]-b)*k + .5f; }
+ 		if (step < PREP) return;
+ 		for (int l = 1; l < 5; l++) { int pw = P->w[l - 1]; for (int y = 0; y < P->h[l]; y++) { const uint16_t *a = P->l[l-1] + (size_t) 2 * y * pw, *b = a + pw; uint16_t *o = P->l[l] + (size_t) y * P->w[l]; for (int x = 0; x < P->w[l]; x++) o[x] = (a[2*x] + a[2*x+1] + b[2*x] + b[2*x+1] + 2) >> 2; } }
+@@ -762,7 +768,7 @@ static float measured(const Job *j, int i)
+ 	for (int y = 32; y+64 <= H; y += 64) for (int x = 32; x+64 <= W; x += 64) {
+ 		cell_mean(j->raw[0],x,y,j->wide,a); cell_mean(j->raw[i],x,y,j->wide,b);
+ 		const float s = a[0]+a[1]+a[2]+a[3]-4*k, l = b[0]+b[1]+b[2]+b[3]-4*k;
+-		if (s > 16 && MAX(MAX(b[0],b[1]),MAX(b[2],b[3])) < 190) q[n++] = l/s;
++		const float *top = j->light[i] < 1 ? a : b; if (s > 16 && MAX(MAX(top[0],top[1]),MAX(top[2],top[3])) < 190) q[n++] = l/s;
+ 	}
+ 	if (n < 100) return j->light[i];
+ 	qsort(q,n,sizeof *q,cmpf); return fabsf(q[n/2]/j->light[i]-1) < .15f ? q[n/2] : j->light[i];
+@@ -818,6 +824,13 @@ static void bands(int i, Job *j)
+ 	for (int b = 0; b < BY; b++) { const double wave = f[0]+f[1]*cos(f[3]*b)+f[2]*sin(f[3]*b); j->band[i][b] = expf(fabs(g[b]-wave) < .02+.1*hypot(f[1],f[2]) ? g[b] : wave); }
+ }
+ 
++/* The same means of a short frame as the others would have them, clipped where they are. */
++static void cell_mean_up(const Job *j, int i, int x, int y, float *out)
++{
++	const int one = j->wide ? 4 : 1, k = lrintf(256/j->light[i]), lift = lrintf(j->black*one*(256-k))+128, most = j->wide ? 1023 : 255, wide = j->wide;
++	for (int row = 0; row < 2; row++) { int l = 0, r = 0; for (int v = row; v < 16; v += 2) { const uint8_t *q = j->raw[i]+((size_t)(y+v)*W+x)*(1+wide); for (int u = 0; u < 8; u++) { l += MIN(((int)sample(q,2*u,wide)*k+lift)>>8,most); r += MIN(((int)sample(q,2*u+1,wide)*k+lift)>>8,most); } } out[2*row] = l/(64.f*one); out[2*row+1] = r/(64.f*one); }
++}
++
+ static void cell_means(int y, void *p) { Job *j = p; for (int x = 0; x < BX; x++) cell_mean(j->raw[j->ref],x*BLK,y*BLK,j->wide,j->means[y][x]); }
+ 
+ /* how far each block may be believed, against the noise model: a strip of blocks in each step */
+@@ -854,12 +867,13 @@ static void trust(int i, int step, void *p)
+ 		float m1 = sad / 2048.f / (0.960f * sig + .012f * light + .03f), m2 = fabsf(sd / 2048.f) / (0.425f * sig + .012f * light + .03f);
+ 		float color[4], diff = 0;
+ 		int sx = (x+lrintf(u))*2, sy = (y+lrintf(v))*2;
+-		if (j->wide) cell_mean(j->raw[i],sx,sy,1,color);
++		if (down > 1) cell_mean_up(j,i,sx,sy,color);
++		else if (j->wide) cell_mean(j->raw[i],sx,sy,1,color);
+ 		else cell_mean(j->raw[i],sx,sy,0,color);
+-		if (down < 1) { /* brought down, a longer frame has less noise than the reference */
++		if (down != 1) { /* brought down, a longer frame has less noise than the reference */
+ 			const float over = MAX(mean-j->black,0.f); sig = sqrtf(.25f*(.141f*(j->shot*over+j->read) + .11f*(j->shots[i]*over+j->reads[i])));
+ 			m1 = sad/2048.f/(.960f*sig+.012f*light+.03f); m2 = fabsf(sd/2048.f)/(.425f*sig+.012f*light+.03f);
+-			for (int k = 0; k < 4; k++) color[k] = j->black+(color[k]-j->black)*down;
++			if (down < 1) for (int k = 0; k < 4; k++) color[k] = j->black+(color[k]-j->black)*down;
+ 		}
+ 		if (even != 1) for (int k = 0; k < 4; k++) color[k] = j->black+(color[k]-j->black)*even;
+ 		for (int k = 0; k < 4; k++) diff = MAX(diff,fabsf(color[k]-j->means[b][a][k]));
+@@ -1042,6 +1056,76 @@ static void fringes(Job *j)
+ 	free(e);
+ }
+ 
++/* What is clipped in the burst comes from the short frames after it. Where the brightest colour nears the ceiling all three go over to them,
++ * so none is taken for more than it was. Where something has moved meanwhile, the burst itself says that it is bright there and no more:
++ * then it is as bright as the clipped parts around, out of the same frames. The rest of the photo knows nothing of them. */
++#define FILL_FROM 160.f
++#define FILL_OVER 40.f
++/* own: how far the short frames themselves are to be believed, by blocks. fill: the mean of the clipped blocks around, three colours, and
++ * how much is known of it. */
++static void fill_from(Job *j)
++{
++	enum { R = 8 }; const int from = j->n-j->nshort; float (*q)[BX][4] = calloc(BY,sizeof *q), (*o)[BX][4] = calloc(BY,sizeof *o); if (!q || !o) { free(q); free(o); j->failed = 1; return; }
++	for (int b = 0; b < BY; b++) for (int a = 0; a < BX; a++) {
++		int at = from; for (int i = from+1; i < j->n; i++) if (j->trust[i][b][a] > j->trust[at][b][a]) at = i;
++		const float w = j->own[b][a] = j->trust[at][b][a], *m = j->means[b][a]; float u, v, c[4]; if (w <= 0 || MAX(MAX(m[0],m[3]),MAX(m[1],m[2]))-j->black < FILL_FROM+FILL_OVER) continue;
++		flow_at(j,at,a*8+4,b*8+4,&u,&v); const int x = (a*8+lrintf(u))*2, y = (b*8+lrintf(v))*2; if (x < 0 || y < 0 || x+16 > W || y+16 > H) continue;
++		cell_mean(j->raw[at],x,y,j->wide,c); const float up = w/j->light[at]; q[b][a][0] = (c[0]-j->black)*up; q[b][a][1] = (.5f*(c[1]+c[2])-j->black)*up; q[b][a][2] = (c[3]-j->black)*up; q[b][a][3] = w;
++	}
++	for (int b = 0; b < BY; b++) for (int a = 0; a < BX; a++) for (int d = MAX(a-R,0); d <= MIN(a+R,BX-1); d++) { const float w = R+1-abs(a-d); for (int k = 0; k < 4; k++) o[b][a][k] += w*q[b][d][k]; }
++	for (int b = 0; b < BY; b++) for (int a = 0; a < BX; a++) {
++		float s[4] = { 0 }; for (int d = MAX(b-R,0); d <= MIN(b+R,BY-1); d++) { const float w = R+1-abs(b-d); for (int k = 0; k < 4; k++) s[k] += w*o[d][a][k]; }
++		for (int k = 0; k < 3; k++) j->fill[k][b][a] = s[3] > 0 ? s[k]/s[3] : 0; j->fill[3][b][a] = MAX(MIN(s[3]*(1.f/64),1.f),j->own[b][a]);
++	}
++	free(q); free(o);
++}
++/* a map of blocks between their middles, at a pixel of the planes */
++static inline float block_at(const Job *j, const float (*m)[BX], int x, int y)
++{
++	const float s = j->fine ? .5f : 1, u = CLAMP(((j->fine ? RX0-.25f : 0)+s*x+.5f)/BLK-.5f,0.f,BX-1.001f), v = CLAMP(((j->fine ? RY0-.25f : 0)+s*y+.5f)/BLK-.5f,0.f,BY-1.001f); const int a = u, b = v; const float p = u-a, q = v-b;
++	return (1-q)*((1-p)*m[b][a]+p*m[b][a+1])+q*((1-p)*m[b+1][a]+p*m[b+1][a+1]);
++}
++/* Returns how noisy what was put in is, as clear[] has it, and part: how much of the block it is. */
++static float fill_block(Job *j, int bx, int by, int phase, int ox, int oy, int step, const float ca[2][2], float *part)
++{
++	int lit = 0; for (int c = 0; c < 3 && !lit; c++) for (int y = oy; y < MIN(oy+BLK*step,H) && !lit; y += step) for (int x = ox; x < MIN(ox+BLK*step,W); x += step) lit |= j->mrg[c][(size_t)y*W+x] > (FILL_FROM+j->black)*SCALE;
++	if (!lit) return 0;
++	Accum acc = { 0 }; float sw = 0, sw2 = 0, first[4]; int lead = -1;
++	for (int i = j->n-j->nshort; i < j->n; i++) {
++		float u, v, m[4], q = MAX(j->trust[i][by][bx],.05f)*MAX(j->sharp[i],.2f); flow_at(j,i,bx*8+4,by*8+4,&u,&v); u *= 2; v *= 2;
++		if (j->fine) { u += (phase&1) ? .25f : -.25f; v += (phase&2) ? .25f : -.25f; }
++		const int iu = lrintf(u), iv = lrintf(v), sx = bx*BLK+iu, sy = by*BLK+iv; if (sx < 1 || sy < 1 || sx+BLK >= W || sy+BLK >= H) continue;
++		/* in what was clipped only they can tell of each other whether something moved */
++		cell_mean(j->raw[i],sx,sy,j->wide,m);
++		if (lead < 0) { lead = i; memcpy(first,m,sizeof m); } else { float off = 0; for (int k = 0; k < 4; k++) { const float l = MAX(first[k]-j->black,0.f), a = m[k]-j->black, n = j->light[lead]; off = MAX(off,fabsf(a*n/j->light[i]-l)/(sqrtf((j->shots[i]*l/n+j->reads[i])*(2.f/64))*n+.05f*l+.05f)); } q *= CLAMP(2.6f-off,0.f,1.f); }
++		if (q <= 0) continue; sw += q; sw2 += q*q*(j->shots[i]*200+j->reads[i])/(j->shot*200+j->read);
++		if (j->wide) gather(&acc,j->raw[i],1,sx,sy,u-iu,v-iv,ca,q,1,2.5f); else gather(&acc,j->raw[i],0,sx,sy,u-iu,v-iv,ca,q,1,2.5f);
++	}
++	if (lead < 0) return 0;
++	double all = 0; int n = 0; const float up = 1/j->light[lead], one = SCALE*(j->wide ? .25f : 1.f)*up, base = SCALE*j->black*(1-up);
++	for (int y = 0; y < BLK && oy+y*step < H; y++) for (int x = 0; x < BLK && ox+x*step < W; x++) {
++		const int px = ox+x*step, py = oy+y*step; const size_t at = (size_t)py*W+px; const float level = MAX(MAX(j->mrg[0][at],j->mrg[1][at]),j->mrg[2][at])/SCALE-j->black; float w = CLAMP((level-FILL_FROM)/FILL_OVER,0.f,1.f); n++; if (w <= 0) continue;
++		w *= block_at(j,j->fill[3],px,py); if (w <= 0) continue; float own = block_at(j,j->own,px,py), s[3], near[3], k = 1;
++		/* The burst has its say about every pixel. What is clipped there is no darker than that here, what is not is just as bright: or it is the
++		 * edge of a lamp that does not lie on itself. Those came out violet. The same for the colour of the parts around. */
++		for (int c = 0; c < 3; c++) {
++			const float is = j->mrg[c][at]/SCALE-j->black, all_of_it = CLAMP((is-215)*(1.f/15),0.f,1.f), up = MAX(is,1.f)/MAX(near[c] = block_at(j,j->fill[c],px,py),1.f);
++			s[c] = one*acc.sum[y&1][x&1][c][y>>1][x>>1]/acc.weight[y&1][x&1][c]+base; const float off = (s[c]/SCALE-j->black-is)/level;
++			own = MIN(own,all_of_it+(1-all_of_it)*CLAMP((.35f-off)*5,0.f,1.f)); if (is > 225) own = MIN(own,CLAMP((off+.3f)*5,0.f,1.f)); if (up < 1) k = MIN(k,up+all_of_it*(1-up));
++		}
++		all += w*own;
++		if (own < 1) {
++			/* not of the colour around either: then the clipped ones follow the others by the rim, as reconstruct() has it */
++			float is[3], lens[3]; const float gy = (j->fine ? RY0+.5f*py-.25f : py)*16.f/(H-1); const int yi = MIN((int)gy,15);
++			for (int c = 0; c < 3; c++) { lens[c] = j->rows->lens[c][yi][px]*(1-gy+yi)+j->rows->lens[c][yi+1][px]*(gy-yi); is[c] = MAX(j->mrg[c][at]/SCALE-j->black,0.f); }
++			const float clip = CLAMP((is[1]-205)*(1.f/30),0.f,1.f)*CLAMP((MAX(is[0],is[2])-150)*(1.f/85),0.f,1.f), g = MAX(is[1]*lens[1],MIN(is[0]*lens[0]/j->rim[0],is[2]*lens[2]/j->rim[1])), same = CLAMP(k*2.5f-.75f,0.f,1.f);
++			for (int c = 0; c < 3; c++) { const float plain = is[c]+(c == 1 ? 1 : clip)*(g*(c ? c == 2 ? j->rim[1] : 1 : j->rim[0])/lens[c]-is[c]), n = plain+same*(MAX(near[c]*k,is[c])-plain); s[c] = (n+j->black)*SCALE+own*(s[c]-(n+j->black)*SCALE); }
++		}
++		for (int c = 0; c < 3; c++) { const float is = j->mrg[c][at]; j->mrg[c][at] = CLAMP(is+w*(s[c]-is)+.5f,0.f,65535.f); }
++	}
++	*part = all/MAX(n,1); return sw2/(sw*sw);
++}
++
+ /* At 2x, each output phase is a sensor grid offset by a quarter
+  * pixel. Use a narrower kernel to resolve the extra samples. */
+ static void merge_tile(int task, void *p)
+@@ -1061,7 +1145,7 @@ static void merge_tile(int task, void *p)
+ 			float mean = 0; for (int k = 0; k < 4; k++) mean += .25f*MAX(j->means[by][bx][k]-j->black,0.f);
+ 			for (int i = 0; i < j->n; i++) { variance[i] = (j->shots[i]*mean+j->reads[i])/(j->shot*mean+j->read); worth[i] = 1/(variance[i]+(j->light[i] > 1 ? .01f*(1-j->sharp[i])*mean*mean/(j->shot*mean+j->read) : 0)); /* smear counts as noise where there is light enough without it */ if (j->trust[i][by][bx] > 0) most = MAX(most,worth[i]/j->light[i]); }
+ 		}
+-		for (int i = 0; i < j->n; i++) {
++		for (int i = 0; i < j->n-j->nshort; i++) {
+ 			float confidence = j->trust[i][by][bx] * j->sharp[i];
+ 			if (i != j->ref && (j->drop[i] < .15f || confidence <= 0)) continue;
+ 			float u, v; flow_at(j,i,bx*8+4,by*8+4,&u,&v); u *= 2; v *= 2;
+@@ -1114,6 +1198,7 @@ static void rim_colour(Job *j)
+ 	for (int y = 0; y < GY; y++) for (int x = 0; x < GX; x++) {
+ 		const int px = (2 * x + 1) * W / (2 * GX), py = (2 * y + 1) * H / (2 * GY); float v[3] = { 0 };
+ 		for (int k = 0; k < 3; k++) for (int a = -4; a < 4; a++) for (int b = -4; b < 4; b++) v[k] += (j->mrg[k][(size_t) (py + a) * W + px + b] / SCALE - j->black) / 64;
++		
+ 		full[y][x] = v[1] > 228; const float gy = (j->fine ? RY0 + .5f * py - .25f : py) * 16.f / (H - 1); const int yi = MIN((int) gy, 15);
+ 		for (int k = 0; k < 3; k++) c[y][x][k] = v[k] < 222 ? v[k] * (j->rows->lens[k][yi][px] * (1 - gy + yi) + j->rows->lens[k][yi + 1][px] * (gy - yi)) : 0;
+ 		if (v[1] < 165) c[y][x][1] = 0;
+@@ -1126,6 +1211,17 @@ static void rim_colour(Job *j)
+ 	if (n >= 12) for (int k = 0; k < 2; k++) j->rim[k] = expf(sum[k] / n);
+ }
+ 
++/* a pass of its own: it needs the colour of the rim, and that all of the burst */
++static void fill_tile(int task, void *p)
++{
++	Job *j = p; const int step = 1+j->fine, phase = j->fine ? task%4 : 0, row = j->fine ? task/4 : task, by = row+(j->fine ? RY0/BLK : 0); const float few = j->fine ? j->width2/4.5f : 1;
++	for (int col = 0; col*step < BX; col++) {
++		const int bx = col+(j->fine ? RX0/BLK : 0); float ca[2][2], part = 0; for (int c = 0; c < 2; c++) fringe_at(j->ca[c],j->x0+bx*BLK+BLK/2,j->y0+by*BLK+BLK/2,ca[c]);
++		const float new = few*fill_block(j,bx,by,phase,col*step*BLK+(phase&1),row*step*BLK+(phase>>1),step,ca,&part); if (part <= 0 || phase) continue;
++		for (int v = 0; v < step && row*step+v < BY; v++) for (int u = 0; u < step && col*step+u < BX; u++) { float *q = &j->power[row*step+v][col*step+u], *c = &j->clear[row*step+v][col*step+u]; *q += part*(new**q/ *c-*q); *c += part*(new-*c); }
++	}
++}
++
+ /* The different CFA lattices leave correlated errors in colour differences.
+  * Share high frequencies across channels only where the local chroma
+  * variance is consistent with noise.
+@@ -1141,7 +1237,7 @@ static void reconstruct(int t, void *p)
+ {
+ 	Job *j = p;
+ 	enum { P = 256, G = 2, M = P+2*G };
+-	int y0 = t*32, y1 = MIN(y0+32,H);
++	int y0 = t*32, y1 = MIN(y0+32,H); const float scale = SCALE/j->over;
+ 	for (int x0 = 0; x0 < W; x0 += P) {
+ 		int w = MIN(P,W-x0);
+ 		float row[5][10][M];
+@@ -1173,6 +1269,7 @@ static void reconstruct(int t, void *p)
+ 				avg[k][x-G] = (COL(x-1)+2*COL(x)+COL(x+1))*(1.f/16);
+ #undef COL
+ 			}
++			float roof[P]; for (int x = 0; x < w; x++) roof[x] = 1; if (j->nshort) for (int x = 0; x < w; x++) roof[x] = 1/(1+block_at(j,j->fill[3],x0+x,y-2)*(j->top-1));
+ 			for (int x = 0; x < w; x++) {
+ 				int q = x+G;
+ 				float l = avg[0][x], u = avg[1][x], v = avg[2][x];
+@@ -1193,16 +1290,16 @@ static void reconstruct(int t, void *p)
+ 				/* Ratios are unreliable once two channels hit the sensor ceiling. Taper their differences instead of producing a coloured
+ 				 * rim, by the mean of 3x3 and slowly: on the way balanced blue falls from three times green to green, and over few steps of
+ 				 * single pixels the noise of a high gain tore the edge of what is clipped to white dots. */
+-				const float clip = CLAMP((avg[5][x]-205.f)*(1.f/30),0.f,1.f)*CLAMP((avg[6][x]-150.f)*(1.f/85),0.f,1.f);
++				const float clip = CLAMP((avg[5][x]*roof[x]-205.f)*(1.f/30),0.f,1.f)*CLAMP((avg[6][x]*roof[x]-150.f)*(1.f/85),0.f,1.f);
+ 				/* Both unsaturated colours must support lifting a clipped green. It lies between them: from lamp light to blue sky they change
+ 				 * against it by about the same factor, one up, one down. The lesser alone left a cold window in a warm room violet. */
+ 				const float ru = MAX(r/j->rim[0],0.f), bu = MAX(blue/j->rim[1],0.f), least = MIN(ru,bu);
+-				g += CLAMP((avg[5][x]-222.f)*(1.f/16),0.f,1.f)*MAX(least+(1-clip)*(sqrtf(ru*bu)-least)-g,0.f);
++				g += CLAMP((avg[5][x]*roof[x]-222.f)*(1.f/16),0.f,1.f)*MAX(least+(1-clip)*(sqrtf(ru*bu)-least)-g,0.f);
+ 				r += clip*(g*j->rim[0]-r); blue += clip*(g*j->rim[1]-blue);
+ 				int i = (y-2)*W+x0+x;
+-				j->clean[0][i] = CLAMP(r*SCALE+512.5f,0.f,65535.f);
+-				j->clean[1][i] = CLAMP(g*SCALE+512.5f,0.f,65535.f);
+-				j->clean[2][i] = CLAMP(blue*SCALE+512.5f,0.f,65535.f);
++				j->clean[0][i] = CLAMP(r*scale+512.5f,0.f,65535.f);
++				j->clean[1][i] = CLAMP(g*scale+512.5f,0.f,65535.f);
++				j->clean[2][i] = CLAMP(blue*scale+512.5f,0.f,65535.f);
+ 			}
+ 		}
+ 	}
+@@ -1211,8 +1308,8 @@ static void reconstruct(int t, void *p)
+ /* ---- finish ---- */
+ static inline void colour(const Job *j, size_t i, float *o)
+ {
+-	float r = j->mrg[0][i] - 512.f, g = j->mrg[1][i] - 512.f, b = j->mrg[2][i] - 512.f; const float *m = j->m;
+-	o[0] = (m[0] * r + m[1] * g + m[2] * b) * j->norm; o[1] = (m[3] * r + m[4] * g + m[5] * b) * j->norm; o[2] = (m[6] * r + m[7] * g + m[8] * b) * j->norm;
++	float r = j->mrg[0][i] - 512.f, g = j->mrg[1][i] - 512.f, b = j->mrg[2][i] - 512.f; const float *m = j->m, n = j->norm * j->over;
++	o[0] = (m[0] * r + m[1] * g + m[2] * b) * n; o[1] = (m[3] * r + m[4] * g + m[5] * b) * n; o[2] = (m[6] * r + m[7] * g + m[8] * b) * n;
+ }
+ #define LUMA(o) (.2126f * (o)[0] + .7152f * (o)[1] + .0722f * (o)[2])
+ 
+@@ -1259,7 +1356,7 @@ static float light_of(float L) { return flog2(powf((L + 16) / 116, 3)); }
+ static void tone_for(Job *j)
+ {
+ 	static const float at[][2] = { { -5.1f, 5 }, { -4.4f, 11 }, { -3.6f, 20 }, { -2.9f, 28 }, { -2.1f, 38 }, { -1.4f, 50 }, { -.6f, 61 }, { .1f, 69 } }; enum { K = sizeof at / sizeof *at };
+-	const float w = CLAMP((j->head - .9f) / 1.6f, 0.f, 1.f), top = MAX(j->head, 1.f);
++	const float w = CLAMP((j->bare - .9f) / 1.6f, 0.f, 1.f), top = MAX(j->bare, 1.f);
+ 	for (int i = 0; i <= 160; i++) {
+ 		float x = i * .1f - 12, L, o = CAL_TONE[i], h; int k = 0;
+ 		if (x <= at[0][0]) h = light_of(at[0][1]) + (x - at[0][0]);
+@@ -1270,11 +1367,13 @@ static void tone_for(Job *j)
+ 	/* Both curves leave the place over white to lights. With no lights it stayed empty: white paper came out as 196 of 255 and nothing was
+ 	 * over 222. What the lights do not need goes to the white; from two stops under it down nothing changes. A picture that is light for the
+  * most part, a wall, a carpet, a cupboard, does without: it came out washed out, half a stop over a Pixel's of the same (27.12.2026, seven pairs). */
+-	const float spare = SPARE * j->lit * CLAMP(1 - j->head / 1.6f, 0.f, 1.f) * CLAMP((.75f - j->much) / .2f, 0.f, 1.f), old = 116 * cbrtf(fexp2(j->tone[120])) - 16, white = old + spare * (WHITE_L - old), end = MAX(j->head, .5f);
++	const float spare = SPARE * j->lit * CLAMP(1 - j->bare / 1.6f, 0.f, 1.f) * CLAMP((.75f - j->much) / .2f, 0.f, 1.f), old = 116 * cbrtf(fexp2(j->tone[120])) - 16, white = old + spare * (WHITE_L - old), end = MAX(j->bare, .5f);
+ 	if (spare > 0) for (int i = 100; i <= 160; i++) {
+ 		const float x = i * .1f - 12, L = 116 * cbrtf(fexp2(j->tone[i])) - 16, u = MIN(x / 2 + 1, 1.f), over = white + (100 - white) * (1 - powf(1 - MIN(x / end, 1.f), 1.5f));
+ 		j->tone[i] = light_of(x <= 0 ? L + (white - old) * u * u * (3 - 2 * u) : L + spare * (over - L));
+ 	}
++	/* What the short frames have found over white takes the place that is left there; the room under it is as light as without them. */
++	if (j->head > j->bare) { const float from = 116 * cbrtf(fexp2(j->tone[120])) - 16; for (int i = 121; i <= 160; i++) j->tone[i] = light_of(from + (100 - from) * (1 - powf(1 - MIN((i * .1f - 12) / MAX(j->head, .5f), 1.f), 1.5f))); }
+ }
+ #ifndef FAR
+ #define FAR 384                 /* pixels: how far the light of a place reaches */
+@@ -1355,13 +1454,15 @@ static int analyse(Job *j)
+ 	if (!Y) return -1;
+ 	float *s = Y+n, *L = Y+4*n;
+ 	for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) { float a = 0; for (int k = 0; k < 4; k++) { float o[3]; colour(j, (size_t) (y * DS + 1 + (k >> 1) * 4) * W + x * DS + 1 + (k & 1) * 4, o); a += LUMA(o); } Y[y * w + x] = MAX(a / 4, 1e-5f); }
++	const float *cut = Y; if (j->nshort) { /* white is found as if the short frames were not there: they are for the lights alone, the room stays as light as it was */
++		float *q = Y+2*n; cut = q; for (int y = 0; y < h; y++) { const float gy = (j->fine ? RY0 + .5f * y * DS : y * DS) * 16.f / H; const int yi = MIN((int) gy, 15); for (int x = 0; x < w; x++) { float c[3]; for (int k = 0; k < 3; k++) { const float *g = j->rows->lens[k][yi] + x * DS; c[k] = (1 - gy + yi) * g[0] + (gy - yi) * g[W]; } q[y * w + x] = MIN(Y[y * w + x], MAX(c[1], MIN(c[0] / j->rim[0], c[2] / j->rim[1]))); } } }
+ 	/* Two passes select the same percentile as sorting the entire plane.
+ 	 * Y is positive, so the high bits of its float encoding are ordered. */
+ 	unsigned hist[4096] = {0};
+-	for (size_t i = 0; i < n; i++) { union { float f; uint32_t u; } v = {Y[i]}; hist[v.u >> 20]++; }
++	for (size_t i = 0; i < n; i++) { union { float f; uint32_t u; } v = {cut[i]}; hist[v.u >> 20]++; }
+ 	unsigned bin = 0, rank = (unsigned)(n*.97), count = 0;
+ 	while (rank >= hist[bin]) rank -= hist[bin++];
+-	for (size_t i = 0; i < n; i++) { union { float f; uint32_t u; } v = {Y[i]}; if ((v.u >> 20) == bin) s[count++] = Y[i]; }
++	for (size_t i = 0; i < n; i++) { union { float f; uint32_t u; } v = {cut[i]}; if ((v.u >> 20) == bin) s[count++] = cut[i]; }
+ 	qsort(s, count, 4, cmpf); float p97 = MAX(s[rank], .02f);
+ 	/* Where there is next to no light, what would be brightened is noise: the grain left after merging may reach a seventh of white, no more. */
+ 	{ float grain = GRAIN_K * sqrtf(j->read * j->spread) / (WHITE / SCALE), seen = p97 * p97; p97 = sqrtf(seen + grain * grain); j->lit = seen / (p97 * p97); }
+@@ -1373,8 +1474,10 @@ static int analyse(Job *j)
+ 		if (!j->ab[k]) { free(Y); return -1; }
+ 	}
+ 	/* how far the lights go: the 99.9th percentile, in stops over white */
+-	if (!again) { unsigned over[60] = { 0 }, c = 0; for (size_t i = 0; i < n; i++) if (L[i] > 0) over[MIN((int) (L[i] * 10), 59)]++; int k = 59; while (k > 0 && (c += over[k]) < n / 1000) k--; j->head = k * .1f; size_t m = 0; for (size_t i = 0; i < n; i++) m += L[i] > -1.2f; j->much = (float) m / n; tone_for(j); }
+-	tone_guide(L, w, h, FAR / DS, 1.f, j->ab[4], j->ab[5], Y);
++	if (!again) { for (int s = 0; s <= (j->nshort > 0); s++) { unsigned over[60] = { 0 }, c = 0; for (size_t i = 0; i < n; i++) { const float l = s ? flog2(MAX(cut[i] * j->ev / p97, 1e-4f)) : L[i]; if (l > 0) over[MIN((int) (l * 10), 59)]++; } int k = 59; while (k > 0 && (c += over[k]) < n / 1000) k--; j->bare = k * .1f; if (!s) j->head = j->bare; } size_t m = 0; for (size_t i = 0; i < n; i++) m += L[i] > -1.2f; j->much = (float) m / n; tone_for(j); }
++	if (j->nshort) { /* nor may the lights that were found darken what is beside them */
++		float *q = malloc(n * sizeof *q); if (!q) { free(Y); return -1; } for (size_t i = 0; i < n; i++) q[i] = flog2(MAX(cut[i] * j->ev / p97, 1e-4f)); tone_guide(q, w, h, FAR / DS, 1.f, j->ab[4], j->ab[5], Y); free(q);
++	} else tone_guide(L, w, h, FAR / DS, 1.f, j->ab[4], j->ab[5], Y);
+ 	if (!again) lift_for(j, L, n);
+ 	if (!again) face_for(j, L, w, h);
+ 	/* Gain map of the HDR rendition: lights may shine up to 2.6 stops brighter than the photo shows them, white paper stays.
+@@ -1462,7 +1565,7 @@ static void chroma(const Job *j, Lines *L, int r, int a0, int b0, int hw, float
+ 			v -= .08f*lum;
+ 			/* Near bright edges, keep the wide fit unless there is
+ 			 * strong colour over a larger area than the fringe itself. */
+-			float clip = CLAMP((mg[i]+2.5f*sqrtf(lum))/(j->norm*WHITE)*5.f-3.25f,0.f,1.f);
++			float clip = CLAMP((mg[i]+2.5f*sqrtf(lum))/(j->norm*WHITE)*(5.f/j->top)-3.25f,0.f,1.f);
+ 			float threshold = (noise+5.f*read*j->spread*grain)*(1.6f+2.24f*j->wb[2]*j->wb[2]);
+ 			guard[i] = 1.f-clip*CLAMP(1.5f - 3.f*energy[i]/(lum+mg[i]*mg[i]+1e-6f),0.f,1.f);
+ 			detail[i] = CLAMP((v-threshold)/(threshold+1e-9f),0.f,1.f);
+@@ -1602,7 +1705,7 @@ static void finish_strip(int s, void *p)
+ 	/* Estimate the variance of structure above the noise floor, then
+ 	 * average overlapping local fits to avoid printing a box around edges. */
+ 	const float model = j->shot*j->norm*SCALE, n2 = LUMA_N*model*j->spread, unit_read = j->read*j->norm*SCALE/j->shot, extra = .01f+READ_SEEN*unit_read;
+-	float gsum[FS / DS][FW / DS] = { { 0 } }, mx[9]; for (int i = 0; i < 9; i++) mx[i] = j->m[i] * j->norm;
++	float gsum[FS / DS][FW / DS] = { { 0 } }, mx[9]; for (int i = 0; i < 9; i++) mx[i] = j->m[i] * j->norm * j->over;
+ 	for (int y = 0; y < h; y++) {
+ 		{
+ 			const size_t row = (size_t)CLAMP(a0+y,0,H-1)*W; const uint16_t *q[3]; uint16_t pad[3][FW+2*FM+2];
+@@ -1667,8 +1770,8 @@ static void free_pyramids(Job *j)
+ static float stuck(const Job *j)
+ {
+ 	float a[3][2] = { { 0 } }, most = 0;
+-	for (int i = 0; i < j->n; i++) { float u, v; flow_at(j,i,GW/2,GH/2,&u,&v); u *= 2*(float)M_PI; v *= 2*(float)M_PI; const float p[3] = { u, v, u+v }; for (int k = 0; k < 3; k++) { a[k][0] += cosf(p[k]); a[k][1] += sinf(p[k]); } }
+-	for (int k = 0; k < 3; k++) most = MAX(most,hypotf(a[k][0],a[k][1])/j->n);
++	const int n = j->n-j->nshort; for (int i = 0; i < n; i++) { float u, v; flow_at(j,i,GW/2,GH/2,&u,&v); u *= 2*(float)M_PI; v *= 2*(float)M_PI; const float p[3] = { u, v, u+v }; for (int k = 0; k < 3; k++) { a[k][0] += cosf(p[k]); a[k][1] += sinf(p[k]); } }
++	for (int k = 0; k < 3; k++) most = MAX(most,hypotf(a[k][0],a[k][1])/n);
+ 	return STUCK*CLAMP((most-.4f)/.35f,0.f,1.f);
+ }
+ /* There is no light below none. Now and then the sensor sets its black by 2 to 4 units lower, unlike for unlike colours (seen with a bright
+@@ -1689,15 +1792,16 @@ static int merge(Job *j)
+ 	}
+ 	j->rows = malloc(sizeof *j->rows);
+ 	if (!j->rows) return -1;
+-	rows_init(j->rows, j->wb, j->fine); j->stuck = stuck(j); j->width2 = MIN(j->n < 8 ? 4.5f : WIDTH2, WIDTH2-(WIDTH2-2.5f)*j->stuck);   /* few frames leave gaps a narrow kernel falls into */
++	rows_init(j->rows, j->wb, j->fine); j->stuck = stuck(j); j->width2 = MIN(j->n-j->nshort < 8 ? 4.5f : WIDTH2, WIDTH2-(WIDTH2-2.5f)*j->stuck);   /* few frames leave gaps a narrow kernel falls into */
+ 	par(j->fine ? 4*((BY+1)/2) : BY, merge_tile, j);
+-	par(3, sunken, j); rim_colour(j); par((H+31)/32, reconstruct, j);
+ 	/* Mean inverse effective frame count: the finish scales the sensor's
+ 	 * noise model by it. Measuring noise in the picture instead mistook
+ 	 * fine texture for noise and noise without its finest part for none. */
+ 	double spread = 0;
+ 	for (int y = 0; y < BY; y++) for (int x = 0; x < BX; x++) spread += j->clear[y][x];
+ 	j->spread = spread/(BX*BY);
++	par(3, sunken, j); rim_colour(j); if (j->nshort) par(j->fine ? 4*((BY+1)/2) : BY, fill_tile, j);
++	par((H+31)/32, reconstruct, j);
+ 	for (int c = 0; c < 3; c++) {
+ 		free(j->mrg[c]); j->mrg[c] = j->clean[c]; j->clean[c] = NULL;
+ 	}
+@@ -1706,7 +1810,7 @@ static int merge(Job *j)
+ 
+ static int develop(uint8_t **frames, int n, const PppShot *shot, uint8_t *rgb, PppReport *rep)
+ {
+-	if (n < 1 || n > MAXN || (shot->bits && shot->bits != 8 && shot->bits != 10) || shot->nlong < 0 || shot->nlong >= n || (shot->nlong && !(shot->ratio > 1))) return -1;
++	if (n < 1 || n > MAXN || (shot->bits && shot->bits != 8 && shot->bits != 10) || shot->nlong < 0 || shot->nlong >= n || (shot->nlong && (!(shot->ratio > 0) || shot->ratio == 1))) return -1;
+ #ifdef __GLIBC__
+ 	/* tiles allocate the same scratch over and over: do not hand it back in between */
+ 	mallopt(M_MMAP_THRESHOLD, 16 << 20); mallopt(M_TRIM_THRESHOLD, 64 << 20);
+@@ -1716,8 +1820,8 @@ static int develop(uint8_t **frames, int n, const PppShot *shot, uint8_t *rgb, P
+ 	if (!j) return -1;
+ 	atomic_init(&j->failed,0);
+ 	j->n = n; j->wide = shot->bits == 10; j->black = j->wide ? BLACK10*.25f : BLACK;
+-	j->raw = frames; noise_params(shot->gain,j->wide,shot->plain,&j->shot,&j->read); j->nlong = shot->nlong; j->bracket = shot->nlong > 0; for (int i = 0; i < n; i++) {
+-		const int l = j->bracket && i >= n-shot->nlong; j->light[i] = l ? shot->ratio : 1; if (l) j->light[i] = measured(j,i); j->shots[i] = j->shot; j->reads[i] = j->read; if (!l) continue;
++	j->raw = frames; noise_params(shot->gain,j->wide,shot->plain,&j->shot,&j->read); { const int s = shot->nlong && shot->ratio < 1; j->nshort = s ? shot->nlong : 0; j->nlong = s ? 0 : shot->nlong; } j->top = j->over = 1; j->bracket = j->nlong > 0; for (int i = 0; i < n; i++) {
++		const int l = i >= n-shot->nlong; j->light[i] = l ? shot->ratio : 1; if (l) j->light[i] = measured(j,i); j->shots[i] = j->shot; j->reads[i] = j->read; if (!l) continue;
+ 		if (shot->long_gain > 0) noise_params(shot->long_gain,j->wide,shot->plain,&j->shots[i],&j->reads[i]);
+ 		j->shots[i] /= j->light[i]; j->reads[i] /= j->light[i]*j->light[i];
+ 	}
+@@ -1746,12 +1850,15 @@ static int develop(uint8_t **frames, int n, const PppShot *shot, uint8_t *rgb, P
+ 	/* frames smeared by hand shake count less, the sharpest one leads */
+ 	/* A smear of a few pixels takes a tenth to a quarter off the sharpness, frames alike differ by 5%: hence the steep fall. The better half of
+ 	 * the burst counts in full whatever it is like: a clean photo is worth more than one sharp frame. */
+-	float rank[MAXN]; for (int i = 0; i < n; i++) rank[i] = j->sharp[i] / MAX(best, 1); qsort(rank, n, sizeof *rank, cmpf); const float keen = MAX(MIN(rank[n/2], KEEN), 1e-3f);
++	const int most = n-j->nshort; float rank[MAXN]; for (int i = 0; i < most; i++) rank[i] = j->sharp[i] / MAX(best, 1); qsort(rank, most, sizeof *rank, cmpf); const float keen = MAX(MIN(rank[most/2], KEEN), 1e-3f);
+ 	for (int i = 0; i < n; i++) { float q = j->sharp[i] / MAX(best, 1); q = MIN(q, 1.f); j->sharp[i] = i == j->ref ? 1 : j->light[i] > 1 ? MAX(q, .02f) : MAX(powf(MIN(q/keen,1.f),SMEAR), .02f); /* a long frame is always smeared a little: what that spoils, trust() finds block by block */ }
+ 	par(BY, cell_means, j);
+ 	turns(n, 1+TRUST, align_step, j);
+ 	if (j->failed) goto done;
+ 	if (!NOFRINGE) fringes(j);
++	if (j->nshort) { /* the ceiling of the least short of them; more than the planes hold is of no use */
++		float least = 0; for (int i = n-j->nshort; i < n; i++) least = MAX(least,j->light[i]); j->top = 1/least; j->over = MAX(j->top*1.25f,1.f); fill_from(j); if (j->failed) goto done;
++	}
+ 	free_pyramids(j); t1 = now_ms();
+ 	if (merge(j)) goto done;
+ 	t2 = now_ms(); if (shot->merged) shot->merged(j->mrg, j->ref, shot->data);
+diff --git a/src/process.h b/src/process.h
+index 9494e52..7d7f2ea 100644
+--- a/src/process.h
++++ b/src/process.h
+@@ -11,7 +11,7 @@ typedef struct {
+ 	int superres;           /* 2: develop the middle half of the frame on a grid twice as fine */
+ 	int bits;               /* 0 or 8: uint8_t, 10: native uint16_t with bits 0..9 populated */
+ 	int plain;              /* front: taken with the sensor's pixel filter off */
+-	int nlong; float ratio, long_gain; /* the last nlong frames were exposed ratio times longer, at long_gain */
++	int nlong; float ratio, long_gain; /* the last nlong frames have ratio times the light, at long_gain. Under 1 they are there only for what is clipped in the others (tools/test-clip.c) */
+ 	int x0, y0;             /* ppp_imx519_tele: where its window lies in the area ppp_imx519 develops */
+ 	float shade;            /* light in the shadows alone, stops, -1.5..1.5; ev is the light of all */
+ 	float spot[4];          /* what the photo is of, x0 y0 x1 y1 of the developed area, 0..1: the frame where this is sharpest leads. Zeros: the whole */
+diff --git a/tools/develop.c b/tools/develop.c
+index bb3c694..7d2c1ff 100644
+--- a/tools/develop.c
++++ b/tools/develop.c
+@@ -18,7 +18,7 @@ int main(int c, char **v)
+ #endif
+ 	} fclose(h); }
+ 	else for (int i = 0; i < n; i++) { f[i] = malloc(z); FILE *h = fopen(v[i + 3], "rb"); if (!h || fread(f[i], 1, z, h) != z) { perror(v[i + 3]); return 1; } fclose(h); }
+-	uint8_t *rgb = malloc((size_t) PPP_OUT_W * PPP_OUT_H * 3); PppShot s = { atof(v[1]), 0, 0, 0, getenv("SUPERRES") ? 2 : 0 };
++	uint8_t *rgb = malloc((size_t) PPP_OUT_W * PPP_OUT_H * 3); PppShot s = { atof(v[1]), 0, 0, 0, getenv("SUPERRES") ? 2 : 0 }; if (getenv("LONG")) sscanf(getenv("LONG"), "%d,%f,%f", &s.nlong, &s.ratio, &s.long_gain); /* LONG=3,.25,3.5: the last three of a quarter of the light, at that gain */
+ #ifdef BITS
+ 	s.bits = ten ? 10 : 8;
+ #endif
+diff --git a/tools/test-clip.c b/tools/test-clip.c
+index c6bb5a6..58ea35a 100644
+--- a/tools/test-clip.c
++++ b/tools/test-clip.c
+@@ -1,37 +1,46 @@
+ /* Clipped parts of a photo against a drawn burst: a dim warm room, and in it a window with cold light that grows downwards from half of
+  * what fills green to four times it, in three tints (left to right: daylight, shade, blue sky). The colour must go over to white
+  * smoothly: no dots, no torn rims, no violet and no dark ring. SKY=1: the white balance of the first tint, daylight. FINE=1: zoomed twice, the finer
+- * grid. DIM=.2: nothing is
++ * grid. SHORT=3: so many frames more of a quarter of the light, by gain: stripes in the window must be seen up to 3.5 times what fills
++ * the sensor. MOVE=90: something dark goes there in them alone, and must not show. ROUNDS=7: only for the time.
++ * FLICK=.1: the lamps of the room pulse. DIM=.2: nothing is
+  * clipped, and the picture must be the same to the byte as before a change (cmp of two out.ppm, FULL=1 writes all of it).
+- * gcc -O3 -ffast-math -w -std=gnu11 tools/test-clip.c src/process-imx519.c -lm -lpthread -o test-clip; [FINE=1] [SKY=1] [GAIN=14] [N=12] [ROWS=1] ./test-clip [out.ppm] */
++ * gcc -O3 -ffast-math -w -std=gnu11 tools/test-clip.c src/process-imx519.c -lm -lpthread -o test-clip; [SHORT=3] [MOVE=90] [FLICK=.1] [FINE=1] [SKY=1] [GAIN=14] [N=12] [ROWS=1] ./test-clip [out.ppm] */
+ #include "../src/process.h"
+ #include <math.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #define E ppp_imx519
++#define MIN4(v) fminf(fminf(v[0], v[1]), fminf(v[2], v[3]))
++/* stripes of 24 pixels, 15 % each way, down the first 300 pixels of a lane; and a dark thing there in the short frames only */
++#define STRIPES(u, v) (((int) (u) - X0) % LANE > 60 && ((int) (u) - X0) % LANE < 360)
++#define MOVED(u, v) (hypotf(((int) (u) - X0) % LANE - 700, (v) - 2700) < move)
+ enum { X0 = 1300, X1 = 4300, Y0 = 500, Y1 = 3100, LANES = 3, LANE = (X1 - X0) / LANES };
+ int main(int argc, char **argv)
+ {
+-	const int W = E.w, H = E.h, sky = getenv("SKY") != 0, all_of = getenv("FULL") != 0, fine = getenv("FINE") != 0, n = getenv("N") ? atoi(getenv("N")) : 12; const float dim = getenv("DIM") ? atof(getenv("DIM")) : 1, gain = getenv("GAIN") ? atof(getenv("GAIN")) : 14, A = .027f * gain, R = .03f + .0024f * gain * gain;
++	const int W = E.w, H = E.h, sky = getenv("SKY") != 0, all_of = getenv("FULL") != 0, fine = getenv("FINE") != 0, m = getenv("N") ? atoi(getenv("N")) : 12, shorts = getenv("SHORT") ? atoi(getenv("SHORT")) : 0, n = m + shorts; const float part = .25f, flick = getenv("FLICK") ? atof(getenv("FLICK")) : 0, move = getenv("MOVE") ? atof(getenv("MOVE")) : 0; const float dim = getenv("DIM") ? atof(getenv("DIM")) : 1, gain = getenv("GAIN") ? atof(getenv("GAIN")) : 14, A = .027f * gain, R = .03f + .0024f * gain * gain;
+ 	static const float cold[LANES][2] = { { .55f, .507f }, { .451f, .646f }, { .38f, .80f } }, lamp[2] = { .80f, .335f }; static float g[65536]; uint8_t *f[32]; srand(1);
+ 	for (int i = 0; i < 65536; i++) g[i] = sqrt(-2 * log((rand() + 1.) / (RAND_MAX + 2.))) * cos(6.2831853 * rand() / RAND_MAX);
+ 	const float *lens[3] = { E.lens_table(0), E.lens_table(1), E.lens_table(2) };
+ 	for (int i = 0; i < n; i++) {
+-		uint16_t *o = malloc((size_t) W * H * 2); f[i] = (uint8_t *) o; const float dx = 3 * sinf(i * 1.7f), dy = 2.5f * cosf(i * 2.3f); uint32_t z = 88172645u * (i + 1) + 7;
++		const int brief = i >= m; const float less = brief ? part : 1, a_ = A * less, r_ = .03f + .0024f * gain * gain * less * less; uint16_t *o = malloc((size_t) W * H * 2); f[i] = (uint8_t *) o; const float dx = 3 * sinf(i * 1.7f), dy = 2.5f * cosf(i * 2.3f); uint32_t z = 88172645u * (i + 1) + 7;
+ 		for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+-			const float u = fine ? 2 * (x - (W / 4 + 8) / 16 * 16) + dx : x + dx, v = fine ? 2 * (y - (H / 4 + 8) / 16 * 16) + dy : y + dy; const int c = (y & 1) + (x & 1); float l, tint;
+-			if (u > X0 && u < X1 && v > Y0 && v < Y1) { l = 120 * exp2f(3 * (v - Y0) / (Y1 - Y0)) * dim; const float *t = cold[(int) (u - X0) / LANE]; tint = c == 1 ? 1 : t[c / 2]; }
+-			else { const int b = ((int) (u + 64) / 90 * 7919 + (int) (v + 64) / 70 * 104729) % 97; l = sky ? 60 + .6f * b : 6 + .2f * b; const float *t = sky ? cold[0] : lamp; tint = c == 1 ? 1 : t[c / 2]; }
+-			const float gx = x * 16.f / W, gy = y * 16.f / H; const int a = gx, b = gy; const float s = gx - a, t = gy - b, *q = lens[c] + b * 17 + a; l *= tint / ((1 - t) * ((1 - s) * q[0] + s * q[1]) + t * ((1 - s) * q[17] + s * q[18]));
+-			z ^= z << 13; z ^= z >> 17; z ^= z << 5; const float w = 64.5f + 4 * (l + g[z >> 16] * sqrtf(A * l + R)); o[(size_t) y * W + x] = w < 0 ? 0 : w > 1023 ? 1023 : w;
++			const float u = fine ? 2 * (x - (W / 4 + 8) / 16 * 16) + dx : x + dx, v = fine ? 2 * (y - (H / 4 + 8) / 16 * 16) + dy : y + dy; const int c = (y & 1) + (x & 1); float l, tint; int k = -1;
++			if (u > X0 && u < X1 && v > Y0 && v < Y1) { k = (int) (u - X0) / LANE; l = 120 * exp2f(3 * (v - Y0) / (Y1 - Y0)) * dim; if (STRIPES(u, v)) l *= 1 + .15f * sinf(u * .2618f); const float *t = cold[k]; tint = c == 1 ? 1 : t[c / 2]; }
++			else { const int b = ((int) (u + 64) / 90 * 7919 + (int) (v + 64) / 70 * 104729) % 97; l = sky ? 60 + .6f * b : 6 + .2f * b; if (flick > 0) l *= 1 + flick * sinf(6.2832f * (v / 1150 + i * .37f)); const float *t = sky ? cold[0] : lamp; tint = c == 1 ? 1 : t[c / 2]; }
++			const float gx = x * 16.f / W, gy = y * 16.f / H; const int a = gx, b = gy; const float s = gx - a, t = gy - b, *q = lens[c] + b * 17 + a; if (k >= 0 && brief && MOVED(u, v)) l = 20 * dim; l *= less * tint / ((1 - t) * ((1 - s) * q[0] + s * q[1]) + t * ((1 - s) * q[17] + s * q[18]));
++			z ^= z << 13; z ^= z >> 17; z ^= z << 5; const float w = 64.5f + 4 * (l + g[z >> 16] * sqrtf(a_ * l + r_)); o[(size_t) y * W + x] = w < 0 ? 0 : w > 1023 ? 1023 : w;
+ 		}
+ 	}
+-	uint8_t *rgb = malloc((size_t) E.out_w * E.out_h * 3); PppShot s = { gain, sky ? cold[0][0] : lamp[0], sky ? cold[0][1] : lamp[1] }; s.bits = 10; s.superres = fine ? 2 : 0; PppReport r; if (E.develop(f, n, &s, rgb, &r)) return 1;
+-	const int crop = (W - E.out_w) / 2; int bad = 0; printf("used %d/%d light %.3f %.3f merge %.0f of %.0f ms\n", r.used, n, r.wb_r, r.wb_b, r.ms_merge, r.ms_total);
++	uint8_t *rgb = malloc((size_t) E.out_w * E.out_h * 3); PppShot s = { gain, sky ? cold[0][0] : lamp[0], sky ? cold[0][1] : lamp[1] }; s.bits = 10; if (shorts) { s.nlong = shorts; s.ratio = part; s.long_gain = gain * part; } s.superres = fine ? 2 : 0; PppReport r; if (E.develop(f, n, &s, rgb, &r)) return 1;
++	for (int i = getenv("ROUNDS") ? atoi(getenv("ROUNDS")) : 0; i > 0; i--) { PppReport q; if (E.develop(f, n, &s, rgb, &q)) return 1; printf("align %.0f merge %.0f finish %.0f, %.0f ms\n", q.ms_align, q.ms_merge, q.ms_finish, q.ms_total); free(q.gain); fflush(stdout); }
++	const int crop = (W - E.out_w) / 2; int bad = 0; double room = 0, rough = 0; int rooms = 0; printf("used %d/%d light %.3f %.3f align %.0f merge %.0f finish %.0f, %.0f ms\n", r.used, n, r.wb_r, r.wb_b, r.ms_align, r.ms_merge, r.ms_finish, r.ms_total);
+ #define AT(x, y, c) rgb[((size_t) ((y) - crop) * E.out_w + (x) - crop) * 3 + (c)]
++	for (int y = 300; y < 3300; y += 2) for (int x = 200; x < 1200; x += 2) { const int d = AT(x, y, 1) - AT(x + 2, y, 1); room += AT(x, y, 1); if (abs(d) < 12) { rough += d * d; } rooms++; }
++	printf("the room: level %.2f, neighbours differ by %.2f\n", room / rooms, sqrt(rough / rooms));
+ 	for (int k = 0; k < LANES; k++) {
+-		enum { S = 40 }; const int a = X0 + k * LANE + 60, b = a + LANE - 160; long dots = 0, all = 0; float worst = 0, grain = 0; int at = 0, violet = 0, dark = 0, top = 0;
++		enum { S = 40 }; const int a = X0 + k * LANE + 400, b = X0 + (k + 1) * LANE - 100; long dots = 0, all = 0; float worst = 0, grain = 0; int at = 0, violet = 0, dark = 0, top = 0;
+ 		for (int y = Y0 + 60; y + S < Y1 - 40; y += S) { long out = 0, seen = 0; int show[3];
+ 			for (int x = a; x + S <= b; x += S) { /* what stands out of the median of a small place, blue against green */
+ 				int h[3][256] = { { 0 } }, med[3]; for (int v = y; v < y + S; v++) for (int u = x; u < x + S; u++) for (int c = 0; c < 3; c++) h[c][AT(u, v, c)]++;
+@@ -43,7 +52,11 @@ int main(int argc, char **argv)
+ 			{ const int v = (show[0] < show[2] ? show[0] : show[2]) - show[1]; if (v > violet) violet = v; if (show[1] > top) top = show[1]; if (top - show[1] > dark) dark = top - show[1]; }
+ 			if (getenv("ROWS") && !((y - Y0 - 60) % (2 * S))) printf("   %4d light %3.0f: %3d %3d %3d  out %.2f%%\n", y, 120 * exp2f(3.f * (y + S / 2 - Y0) / (Y1 - Y0)), show[0], show[1], show[2], 100. * out / seen);
+ 		}
+-		const int wrong = 100. * dots / all > .05 || worst > 1 || violet > 12 || dark > 6; bad |= wrong; printf("tint %d: out of place %.3f%%, worst rows %.2f%% at %d, colour rms in a place at most %.1f, violet by %d, darker again by %d%s\n", k, 100. * dots / all, worst, at, grain, violet, dark, wrong ? "  WRONG" : "");
++		float seen[4] = { 0 }; for (int q = 0; q < 4; q++) { /* what is left of the stripes at 1.2, 1.7, 2.4 and 3.5 times what fills the sensor */
++			const int y = Y0 + (Y1 - Y0) / 3.f * log2f((float[]) { 1.2f, 1.7f, 2.4f, 3.5f }[q] * 2) ; double c = 0, s = 0, g = 0; for (int v = y - 20; v < y + 20; v++) for (int x = X0 + k * LANE + 80; x < X0 + k * LANE + 80 + 240; x++) { const float t = AT(x, v, 1); c += t * cos(x * .2618); s += t * sin(x * .2618); g += t; } seen[q] = 200 * hypot(c, s) / g; }
++		int ghost = 0, ox = X0 + k * LANE + 700; for (int v = 2620; v < 2780; v++) for (int x = ox - 80; x < ox + 80; x++) for (int c = 0; c < 3; c++) { const int d = AT(ox - 200, v, c) - AT(x, v, c); if (d > ghost) ghost = d; }
++		printf("   stripes, %% of light: %.1f %.1f %.1f %.1f; what has moved stands out by %d\n", seen[0], seen[1], seen[2], seen[3], ghost);
++		const int wrong = 100. * dots / all > .05 || worst > 1 || violet > 12 || dark > 6 || (shorts && (MIN4(seen) < 2.5f || ghost > 25)); bad |= wrong; printf("tint %d: out of place %.3f%%, worst rows %.2f%% at %d, colour rms in a place at most %.1f, violet by %d, darker again by %d%s\n", k, 100. * dots / all, worst, at, grain, violet, dark, wrong ? "  WRONG" : "");
+ 	}
+ 	if (argc > 1 && all_of) { FILE *o = fopen(argv[1], "wb"); fprintf(o, "P6 %d %d 255\n", E.out_w, E.out_h); fwrite(rgb, 3, (size_t) E.out_w * E.out_h, o); fclose(o); }
+ 	else if (argc > 1) { /* the window at a quarter */
+-- 
+2.50.1
+

@@ -1,0 +1,19 @@
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Mon, 28 Dec 2026 11:30:00 +0000
+Subject: [PATCH] Viewfinder: the map that lifts shadows is walked half by half
+
+One loop ran over both halves by the index of the first. That is beyond the array for the compiler: gcc 16 warns, and may leave out the second.
+---
+diff --git a/src/camera.c b/src/camera.c
+index 153b19c..10593ed 100644
+--- a/src/camera.c
++++ b/src/camera.c
+@@ -409,7 +409,7 @@ static void shade(PppCamera *c, float g[48 * 64][2], float gain)
+ 	for (int i = 0; i < 48 * 64; i++) light[i] = g[i][1] ? MAX(g[i][0] / g[i][1] + .5f, 0) / 239 * lens[(int) (i / 64 / 47.f * 16 + .5f) * 17 + (int) (i % 64 / 63.f * 16 + .5f)] : i >= 64 ? light[i - 64] : 0;
+ 	const gboolean on = e->lift_map(light, MAX(c->white, .015f), gain, BURST, c->ev, c->shadows, face, map, lift);
+ 	g_mutex_lock(&c->vlock); const float f = on && c->shade.on ? .2f : 1; /* no flicker */ if (!on && c->shade.on) { gboolean left = FALSE; for (int i = 0; i < 161; i++) { c->shade.lift[i] *= .8f; left |= fabsf(c->shade.lift[i]) > .02f; } c->shade.on = left; }
+-	else if (on) { if (!c->shade.on) memset(c->shade.lift, 0, sizeof lift); for (int i = 0; i < 2 * 48 * 64; i++) c->shade.map[0][i] += f * (map[0][i] - c->shade.map[0][i]); for (int i = 0; i < 161; i++) c->shade.lift[i] += .2f * (lift[i] - c->shade.lift[i]); c->shade.on = TRUE; }
++	else if (on) { if (!c->shade.on) memset(c->shade.lift, 0, sizeof lift); for (int m = 0; m < 2; m++) for (int i = 0; i < 48 * 64; i++) c->shade.map[m][i] += f * (map[m][i] - c->shade.map[m][i]); for (int i = 0; i < 161; i++) c->shade.lift[i] += .2f * (lift[i] - c->shade.lift[i]); c->shade.on = TRUE; }
+ 	g_mutex_unlock(&c->vlock);
+ }
+ static void meter(PppCamera *c, Buf *b)

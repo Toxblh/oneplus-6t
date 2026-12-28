@@ -1,0 +1,223 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Mon, 28 Dec 2026 11:40:04 +0000
+Subject: [PATCH 96] Photos: a tap goes where the tapped part is sharp in good light too, and stays there
+
+In daylight one tap sent the lens about between 214 and 402 for ten seconds, and
+then to "something near" at 303 with the wall sharp at 130: the pass over all
+places was for gains of 10 and more only, and after it the grids moved the lens
+again.
+
+- The pass is made for every tap on a photo. It goes on beyond 410, up to 690,
+  while each place is sharper than all before it: a thing at 530 was never found.
+- What it found is kept while the tapped part is three quarters as sharp as it was.
+  Half a second of less starts another pass, at most one in three seconds. The grids
+  and fine() no longer move the lens after a tap.
+- The exposure is held while the lens goes through its places: a lamp's blur changed
+  it, and the pass waited at 210 for each new one.
+- The tracker learns the tapped thing after the pass, in focus. It took the blur
+  of the pass for the thing, lost it, and the tap was forgotten.
+- A pass that saw nothing is not followed by a climb, that one went to 525 before an
+  empty ceiling. The lens goes back, the grids have half a second.
+- "Something near" has to prove itself at every gain, not only from 10 on.
+
+test-dusk: DAY=1, HANDZ, JUMP and AT; taps: STOP=FILE closes the camera at once.
+---
+diff --git a/src/camera-private.h b/src/camera-private.h
+index 59b6e18..6bd5389 100644
+--- a/src/camera-private.h
++++ b/src/camera-private.h
+@@ -90,7 +90,7 @@ struct _PppCamera {
+ 	float mean, level;                            /* brightness of the newest frame, and its slow average */ float rg, bg, white, rest;                    /* light estimate, 97th percentile for display; at 60 a second half of its way is for the picture between */ int below, moved; /* films: for how long white has had to come down faster than it may, metered pictures, each four times if the camera was moving; and for how many it had been moving before that */
+ 	struct { gboolean on; float map[2][48 * 64], lift[161]; } shade; float shadows; /* the light in the shadows, as the photo will have it (engine's lift_map), under vlock; the wish for more or less of it, stops */
+ 	float roix, roiy; gboolean tapped; gint64 tap_until; gboolean locked; gint64 lock_at; /* focus and exposure stay as they are, from then on */ float seen[6]; /* the mapping of the picture on the screen, under vlock */ float faced; /* a face is followed: its width, 0-1 of the picture; roix and roiy are its middle. 0: none. A tapped thing goes before it */ float fspeed; /* photos: how fast it goes across the picture, sensor px per ms */ float fcap; /* and the longest exposure that allows, us */ struct Faces *faces; Track prey; int aim; /* films: the chosen thing, and what is to be done about it with the next picture: 1 take it up, 2 learn how it looks in focus */
+-	int which, stuck; gboolean told; /* its place once more, with the first pictures */ /* orders the lens did not take */ gint64 phased; /* the last use of a phase grid */ float goal, gvar; /* where the lens should be by all grids so far, and how sure: steps, steps squared; 0: not known */ Aim spot; gboolean middle; int proved, pfrom; /* 1, -1: they lie */ float ptest, psharp; /* the grids say the same from two places of the lens; the first of them and what it said */ int ffore; gint64 fsent; /* the last order: from where, and when */ float cgain; int vain; /* searches by sharpness that found nothing */ PppFocus fstate; int fpos, fwait, fiter, foff; gboolean thing; float tx, ty, tplace, tsharp; /* its sharpness as the lens left for it, -1: not asked any more, and from where; when it was found not to be there, and what the view was */ float tbefore, tsum; int thome, tpics; PppFocus twas; guint32 tcells; /* the parts of the middle it is in, 0: about tx, ty */ gint64 denied; float nox, noy; Look look; int tseen; /* something near about the middle that the lens keeps to, camera.c near_thing() */ int fine, fine0, fbest, fturn, fpics, bias; gboolean fdone; float fsum, ftop, fsaid; int fheld; /* what the grids say at the place found, by so many of them */ double fzoom; /* fine(): the last steps by sharpness, and what they gave */ int lsaid; /* the place of the lens last told */ int srest; gint64 fstart; int ffrom, fmoves; PppFocus flast; float slope, plast; int poslast; int sweep; float swept[8], ftrack; int here; /* look_here(): 0 not yet for this tap, -1 done */ int climb, cdir, cbpos, clow; float cref, cbest, cside, cprev; gint64 cswept; float pd, pdconf;
++	int which, stuck; gboolean told; /* its place once more, with the first pictures */ /* orders the lens did not take */ gint64 phased; /* the last use of a phase grid */ float goal, gvar; /* where the lens should be by all grids so far, and how sure: steps, steps squared; 0: not known */ Aim spot; gboolean middle; int proved, pfrom; /* 1, -1: they lie */ float ptest, psharp; /* the grids say the same from two places of the lens; the first of them and what it said */ int ffore; gint64 fsent; /* the last order: from where, and when */ float cgain; int vain; /* searches by sharpness that found nothing */ PppFocus fstate; int fpos, fwait, fiter, foff; gboolean thing; float tx, ty, tplace, tsharp; /* its sharpness as the lens left for it, -1: not asked any more, and from where; when it was found not to be there, and what the view was */ float tbefore, tsum; int thome, tpics; PppFocus twas; guint32 tcells; /* the parts of the middle it is in, 0: about tx, ty */ gint64 denied; float nox, noy; Look look; int tseen; /* something near about the middle that the lens keeps to, camera.c near_thing() */ int fine, fine0, fbest, fturn, fpics, bias; gboolean fdone; float fsum, ftop, fsaid; int fheld; /* what the grids say at the place found, by so many of them */ double fzoom; /* fine(): the last steps by sharpness, and what they gave */ int lsaid; /* the place of the lens last told */ int srest; gint64 fstart; int ffrom, fmoves; PppFocus flast; float slope, plast; int poslast; int sweep; float swept[15], ftrack; int here; /* look_here() */ int climb, cdir, cbpos, clow; float cref, cbest, cside, cprev; gint64 cswept; float pd, pdconf;
+ 	Shot *want;                                   /* tripod burst being collected */ int wskip; float saved_us, saved_gain;
+ 	float due_us, due_gain; /* an exposure that waits for ppp_isp_follow */ float jump; gint64 jump_at; gboolean jumped; /* the last change of the exposure: how much, when it was sent, seen in a picture already */ int vb; int full, darker; /* films: pictures a second as chosen (film->fps is half of it in the dark), and for how long the light has asked for the other */ float rowstep; /* how far the picture went down since the last, sensor px */ float part[TILES], partus, partgain; int busy; /* films: brightness of the parts of the last picture and at what exposure; how many changed on their own, something goes about there */ int hz; gboolean pulsing; /* the mains' pulses that exposures are made of, 120 or (0 too) 100 a second; bright lamps were seen to pulse */ struct { float p[800], us; int n, seen, vb; gint64 t; double re[2], im[2], den[2], pow[2], top[2]; } lamp; /* see lamps() */
+ 	float hue[TILES][3], hue0[TILES][2], white0[2]; int whiten; /* colours of the parts of the picture, now and when the light was judged last, and what it was judged to be; judgements still to follow */
+diff --git a/src/camera.c b/src/camera.c
+index 10593ed..5b699b0 100644
+--- a/src/camera.c
++++ b/src/camera.c
+@@ -436,7 +436,7 @@ static void meter(PppCamera *c, Buf *b)
+ 	if (c->level <= 0) { c->level = b->mean; c->white = (w - c->m->eng->black) / 239.f; } { const float was = c->level; c->level = c->film ? b->mean /* two new exposures one after another went over the 2.5 times that are made up for (wanted): a jump */ : MAX(was + .12f * (b->mean - was), .4f * b->mean); c->white *= c->level / was; }
+ 	if (shaded) shade(c, green, b->gain);
+ 	if (c->aids & PPP_AID_BARS) ppp_bars(c, whole);
+-	const gboolean kept = (c->locked && g_get_monotonic_time() > c->lock_at) || (c->tapped && c->prey.state == TRACK_HIDDEN);
++	const gboolean kept = (c->locked && g_get_monotonic_time() > c->lock_at) || (c->tapped && c->prey.state == TRACK_HIDDEN) || c->here > 0 /* the lens goes through its places: a lamp's blur made the part brighter and darker, and the pass waited for each new exposure */;
+ 	float top = (w - c->m->eng->black) / 239.f; if (c->film && chosen && rn) { const float m = MAX(roi / rn - c->m->eng->black, .3f) / 239; top *= CLAMP(m / top / CLAMP(m / top, .2f, .55f), .4f, 2.5f); } /* the chosen thing is shown neither dark nor washed out */
+ 	/* A dark place stays one: from 40 ms of light at gain 1 on white comes up only .6 of the way that is missing (in stops), the whole of it made day of night, and grey
+ 	 * of the noise (an iPhone beside it left the lights of a dim corridor at L 66, here they were 93). Whoever touches a dark thing wants to see it. */
+@@ -582,7 +582,9 @@ static float spot_size(const PppCamera *c) { const float seen = 16 / c->zoom; re
+ static void follow(PppCamera *c, const Buf *b)
+ {
+ 	enum { STEP = 30, LOW = 60, HIGH = 560 }; const gboolean tap = c->fstate == PPP_FOCUS_SEEKING;
+-	if (c->settle || c->fwait /* on a long way back: a reading from there passed for the sharpness of home, and the climb went off */) return; const float v = contrast(c, b);
++	if (c->settle || c->fwait /* on a long way back: a reading from there passed for the sharpness of home, and the climb went off */) return;
++	if (tap && c->tapped && c->here == -1) { if (g_get_monotonic_time() - c->cswept > G_USEC_PER_SEC / 2) c->fstate = PPP_FOCUS_FAILED; return; } /* the pass saw nothing there, and the grids had their time: a climb went up the blur of a lamp beside an empty ceiling, to 525 */
++	const float v = contrast(c, b);
+ 	if (!c->climb) {
+ 		if (!tap) {
+ 			if (c->cref <= 0) { c->cref = v; c->clow = 0; return; }
+@@ -628,6 +630,7 @@ static float part_sharp(const PppCamera *c, const Buf *b, int i0, int j0, int w,
+  * a window says "in focus" wherever the lens is, and a curtain has nothing but noise. One reading of 28x28 blocks of a black picture wavered by 5.5 % of its noise:
+  * four of them have to be better by 3 sigmas; and by an eighth a sharp thing is above a blurred one (STANDS in seek.c). FALSE: the lens is on its way back, and
+  * no such thing is looked for until the view is another one, or ten seconds have passed: something may have been brought there. */
++enum { KEPT = -2 }; /* c->here: what was tapped has been found, see look_here() */
+ static float thing_reads(const PppCamera *c, const Buf *b, float *noise) { const int w = MIN(28, blk.w), h = MIN(28, blk.h); return part_sharp(c, b, CLAMP((int) ((c->tx * c->w - blk.x0) / 8) - w / 2, 0, blk.w - w), CLAMP((int) ((c->ty * c->h - blk.y0) / 8) - h / 2, 0, blk.h - h), w, h, noise); }
+ /* the same of the parts of the middle that look_near() chose: the thing may be smaller than what is about its middle, and a house beside it blurs as she grows sharp */
+ static float cells_read(const PppCamera *c, const Buf *b, float *noise) { const int w = blk.w / LOOK_X, h = blk.h / LOOK_Y; float s = 0, all = 0; int m = 0; for (int k = 0; k < LOOK_X * LOOK_Y; k++) if (c->tcells >> k & 1) { float q; s += part_sharp(c, b, k % LOOK_X * w, k / LOOK_X * h, w, h, &q); all += q; m++; } *noise = all / m; return s / m; }
+@@ -641,9 +644,9 @@ static gboolean thing_sharp(PppCamera *c, const Buf *b)
+ 		const float is = c->tsum / 4, dice = .055f * q * sqrtf(c->tcells ? .75f / __builtin_popcount(c->tcells) : 1.25f); c->tbefore = -1; if (is - was <= MAX(.12f * was, 3 * dice)) {
+ 			g_message("focus: nothing near at %d after all, %.1f there and %.1f at %d, noise %.1f", c->fpos, is, was, c->thome, q); c->denied = c->last; c->nox = c->px; c->noy = c->py;
+ 			c->thing = FALSE; c->fstate = c->twas; c->tseen = 0; c->gvar = c->cref = 0; c->proved = c->pfrom = c->clow = 0; aim_drop(&c->spot); fine_drop(c); ppp_lens(c, c->thome); c->fwait = 3; return FALSE; } }
+-	if (c->tsharp <= 0) { c->tsharp = v; return TRUE; } if (v < .55f * c->tsharp) return FALSE; c->tsharp += (v > c->tsharp ? .1f : .01f) * (v - c->tsharp); return TRUE;
++	if (c->tsharp <= 0) { c->tsharp = v; return TRUE; } if (v < (c->here == KEPT ? .75f /* a doll 15 to 20 steps off; what is held by a tap has nothing else to correct it */ : .55f) * c->tsharp) return FALSE; c->tsharp += (v > c->tsharp ? .1f : .01f) * (v - c->tsharp); return TRUE;
+ }
+-static void thing_found(PppCamera *c, int home, float before) { c->thing = TRUE; c->thome = home; c->tcells = c->tpics = 0; c->tsum = 0; c->tbefore = c->gain >= 10 && fabsf(home - c->tplace) > 24 ? before : -1; c->twas = c->fstate; if (c->tbefore >= 0) c->fstate = PPP_FOCUS_SEEKING; /* a photo waits until it is known */ c->tsharp = 0; aim_drop(&c->spot); aim_see(&c->spot, c->last / 1e6, c->tplace, 6); c->gvar = 36; c->proved = 1; c->climb = c->clow = 0; c->cref = 0; fine_drop(c); g_message("focus: something near at %.2f %.2f, it is sharp at %.0f, the lens is at %d", c->tx, c->ty, c->tplace, c->fpos); }
++static void thing_found(PppCamera *c, int home, float before) { c->thing = TRUE; c->thome = home; c->tcells = c->tpics = 0; c->tsum = 0; c->tbefore = fabsf(home - c->tplace) > 24 ? before : -1; c->twas = c->fstate; if (c->tbefore >= 0) c->fstate = PPP_FOCUS_SEEKING; /* a photo waits until it is known */ c->tsharp = 0; aim_drop(&c->spot); aim_see(&c->spot, c->last / 1e6, c->tplace, 6); c->gvar = 36; c->proved = 1; c->climb = c->clow = 0; c->cref = 0; fine_drop(c); g_message("focus: something near at %.2f %.2f, it is sharp at %.0f, the lens is at %d", c->tx, c->ty, c->tplace, c->fpos); }
+ /* In poor light the grids do not see a doll before a house as long as the lens is at the house: she is a blur then, and says nothing. So the lens,
+  * once at rest, looks a few steps nearer, one time for a scene, and the sharpness of each part of the middle over those places names where that part
+  * is sharp (seek.c). Half a second; a photo waits for it as for the last steps of the focus. */
+@@ -676,9 +679,9 @@ static void look_near(PppCamera *c, const Buf *b)
+ static gboolean near_thing(PppCamera *c, const Buf *b, float was, float *s, float *off)
+ {
+ 	if (c->tapped || (c->film && !g_getenv("PPP_NEAR")) /* ponytail: in films the lens walked between the thing and what is behind it, 0 of 5 held; on again when that is found */) { c->thing = FALSE; c->tseen = 0; return FALSE; }
+-	float x = c->roix, y = c->roiy, at = 0, sd = 0; const gboolean hit = ppp_phase_near(c, was, &x, &y, &at, &sd) && (c->thing || c->gain < 10 || !near_denied(c));
++	float x = c->roix, y = c->roiy, at = 0, sd = 0; const gboolean hit = ppp_phase_near(c, was, &x, &y, &at, &sd) && (c->thing || !near_denied(c));
+ 	/* A grid on its rim holds the house behind it too, and led the lens there from the doll, a little at a time. By night, while it is as sharp as it was, the lens rests */
+-	if (c->thing && c->gain >= 10 && fabsf(c->fpos - c->tplace) < 24 && thing_sharp(c, b)) { ppp_phase_drop(c); *s = 0; *off = 999; return TRUE; }
++	if (c->thing && (c->gain >= 10 || c->tbefore >= 0) && fabsf(c->fpos - c->tplace) < 24 && thing_sharp(c, b)) { ppp_phase_drop(c); *s = 0; *off = 999; return TRUE; }
+ 	if (hit && (c->tseen <= 0 || fabsf(at - c->tplace) < 30 + 2 * sd)) { const float k = c->tseen <= 0 ? 1 : .3f; c->tplace += k * (at - c->tplace); c->tx += k * (x - c->tx); c->ty += k * (y - c->ty); c->tseen = MIN(c->tseen + 2, 16); } else if (c->tseen > 1 || (c->tseen == 1 && !(c->thing && thing_sharp(c, b)))) c->tseen--;
+ 	if (!c->thing && c->tseen >= (c->seq < 60 ? 6 : 12)) { contrast(c, b); float n; const float v = thing_reads(c, b, &n) - n; thing_found(c, c->fpos, c->settle || c->fwait ? -1 : MAX(v, 0)); }
+ 	else if (c->thing && c->tseen <= 0) { c->thing = FALSE; c->gvar = 0; fine_drop(c); g_message("focus: nothing near any more"); }
+@@ -731,20 +734,28 @@ static void follow_phase(PppCamera *c, const Buf *b)
+ 	if (fabsf(d) <= least && !c->proved && seek && off < 3) c->proved = 1; /* many cells agree: false ones were never better than 5 */
+ 	if (fabsf(d) <= least && !c->proved && seek && abs(c->fpos - c->pfrom) < 18) { ppp_lens(c, c->fpos + (c->fpos > 160 ? -24 : 24)); return; }
+ 	if (fabsf(d) <= least && c->thing && !c->fdone && c->fheld < 10) { /* from here it is seen better than from the wall: asked anew */ if (seek) c->fstate = PPP_FOCUS_LOCKED; if (!c->fheld++) { aim_drop(&c->spot); aim_see(&c->spot, c->last / 1e6, c->fpos, 15); } return; }
+-	if (fabsf(d) <= least) { if (seek) c->fstate = PPP_FOCUS_LOCKED; if (c->film && c->thing && !c->fdone && !aim_moves(&c->spot)) { c->fdone = TRUE; c->fheld = 0; c->fzoom = c->zgoal; } if (!c->film && !c->settle && !aim_moves(&c->spot) && sd < 12 && c->zoom == c->zgoal && (c->fdone ? c->fzoom != c->zgoal : c->tapped || c->thing || c->zgoal > 1)) { c->fine = 1; c->fine0 = c->fpos; c->fpics = 1; c->fsum = 0; } if (sd < 10 && !c->settle) { const float v = contrast(c, b); c->cref = c->cref > 0 ? c->cref + .1f * (v - c->cref) : v; c->cgain = c->gain; } return; }
++	if (fabsf(d) <= least) { if (seek) c->fstate = PPP_FOCUS_LOCKED; if (c->film && c->thing && !c->fdone && !aim_moves(&c->spot)) { c->fdone = TRUE; c->fheld = 0; c->fzoom = c->zgoal; } if (!c->film && !c->settle && !aim_moves(&c->spot) && sd < 12 && c->zoom == c->zgoal && !c->tapped /* the pass over all places was better */ && (c->fdone ? c->fzoom != c->zgoal : c->thing || c->zgoal > 1)) { c->fine = 1; c->fine0 = c->fpos; c->fpics = 1; c->fsum = 0; } if (sd < 10 && !c->settle) { const float v = contrast(c, b); c->cref = c->cref > 0 ? c->cref + .1f * (v - c->cref) : v; c->cgain = c->gain; } return; }
+ 	c->cref = 0; if (seek && ++c->fiter > 12) { c->fstate = PPP_FOCUS_LOCKED; return; }
+ 	ppp_lens(c, lrintf(to));
+ }
+-/* A tap says where, and in poor light the grids do not hear it: a cell is wider than the thing, and the house behind has more to say. So the lens goes through its
+- * places, and the sharpness of the tapped part itself names the one (seek.c), as look_near() does for the middle. Photos only, a film would show it. With no top there the
+- * lens goes back and the grids are asked. */
++/* A tap says where, and the grids do not hear it: a cell is wider than the thing, and the house behind has more to say. In light too: after one tap the lens went
++ * about between 214 and 402 for ten seconds. So it goes through its places, and the sharpness of the tapped part itself names the one (seek.c), as look_near() does for the middle. Photos only, a film would show it. With no top there the
++ * lens goes back and the grids are asked. here: 0 not yet for this tap, from 1 on the way, -1 no top, KEPT the lens stays, see stays() */
+ static void look_here(PppCamera *c, const Buf *b)
+ {
+-	enum { FIRST = 130, STEP = 40, COUNT = 8 }; if (c->settle) return; if (!c->here) { c->here = 1; ppp_lens(c, FIRST); c->fwait = 3; return; } /* a picture on the way, one at the place */
+-	c->tx = c->roix; c->ty = c->roiy; contrast(c, b); float noise, top, low = 1e9, best = 0; c->swept[c->here - 1] = thing_reads(c, b, &noise) - noise; if (c->here++ < COUNT) { ppp_lens(c, FIRST + STEP * (c->here - 1)); c->fwait = 1; return; }
+-	int x[COUNT]; for (int i = 0; i < COUNT; i++) { x[i] = FIRST + STEP * i; low = MIN(low, c->swept[i]); best = MAX(best, c->swept[i]); } c->here = -1; c->cswept = g_get_monotonic_time();
+-	if (best - low < .3f * noise /* eight readings of nothing are not that far apart */ || !seek_top(x, c->swept, COUNT, STEP, noise, &top)) { ppp_lens(c, c->ffrom); c->fwait = 3; return; }
++	enum { FIRST = 130, STEP = 40, COUNT = 8, MOST = G_N_ELEMENTS(c->swept) /* to 690, 15 cm */ }; if (c->settle) return; if (!c->here) { c->here = 1; c->thing = FALSE; c->tseen = 0; ppp_lens(c, FIRST); c->fwait = 3; return; } /* a picture on the way, one at the place */
++	c->tx = c->roix; c->ty = c->roiy; contrast(c, b); float noise, top, low = 1e9, best = 0; c->swept[c->here - 1] = thing_reads(c, b, &noise) - noise; const int n = c->here++; float most = 0; for (int i = 0; i < n - 1; i++) most = MAX(most, c->swept[i]);
++	if (n < COUNT || (n < MOST && c->swept[n - 1] > most && c->swept[n - 1] > .3f * noise /* sharper and sharper: it is nearer still */)) { ppp_lens(c, FIRST + STEP * n); c->fwait = 1; return; }
++	int x[MOST]; for (int i = 0; i < n; i++) { x[i] = FIRST + STEP * i; low = MIN(low, c->swept[i]); best = MAX(best, c->swept[i]); } c->here = -1; c->cswept = g_get_monotonic_time();
++	if (best - low < .3f * noise /* eight readings of nothing are not that far apart */ || !seek_top(x, c->swept, n, STEP, noise, &top)) { ppp_lens(c, c->ffrom); c->fwait = 3; return; } top = MAX(top, FIRST); /* the stop of the lens: with the first reading the best one the top was named up to 20 steps below it */
+ 	ppp_lens(c, lrintf(top)); aim_drop(&c->spot); aim_see(&c->spot, c->last / 1e6, top, 6); c->gvar = 36; c->proved = 1; c->bias = c->fheld = 0; c->fdone = TRUE; c->fzoom = c->zgoal; c->cref = c->clow = 0; c->fstate = PPP_FOCUS_LOCKED;
++	c->here = KEPT; c->tplace = top; c->tsharp = 0; c->tbefore = -1;
++}
++/* What was found for a tap stays while it is as sharp as it was, whatever the grids say. Half a second of less, and the places are gone through again, not oftener than every three. */
++static gboolean stays(PppCamera *c, const Buf *b)
++{
++	if (c->here != KEPT || !c->tapped) return FALSE; c->tx = c->roix; c->ty = c->roiy; if (c->stay.t.state == TRACK_HIDDEN /* something is before it */ || thing_sharp(c, b)) { c->clow = 0; return TRUE; }
++	if (++c->clow >= 15 && !c->locked && g_get_monotonic_time() - c->cswept > 3 * G_USEC_PER_SEC) { c->clow = c->here = 0; c->fstate = PPP_FOCUS_SEEKING; } return TRUE;
+ }
+ static void focus_step(PppCamera *c, const Buf *b)
+ {
+@@ -754,7 +765,8 @@ static void focus_step(PppCamera *c, const Buf *b)
+ 	if (c->tapped && !c->locked && g_get_monotonic_time() > c->tap_until && c->fstate != PPP_FOCUS_SEEKING && hypotf(c->px - c->tapx, c->py - c->tapy) > .15f * c->w / c->zoom /* a view that has not changed has no reason to be focused anew */) { c->tapped = FALSE; c->roix = c->roiy = .5f; }
+ 	if (moving && (!c->phase || c->sweep || c->climb || c->here > 0)) { ppp_phase_drop(c); return; } /* measured on the way */
+ 	if (c->tapped && c->prey.state == TRACK_HIDDEN && c->fstate != PPP_FOCUS_SEEKING) { ppp_phase_drop(c); return; }
+-	if (c->here > 0 || (!c->here && c->phase && c->tapped && !c->film && c->gain >= 10 && c->fstate == PPP_FOCUS_SEEKING)) { ppp_phase_drop(c); look_here(c, b); return; }
++	if (c->here > 0 || (!c->here && c->phase && c->tapped && !c->film && c->fstate == PPP_FOCUS_SEEKING)) { ppp_phase_drop(c); look_here(c, b); return; }
++	if (stays(c, b)) { ppp_phase_drop(c); return; }
+ 	if (c->fine == LOOKING || may_look(c)) { ppp_phase_drop(c); look_near(c, b); return; }
+ 	if (c->fine && c->phase && !c->locked) { ppp_phase_drop(c); fine(c, (Buf *) b); return; }
+ 	if (c->phase && !c->sweep) { follow_phase(c, b); return; }
+diff --git a/src/stay.c b/src/stay.c
+index 051d0ef..65df49f 100644
+--- a/src/stay.c
++++ b/src/stay.c
+@@ -23,6 +23,7 @@ void ppp_stay(PppCamera *c, const Buf *b, float dx, float dy, double ms)
+ {
+ 	Stay *t = &c->stay; if (t->t.state != TRACK_ON) { const float k = expf(-ms / 400); t->lead[0] *= k; t->lead[1] *= k; } /* let go: slowly back */ const gboolean in = c->zoom >= FAR_IN && c->zoom == c->zgoal; if (!c->tapped && (!in || c->faced > 0)) { let_go(c); t->rest = 0; return; }
+ 	const float cx = c->w * (.5f + (c->px - c->sx + t->lead[0]) / c->w), cy = c->h * (.5f + (c->py - c->sy + t->lead[1]) / c->h); /* the middle of what is seen */
++	if (c->here > 0) { t->t.state = TRACK_NONE; t->tapped = c->tapped; t->rest = 4; c->aim = 0; } /* the lens goes through its places, camera.c: known by its looks in focus, not by the blur it was tapped as */
+ 	if (c->tapped && c->aim == 1) { c->aim = 0; begin(c, b, c->roix * c->w, c->roiy * c->h); return; }
+ 	if (t->t.state == TRACK_NONE || t->tapped != c->tapped || (!c->tapped && t->zoom != c->zgoal)) { if (t->rest) t->rest--; else if (c->tapped) begin(c, b, c->roix * c->w, c->roiy * c->h); else if (hypotf(dx, dy) < .02f * c->w / c->zoom) begin(c, b, cx, cy); if (c->tapped) { c->roix = CLAMP(c->roix + dx / c->w, .05f, .95f); c->roiy = CLAMP(c->roiy + dy / c->h, .05f, .95f); } return; }
+ 	const int s = t->s, ox = (int) (t->x + dx - S / 2 * s) & ~1, oy = (int) (t->y + dy - S / 2 * s) & ~1; guint8 p[S * S]; window(c, b, ox, oy, s, p); t->t.x = (t->x - ox) / s; t->t.y = (t->y - oy) / s; track_step(&t->t, p, S, S, dx / s, dy / s); t->x = ox + t->t.x * s; t->y = oy + t->t.y * s;
+diff --git a/tools/taps.c b/tools/taps.c
+index eee0a43..6694705 100644
+--- a/tools/taps.c
++++ b/tools/taps.c
+@@ -5,7 +5,8 @@
+ #undef main
+ struct Phase { int fd; guint8 *map[4]; size_t len[4]; int phase[192], sure[192]; };
+ enum { FROM = 130, BY = 12, PLACES = 26, SPOTS = 9 }; static PppCamera *c; static float curve[SPOTS][PLACES], seenoise[SPOTS]; static double vx[SPOTS], vy[SPOTS], sx[SPOTS], sy[SPOTS]; static int ns, truth[SPOTS]; static float ratio[SPOTS];
+-static void nextpic(void) { static guint was; for (;;) { g_usleep(1500); g_main_context_iteration(NULL, FALSE); g_mutex_lock(&c->lock); const gboolean ok = c->seq != was && c->nheld && (c->film || c->b[c->held[c->nheld - 1]].whole); if (ok) was = c->seq; g_mutex_unlock(&c->lock); if (ok) return; } }
++/* STOP=FILE: as soon as it is there the camera is closed: the owner has taken the phone */
++static void nextpic(void) { static guint was; for (;;) { if (g_getenv("STOP") && !access(g_getenv("STOP"), F_OK)) { puts("stopped"); ppp_camera_free(c); exit(4); } g_usleep(1500); g_main_context_iteration(NULL, FALSE); g_mutex_lock(&c->lock); const gboolean ok = c->seq != was && c->nheld && (c->film || c->b[c->held[c->nheld - 1]].whole); if (ok) was = c->seq; g_mutex_unlock(&c->lock); if (ok) return; } }
+ /* sharpness of 224 px about a spot, less its noise */
+ static float at(int k, float *noise) { g_mutex_lock(&c->lock); Buf b = c->b[c->held[c->nheld - 1]]; const float rx = c->roix, ry = c->roiy; c->roix = sx[k]; c->roiy = sy[k]; contrast(c, &b); const int i = CLAMP((int) ((sx[k] * c->w - blk.x0) / 8) - 14, 0, blk.w - 28), j = CLAMP((int) ((sy[k] * c->h - blk.y0) / 8) - 14, 0, blk.h - 28); const float v = part_sharp(c, &b, i, j, 28, 28, noise); c->roix = rx; c->roiy = ry; g_mutex_unlock(&c->lock); return v - *noise; }
+ static void to(int p) { g_mutex_lock(&c->lock); ppp_lens(c, p); c->fwait = 0; g_mutex_unlock(&c->lock); }
+diff --git a/tools/test-dusk.c b/tools/test-dusk.c
+index 20d05dc..9994502 100644
+--- a/tools/test-dusk.c
++++ b/tools/test-dusk.c
+@@ -3,6 +3,8 @@
+  * Counted: where the lens stands after so many pictures. gcc -O2 -Isrc tools/test-dusk.c ENGINE'S OBJECTS BUT camera.o
+  * BARE=1: a curtain with next to nothing on it instead; LIE=1: cells beside the middle that say 0 wherever the lens is, as the edge of a window does; TAP=1:
+  * the doll is tapped, or the curtain; START=1: as the app opens, trusting a place of the last time that is far off. Wherever nothing can be seen the lens has to stay.
++ * DAY=1: light, gains 1 to 8, and a hand: the picture goes to and fro and the spot after it (stay.c), nearer and farther by HANDZ steps (4); JUMP=n: after 2.5 s all of it is n steps nearer, and the end counts.
++ * AT=n: the doll is sharp there instead.
+  * test-dusk [GRIDS]: grids a phone wrote down (tools/curve.c, CELLS=16: lens, then phase and confidence of 192 cells) in place of made-up ones; FILM=1: a film; NODOLL=1: the house alone, LAMPS=1: with lit windows, SEED=n: others, SAY=1: each move */
+ #include "../src/camera-private.h"
+ static gint64 now_us = 1000000000; static gint64 sim_time(void) { return now_us; }
+@@ -40,31 +42,31 @@ static void grid(Phase *p, int lens, float light)
+ 	if (lie) for (int y = 5; y < 8; y++) for (int x = 6; x < 8; x++) { const int k = y * 16 + x, s = lie * (.7f + .6f * uni()); p->sure[k] = s; p->phase[k] = (3 + 700 / s) * dice(); }
+ 	p->fresh = TRUE; p->seq++;
+ }
+-typedef struct { int end, off, moves, probes; float held; PppFocus said; gboolean thing; } Run;
+-static Run play(float mean, float light, int from, int secs, gboolean film, float sway)
++typedef struct { int end, off, moves, late, gone; float held; PppFocus said; gboolean thing; } Run;
++static Run play(float mean, float light, int from, int secs, gboolean film, float sway, float gain)
+ {
+ 	static PppCamera cam; PppCamera *c = &cam; memset(c, 0, sizeof *c); static Phase ph; memset(&ph, 0, sizeof ph); c->m = film ? &FILMS[0].m : &OP6T[0]; Film f = FILMS[0]; if (film) c->film = &f; c->w = c->m->w; c->h = c->m->h; c->rw = c->w; c->rh = c->h; c->bin = 1; c->stride = 2 * c->w; c->line_us = 9; c->phase = &ph; ph.fd = open("/dev/null", O_RDONLY); c->lfd = -1; c->sfd = -1;
+ 	static guint8 *map; if (!map) map = g_malloc0((size_t) OP6T[0].w * 2 * OP6T[0].h); if (film) c->quarter = g_new0(guint16, c->w * c->h / 16 + 4096); g_mutex_init(&c->lock); g_mutex_init(&c->vlock); c->lfd = open("/dev/null", O_RDONLY);
+-	c->zoom = c->zgoal = 1; c->roix = c->roiy = .5f; c->us = c->tus = 30000; c->gain = c->tgain = 16; c->fpos = c->ffore = from; c->fsent = 1; c->fstate = PPP_FOCUS_SEEKING; c->slope = PD_STEP; c->phased = now_us; if (g_getenv("START")) c->proved = 1; if (g_getenv("TAP")) { c->tapped = TRUE; c->seq = 100; c->tap_until = G_MAXINT64; if (doll_at) { c->roix += 35.f * U / c->w; c->roiy -= 26.f * U / c->h; } } const float sd = sqrtf(NOISE_FLOOR(c, 16) + c->m->eng->noise * 16 * mean);
++	c->zoom = c->zgoal = 1; c->roix = c->roiy = .5f; c->us = c->tus = 30000; c->gain = c->tgain = gain; if (gain < 10) c->us = c->tus = 10000; c->fpos = c->ffore = from; c->fsent = 1; c->fstate = PPP_FOCUS_SEEKING; c->slope = PD_STEP; c->phased = now_us; if (g_getenv("START")) c->proved = 1; if (g_getenv("TAP")) { c->tapped = TRUE; c->seq = 100; c->tap_until = G_MAXINT64; if (doll_at) { c->roix += 35.f * U / c->w; c->roiy -= 26.f * U / c->h; } } const float sd = sqrtf(NOISE_FLOOR(c, gain) + c->m->eng->noise * gain * mean), handz = gain < 10 && sway ? g_getenv("HANDZ") ? atof(g_getenv("HANDZ")) : 4 : 0; int before[2] = { 0 }; c->aim = c->tapped; c->track = mean; const int jump = g_getenv("JUMP") ? atoi(g_getenv("JUMP")) : 0;
+ 	const int x0 = (c->w - GW * U) / 2 & ~3, y0 = (c->h - GH * U) / 2 & ~3; int was = from, held = 0; Run r = { 0 }; int last = from;
+ 	for (int i = 0; i < secs * 30; i++) {
+-		now_us += 33333; c->last = now_us; c->seq++; const float *a = shown(was), *b = shown(c->fpos); const float k = c->fpos == was ? 0 : .6f; const int dx = lrintf(sway * sinf(i * .21f) / U), dy = lrintf(sway * sinf(i * .13f) / U);
++		now_us += 33333; c->last = now_us; c->seq++; const int nearer = lrintf(handz * sinf(i * .07f)) - (i > 75 ? jump : 0); const float *a = shown(was + nearer), *b = shown(c->fpos + nearer); const float k = c->fpos == was ? 0 : .6f; const int dx = lrintf(sway * sinf(i * .21f) / U), dy = lrintf(sway * sinf(i * .13f) / U);
+ 		for (int y = 0; y < GH; y++) for (int x = 0; x < GW; x++) { const int q = CLAMP(y + dy, 0, GH - 1) * GW + CLAMP(x + dx, 0, GW - 1); seen[y][x] = mean * (a[q] * (1 - k) + b[q] * k); }
+ 		const float black = c->m->eng->black; if (film) { const PppEngine *e = c->m->eng; const int W = e->w / 4 & ~1, H = e->h / 4 & ~1; for (int y = 0; y < GH && y < H; y++) for (int x = 0; x < GW && x < W; x++) c->quarter[(H / 2 - GH / 2 + y) * W + W / 2 - GW / 2 + x] = CLAMP(4 * (black + seen[y][x]) + 2 * sd * dice(), 0, 1020); }
+ 		else for (int y = 0; y < GH * U; y++) { guint8 *o = map + (size_t) (y0 + y) * c->stride + 2 * x0; const float *s = seen[y / U]; for (int x = 0; x < GW * U; x++) { const int v = CLAMP(black + s[x / U] + sd * dice() + uni(), 0, 255); o[2 * x] = v; } }
+-		Buf q = { .map = map, .whole = TRUE, .us = c->us, .gain = c->gain, .steady = TRUE, .seq = c->seq, .id = c->seq }; if (ph.fd >= 0) { grid(&ph, was, g_getenv("BARE") ? .1f * light : light); /* a curtain says next to nothing: the log of the phone has 0.00 to 0.05 for the answers of all cells together */ ph.at = c->last; } was = c->fpos; focus(c, &q); r.moves += c->fpos != last; last = c->fpos;
+-		if (g_getenv("SAY") && c->fpos != was) printf("  %d: %d -> %d %s\n", i, was, c->fpos, c->thing ? "near" : ""); if (i >= secs * 15) held += abs(c->fpos - doll_at) <= 14;
++		Buf q = { .map = map, .whole = TRUE, .us = c->us, .gain = c->gain, .steady = TRUE, .seq = c->seq, .id = c->seq }; if (gain < 10 && !film) { const float mx = (before[0] - dx) * U, my = (before[1] - dy) * U; before[0] = dx; before[1] = dy; c->px += mx; c->py += my; const gboolean on = c->tapped; ppp_stay(c, &q, mx, my, 33); if (on && !c->tapped) r.gone = 1; } if (ph.fd >= 0) { grid(&ph, was + nearer, g_getenv("BARE") ? .1f * light : light); /* a curtain says next to nothing: the log of the phone has 0.00 to 0.05 for the answers of all cells together */ ph.at = c->last; } was = c->fpos; focus(c, &q); r.moves += c->fpos != last; r.late += c->fpos != last && i >= 60; last = c->fpos;
++		if (g_getenv("SAY") && c->fpos != was) printf("  %d: %d -> %d %s\n", i, was, c->fpos, c->thing ? "near" : ""); if (i >= secs * 15) held += abs(c->fpos + nearer - doll_at) <= 14;
+ 	}
+-	r.end = c->fpos; r.said = c->fstate; r.thing = c->thing; r.held = 100.f * held / (secs * 30 - secs * 15); close(ph.fd); close(c->lfd); g_free(c->quarter); return r;
++	r.end = c->fpos - jump; r.said = c->fstate; r.thing = c->thing; r.held = 100.f * held / (secs * 30 - secs * 15); close(ph.fd); close(c->lfd); g_free(c->quarter); return r;
+ }
+ int main(int argc, char **argv)
+ {
+ 	for (int i = 0; i < 1 << 16; i++) { float v = -6; for (int k = 0; k < 12; k++) v += uni(); gauss[i] = v; }
+ 	if (argc > 1) { FILE *f = fopen(argv[1], "r"); int l; while (f && nw < 400 && fscanf(f, "%d", &l) == 1) { wrote[nw].lens = l; for (int k = 0; k < 192; k++) if (fscanf(f, "%hd %hd", &wrote[nw].p[k], &wrote[nw].s[k]) != 2) return 1; nw++; } printf("%d grids\n", nw); }
+-	const gboolean film = g_getenv("FILM") != NULL; lie = g_getenv("LIE") ? atoi(g_getenv("LIE")) : 0; doll_at = g_getenv("NODOLL") || g_getenv("BARE") ? 0 : 194; seed = g_getenv("SEED") ? atoi(g_getenv("SEED")) : 5; big = film ? .5f : 1; const gboolean bare = g_getenv("BARE") != NULL, far = bare || lie || g_getenv("START"); texture(far_, 1, bare ? atof(g_getenv("BARE")) : .5f); texture(near_, .7f, .5f);
++	const gboolean film = g_getenv("FILM") != NULL; lie = g_getenv("LIE") ? atoi(g_getenv("LIE")) : 0; doll_at = g_getenv("NODOLL") || g_getenv("BARE") ? 0 : g_getenv("AT") ? atoi(g_getenv("AT")) : 194; seed = g_getenv("SEED") ? atoi(g_getenv("SEED")) : 5; big = film ? .5f : 1; const gboolean bare = g_getenv("BARE") != NULL, far = bare || lie || g_getenv("START"); texture(far_, 1, bare ? atof(g_getenv("BARE")) : .5f); texture(near_, .7f, .5f);
+ 	if (g_getenv("LAMPS")) for (int k = 0; k < 14; k++) { const int x0 = 20 + uni() * (GW - 60), y0 = 20 + uni() * (GH - 60), n = 4 + 10 * uni(); for (int y = y0; y < y0 + n; y++) for (int x = x0; x < x0 + n; x++) far_[y][x] = 150; } /* far brighter than the sensor holds */
+ 	for (int y = 0; y < GH; y++) for (int x = 0; x < GW; x++) { const float u = (x - GW * .5f - 35 * big) / 45 / big, v = (y - GH * .5f + 26 * big) / 85 / big; mask[y][x] = doll_at && u * u + v * v < 1; }
+-	static const struct { const char *name; float mean, light; } L[] = { { "dusk", 22, 1 }, { "late dusk", 12, .5f }, { "night", 6, .15f }, { "deep night", 3, 0 } }; static const int NEARBY[] = { 132, 143, 194 }, WIDE_[] = { 138, 230, 330 }; const int *FROM = far ? WIDE_ : NEARBY; int good = 0, all = 0;
+-	for (int l = 0; l < 4; l++) for (int k = 0; k < 3; k++) for (int s = 0; s < 2; s++) { const Run r = play(L[l].mean, L[l].light, FROM[k], 5, film, s * 12); const gboolean ok = doll_at ? r.held >= 90 : abs(r.end - HOUSE) <= 14 || (bare && r.end == FROM[k] && !r.thing); good += ok; all++; printf("%-10s from %d%s: at %d, %2d moves, on the doll %3.0f %% of the second half, %s%s%s\n", L[l].name, FROM[k], s ? ", in a hand" : "", r.end, r.moves, r.held, r.said == PPP_FOCUS_LOCKED ? "locked" : r.said == PPP_FOCUS_FAILED ? "not found" : "seeking", r.thing ? ", near" : "", ok ? "" : "  <-"); }
+-	printf("%d of %d\n", good, all); return good < all * 9 / 10;
++	typedef struct { const char *name; float mean, light; } Light; static const Light N[] = { { "dusk", 22, 1 }, { "late dusk", 12, .5f }, { "night", 6, .15f }, { "deep night", 3, 0 } }, D[] = { { "sun", 60, 1 }, { "day", 40, 1 }, { "room", 30, 1 }, { "dull room", 25, 1 } }; static const float GAIN[] = { 1, 3.9f, 6, 8 }; const gboolean day = g_getenv("DAY") != NULL; int late = 0; static const int NEARBY[] = { 132, 143, 194 }, WIDE_[] = { 138, 230, 330 }; const int *FROM = far ? WIDE_ : NEARBY; int good = 0, all = 0;
++	for (int l = 0; l < 4; l++) for (int k = 0; k < 3; k++) for (int s = 0; s < 2; s++) { const Run r = play((day ? D : N)[l].mean, (day ? D : N)[l].light, FROM[k], 5, film, s * (day ? 40 : 12), day ? GAIN[l] : 16); const gboolean ok = doll_at ? (g_getenv("JUMP") ? abs(r.end - doll_at) <= 14 : r.held >= 90) : abs(r.end - HOUSE) <= 14 || (bare && r.end == FROM[k] && !r.thing); good += ok; all++; late += r.late; printf("%-10s from %d%s: at %d, %2d moves, %d after 2 s, on the doll %3.0f %% of the second half, %s%s%s%s\n", (day ? D : N)[l].name, FROM[k], s ? ", in a hand" : "", r.end, r.moves, r.late, r.held, r.said == PPP_FOCUS_LOCKED ? "locked" : r.said == PPP_FOCUS_FAILED ? "not found" : "seeking", r.thing ? ", near" : "", r.gone ? ", the tap forgotten" : "", ok ? "" : "  <-"); }
++	printf("%d of %d, moves after 2 s: %d\n", good, all, late); return good < all * 9 / 10;
+ }

@@ -1,0 +1,2 @@
+# for the time being: no power-off of the camera block 1 s after its last use (one suspect of the hangs); system sleep still does it
+SUBSYSTEM=="platform", KERNEL=="ac4a000.cci", ACTION!="remove", ATTR{power/control}="on"

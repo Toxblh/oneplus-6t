@@ -1,0 +1,13 @@
+# The marks of op6t_steps on the disk at once: they outlive a cold reset too, but for the last few milliseconds
+[Unit]
+Description=Marks of the power steps of the camera, written through
+After=local-fs.target
+
+[Service]
+# the marks only hold on modules that are there already
+ExecStartPre=/bin/sh -c 'for i in $(seq 60); do [ -d /sys/module/qcom_camss ] && [ -d /sys/module/i2c_qcom_cci ] && [ -d /sys/module/imx519 ] && [ -d /sys/module/icp_ipe ] && break; sleep 1; done; /sbin/modprobe op6t_steps'
+ExecStartPre=/bin/sh -c 'f=/var/log/op6t-steps; tail -n 4000 $f > $f.new 2>/dev/null; echo "== boot $(cat /proc/sys/kernel/random/boot_id)" >> $f.new; mv $f.new $f'
+ExecStart=/bin/sh -c 'dmesg -w | grep --line-buffered "cam[<>] " | while read -r l; do echo "$l" >> /var/log/op6t-steps; sync -d /var/log/op6t-steps; done'
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,111 @@
+From 0cb3f9f101fb447cfabd83b5811102e1a590b63c Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Mon, 28 Dec 2026 10:24:01 +0000
+Subject: [PATCH 94/94] Photo against the light: three frames of a quarter of
+ the light after the burst when half a percent of the picture is clipped
+
+---
+ src/camera-private.h |  4 ++--
+ src/camera.c         | 22 ++++++++++++++++------
+ 2 files changed, 18 insertions(+), 8 deletions(-)
+
+diff --git a/src/camera-private.h b/src/camera-private.h
+index 73d4788..b384986 100644
+--- a/src/camera-private.h
++++ b/src/camera-private.h
+@@ -63,7 +63,7 @@ typedef struct { guint8 *map; size_t len; int fd; guint8 *raw; /* CAMSS: the dri
+ #define PATCHES (32 * 24)
+ /* the second camera's pictures of a burst, packed, and what came of them */
+ typedef struct { guint8 *raw[32]; int lens2[32], lens; float x, y; gboolean tapped; int orient; const PppEngine *e; const guint8 *rgb; guint8 **main; /* the burst itself, when the photo is its middle half, twice as fine */ struct DepthMap *map; GThread *work; /* finds the map beside the first photo */ guint16 **q; int ref; } Portrait;
+-typedef struct Shot { Portrait *two; guint8 *f[32]; int n, target; int nlong; float ratio; gint parts; /* the last nlong frames have ratio times the light; parts: threads still filling f[] */ gboolean dark, plain; gboolean fixed; /* exposure chosen for this burst */ float us, gain; double rg, bg, ev, shade, white, zoom; gboolean dng; char *path; int orient; gboolean raw; PppDone done; gpointer data; gint64 t0; char *error; int used; double secs; int flash, calm; float dark_ev; gint64 fired; /* see flash_step */ float ease; /* gain the engine's noise is told for, of the real one */ const Model *m; int mb; float spot[2]; /* the tapped place or the face, 0: none */ float face; /* its size along the width, 0: not one */ float aside[2]; /* the middle of the zoomed part, from the middle of the frame, parts of it */ int x0, y0; Model win; /* see window() */ float (*seen)[32 * 24][4]; /* patches of every frame, against the table's black level */ float bk[32 * 24][4]; int nbk; float over[4]; /* the same of frames without light, see black_frame; astro: what they said */ struct Shot *next; LiveTake *live; struct LongShot *lng; gboolean pano, stop; float at[32], way; /* a sweep: how far the scene went to the left before each picture, px; and since the last */ struct Astro *astro; GAsyncQueue *q; gint64 limit; PppQuick quick; gpointer quick_data; } Shot;
++typedef struct Shot { Portrait *two; guint8 *f[32]; int n, target; int nlong; float ratio, long_gain; gint parts; /* the last nlong frames have ratio times the light, less than 1 for what is clipped in the others, at long_gain; parts: threads still filling f[] */ gboolean dark, plain; gboolean fixed; /* exposure chosen for this burst */ float us, gain; double rg, bg, ev, shade, white, zoom; gboolean dng; char *path; int orient; gboolean raw; PppDone done; gpointer data; gint64 t0; char *error; int used; double secs; int flash, calm; float dark_ev; gint64 fired; /* see flash_step */ float ease; /* gain the engine's noise is told for, of the real one */ const Model *m; int mb; float spot[2]; /* the tapped place or the face, 0: none */ float face; /* its size along the width, 0: not one */ float aside[2]; /* the middle of the zoomed part, from the middle of the frame, parts of it */ int x0, y0; Model win; /* see window() */ float (*seen)[32 * 24][4]; /* patches of every frame, against the table's black level */ float bk[32 * 24][4]; int nbk; float over[4]; /* the same of frames without light, see black_frame; astro: what they said */ struct Shot *next; LiveTake *live; struct LongShot *lng; gboolean pano, stop; float at[32], way; /* a sweep: how far the scene went to the left before each picture, px; and since the last */ struct Astro *astro; GAsyncQueue *q; gint64 limit; PppQuick quick; gpointer quick_data; } Shot;
+ 
+ /* what the viewfinder needs of the newest frame, under a lock of its own */
+ enum { TILES = 16 * 12 };
+@@ -94,7 +94,7 @@ struct _PppCamera {
+ 	Shot *want;                                   /* tripod burst being collected */ int wskip; float saved_us, saved_gain;
+ 	float due_us, due_gain; /* an exposure that waits for ppp_isp_follow */ float jump; gint64 jump_at; gboolean jumped; /* the last change of the exposure: how much, when it was sent, seen in a picture already */ int vb; int full, darker; /* films: pictures a second as chosen (film->fps is half of it in the dark), and for how long the light has asked for the other */ float rowstep; /* how far the picture went down since the last, sensor px */ float part[TILES], partus, partgain; int busy; /* films: brightness of the parts of the last picture and at what exposure; how many changed on their own, something goes about there */ int hz; gboolean pulsing; /* the mains' pulses that exposures are made of, 120 or (0 too) 100 a second; bright lamps were seen to pulse */ struct { float p[800], us; int n, seen, vb; gint64 t; double re[2], im[2], den[2], pow[2], top[2]; } lamp; /* see lamps() */
+ 	float hue[TILES][3], hue0[TILES][2], white0[2]; int whiten; /* colours of the parts of the picture, now and when the light was judged last, and what it was judged to be; judgements still to follow */
+-	float tile[TILES], track, rgoal, bgoal;       /* parts of the last picture, its brightness as the exposure moves it; where the white balance is going */ float hpath[3], hmap[6]; float crop; /* part of the picture a steadied film shows, 0: all */ gboolean rolling; /* a film from RAW is being recorded */ /* path at the picture in the history */
++	float blown; /* share of the picture on the screen that is clipped */ float tile[TILES], track, rgoal, bgoal;       /* parts of the last picture, its brightness as the exposure moves it; where the white balance is going */ float hpath[3], hmap[6]; float crop; /* part of the picture a steadied film shows, 0: all */ gboolean rolling; /* a film from RAW is being recorded */ /* path at the picture in the history */
+ 	float fcol[1024], frow[768]; guint16 prow[192], pcol[256]; gboolean pvalid; float speed; int calm; float tmax; float px, py, sx, sy, step; /* path of the picture and its smoothed copy, sensor px */   /* hand movement, sensor px per ms */
+ 	double fps; gint64 last; int rot;            /* quarter turns of the picture: 1 portrait, 0 and 2 landscape */ double zoom, ev; Stay stay; float breath, zshown; /* how much the picture has grown with the way of the lens, slowly; the zoom with that taken back */ float zgoal, zrate; /* the zoom asked for, and how fast the shown one goes there, doublings a second */ float tapx, tapy; /* the path at the time of the tap */
+ 	struct { float us, gain, kelvin, tint, rg, bg, lens; /* 0: automatic */ gboolean fresh; float from; gint64 t0, t1; /* the lens is led from there to `lens` */ } man; /* set by hand, see pro.c */
+diff --git a/src/camera.c b/src/camera.c
+index b769aaf..0eafd1e 100644
+--- a/src/camera.c
++++ b/src/camera.c
+@@ -422,6 +422,7 @@ static void meter(PppCamera *c, Buf *b)
+ 	int whole[256]; memcpy(whole, hist, sizeof hist); if (c->zoom > 1.2f) { /* zoomed in, the light is taken for what is on the screen */
+ 		float ox, oy; aside(c, c->zoom, &ox, &oy); const int zw = c->w / c->zoom, zh = c->h / c->zoom, dx = MAX(zw / 280 & ~1, 2), dy = MAX(zh / 72 & ~1, 2), x0 = (CLAMP((int) ((c->w - zw) / 2 + ox * c->w), 0, c->w - zw) & ~1) + 1, y0 = CLAMP((int) ((c->h - zh) / 2 + oy * c->h), 0, c->h - zh) & ~1; memset(hist, 0, sizeof hist); memset(other, 0, sizeof other); n = 0;
+ 		for (int y = y0; y < MIN(y0 + zh, c->h - 2); y += dy) { if (b->raw && !b->whole) unpack_rows(c, b, y, y + 2); const guint8 *g = b->map + (size_t) y * c->stride, *u = g + c->stride; for (int x = x0; x < MIN(x0 + zw, c->w); x += dx) { hist[g[2 * x]]++; other[0][g[2 * x - 2]]++; other[1][u[2 * x]]++; n++; } } }
++	{ int z = 0; for (int i = 250; i < 256; i++) z += hist[i]; c->blown = n ? (float) z / n : 0; }
+ 	int a = 0, q = 255, w = 255; while (q > c->m->eng->black + 2 && (a += hist[q]) < n / 100) q--; a = 0; while (w > c->m->eng->black + 2 && (a += hist[w]) < n * 3 / 100) w--;
+ 	/* Exposure and gain reach the sensor in different frames, lamps pulse: show every
+ 	 * frame at a slowly moving common brightness instead of its own. */
+@@ -891,6 +892,8 @@ void ppp_entry(GByteArray *a, int tag, int type, guint32 count, guint32 v) { put
+ /* Memory for so many frames of a shot; FALSE and nothing taken when the queue is full. finished() gives back what a shot has. */
+ static gboolean reserve(Shot *s, int mb) { if (g_atomic_int_add(&pending_mb, mb) + mb > 1300) { g_atomic_int_add(&pending_mb, -mb); return FALSE; } s->mb += mb; return TRUE; }
+ #define ZOOMED 1.95             /* from here on photos are developed on the finer grid, */
++#define SHORTS 3                /* frames for what is clipped, */
++#define BLOWN .005f             /* when that much of the picture is */
+ #define TELE 3.98               /* and from here on from a window of the frame */
+ #define OF519 ppp_imx519
+ #define MANY 30                 /* frames of a zoomed shot where they are small */
+@@ -998,11 +1001,11 @@ typedef struct { Shot *s; char *path; const guint8 *rgb; PppReport r; } Save;
+ static gpointer save(gpointer p) { Save *o = p; return GINT_TO_POINTER(write_jpeg(o->s, o->path, o->rgb, &o->r, NULL)); }
+ static void work(gpointer p, gpointer data)
+ {
+-	(void) data; Shot *s = p; ppp_mark("photo: developed"); if (s->pano) { sweep_make(s); return; } if (s->dark) { calibrate(s); for (int i = 0; i < s->n; i++) g_free(s->f[i]); g_idle_add(finished, s); return; } const PppEngine *e = s->m->eng; guint8 *rgb = g_try_malloc((size_t) e->out_w * e->out_h * 3); PppShot in = { s->gain * s->ease, s->rg, s->bg, s->ev, s->zoom >= ZOOMED ? 2 : 0, 10, s->plain, s->nlong, s->ratio, s->gain * s->ease }; if (s->spot[0] > 0) { const float a = s->face > 0 ? CLAMP(s->face / 2, .03f, .2f) : .08f, b = a * e->w / e->h; face_box(s->face, s->spot[0], s->spot[1], e, in.face); memcpy(in.spot, (float[4]) { MAX(s->spot[0] - a, 0), MAX(s->spot[1] - b, 0), MIN(s->spot[0] + a, 1), MIN(s->spot[1] + b, 1) }, sizeof in.spot); } in.shade = s->shade; in.white = s->white; in.x0 = s->x0; in.y0 = s->y0; if (s->m == &s->win && s->spot[0] > 0) for (int i = 0; i < 4; i++) { in.spot[i] = CLAMP(i & 1 ? (in.spot[i] * OF519.h - s->y0) / e->h : (in.spot[i] * OF519.w - s->x0) / e->w, 0, 1); if (s->face > 0) in.face[i] = i & 1 ? (in.face[i] * OF519.h - s->y0) / e->h : (in.face[i] * OF519.w - s->x0) / e->w; } PppReport r = { 0 };
++	(void) data; Shot *s = p; ppp_mark("photo: developed"); if (s->pano) { sweep_make(s); return; } if (s->dark) { calibrate(s); for (int i = 0; i < s->n; i++) g_free(s->f[i]); g_idle_add(finished, s); return; } const PppEngine *e = s->m->eng; guint8 *rgb = g_try_malloc((size_t) e->out_w * e->out_h * 3); PppShot in = { s->gain * s->ease, s->rg, s->bg, s->ev, s->zoom >= ZOOMED ? 2 : 0, 10, s->plain, s->nlong, s->ratio, (s->nlong ? s->long_gain : s->gain) * s->ease }; if (s->spot[0] > 0) { const float a = s->face > 0 ? CLAMP(s->face / 2, .03f, .2f) : .08f, b = a * e->w / e->h; face_box(s->face, s->spot[0], s->spot[1], e, in.face); memcpy(in.spot, (float[4]) { MAX(s->spot[0] - a, 0), MAX(s->spot[1] - b, 0), MIN(s->spot[0] + a, 1), MIN(s->spot[1] + b, 1) }, sizeof in.spot); } in.shade = s->shade; in.white = s->white; in.x0 = s->x0; in.y0 = s->y0; if (s->m == &s->win && s->spot[0] > 0) for (int i = 0; i < 4; i++) { in.spot[i] = CLAMP(i & 1 ? (in.spot[i] * OF519.h - s->y0) / e->h : (in.spot[i] * OF519.w - s->x0) / e->w, 0, 1); if (s->face > 0) in.face[i] = i & 1 ? (in.face[i] * OF519.h - s->y0) / e->h : (in.face[i] * OF519.w - s->x0) / e->w; } PppReport r = { 0 };
+ 	const gboolean portrait = s->two != NULL; if (portrait) g_atomic_int_inc(&blurring); black_fix(s); g_free(s->seen); s->seen = NULL;
+ 	if (s->two && rgb && (in.rgb2 = g_try_malloc((size_t) e->out_w * e->out_h * 3))) { Portrait *p = s->two; p->e = e; p->rgb = rgb; p->orient = s->orient; p->main = in.superres == 2 ? s->f : NULL; in.merged = ppp_portrait_merged; in.again = ppp_portrait_again; in.data = p; }
+ 	if (s->raw) { /* the burst itself, for tools/develop and the lab scripts */
+-		g_autofree char *dir = g_strconcat(s->path, ".raw", NULL); g_mkdir_with_parents(dir, 0755); g_autofree char *m = g_strdup_printf("%s/00.txt", dir), *t = g_strdup_printf("focus 0\nspot %.3f %.3f\nexposure_us %.1f\ngain %.4f\ncount %d\nbits 10\nlong %d %.3f\n", s->spot[0], s->spot[1], s->us, s->gain, s->n, s->nlong, s->ratio); g_file_set_contents(m, t, -1, NULL);
++		g_autofree char *dir = g_strconcat(s->path, ".raw", NULL); g_mkdir_with_parents(dir, 0755); g_autofree char *m = g_strdup_printf("%s/00.txt", dir), *t = g_strdup_printf("focus 0\nspot %.3f %.3f\nexposure_us %.1f\ngain %.4f\ncount %d\nbits 10\nlong %d %.4f\nlonggain %.4f\n", s->spot[0], s->spot[1], s->us, s->gain, s->n, s->nlong, s->ratio, s->nlong ? s->long_gain : s->gain); g_file_set_contents(m, t, -1, NULL);
+ 		for (int i = 0; i < s->n; i++) { g_autofree char *q = g_strdup_printf("%s/00-%02d.raw", dir, i); FILE *f = fopen(q, "wb"); if (f) { fwrite(s->f[i], e->w * 2, e->h, f); fclose(f); } }
+ 		if (s->two) ppp_portrait_raw(s->two, dir);
+ 	}
+@@ -1017,7 +1020,7 @@ static void work(gpointer p, gpointer data)
+ 	free(r.gain2); g_free(in.rgb2); if (s->two) { for (int i = 0; i < 32; i++) g_free(s->two->raw[i]); free(s->two->map); g_free(s->two); s->two = NULL; }
+ 	if (portrait) g_atomic_int_add(&blurring, -1); for (int i = 0; i < s->n; i++) g_free(s->f[i]);
+ 	free(r.gain); g_free(rgb); s->used = r.used; s->secs = (g_get_monotonic_time() - s->t0) / 1e6;
+-	g_message("shot: %d/%d frames, the %d. leads, %.0f us x%.1f, shake %.1f px, align %.0f merge %.0f finish %.0f ms, saved after %.1f s", r.used, s->n, r.reference + 1, s->us, s->gain, r.shake, r.ms_align, r.ms_merge, r.ms_finish, s->secs); g_idle_add(finished, s);
++	g_message("shot: %d/%d frames%s, the %d. leads, %.0f us x%.1f, shake %.1f px, align %.0f merge %.0f finish %.0f ms, saved after %.1f s", r.used, s->n, s->nlong ? s->ratio < 1 ? " (3 short)" : " (long ones too)" : "", r.reference + 1, s->us, s->gain, r.shake, r.ms_align, r.ms_merge, r.ms_finish, s->secs); g_idle_add(finished, s);
+ }
+ 
+ /* one photo at a time; the queue outlives the camera, so it can be closed at once */
+@@ -1166,7 +1169,7 @@ static gpointer run(gpointer p)
+ 		}
+ 		if (w && w->flash && !w->n && !(c->man.rg > 0)) { float rg, bg; c->m->eng->scene(q->gain, q->us * q->gain); c->m->eng->estimate_light(q->map + (size_t) c->m->oy * c->stride + c->m->ox * 2, c->stride, PPP_LIVE, &rg, &bg); w->rg = rg; w->bg = bg; } /* the colour of the pulse and the room together */
+ 		if (w) { /* tripod: copy while the next frame is being exposed */
+-			if (w->dark) { w->f[w->n] = g_malloc((size_t) c->m->eng->w * c->m->eng->h); pack(c->m, q->map, c->stride, w->f[w->n]); } else { w->f[w->n] = take(c, w, q, q->gain); if (w->two) second_too(c, w, w->n, q); if (w->fixed) { if (!w->seen) w->seen = g_malloc(sizeof *w->seen * 32); patches(c->m, q->map, c->stride, q->gain, w->seen[w->n]); } } if (!w->n && !w->dark) quick(c, w, w->f[0], q, c->white); w->n++; if (w->nlong) w->ratio = q->us / w->us; else { w->us = q->us; w->gain = q->gain; }
++			if (w->dark) { w->f[w->n] = g_malloc((size_t) c->m->eng->w * c->m->eng->h); pack(c->m, q->map, c->stride, w->f[w->n]); } else { w->f[w->n] = take(c, w, q, q->gain); if (w->two) second_too(c, w, w->n, q); if (w->fixed) { if (!w->seen) w->seen = g_malloc(sizeof *w->seen * 32); patches(c->m, q->map, c->stride, q->gain, w->seen[w->n]); } } if (!w->n && !w->dark) quick(c, w, w->f[0], q, c->white); w->n++; if (w->nlong) { w->ratio = q->us * q->gain / (w->us * w->gain); w->long_gain = q->gain; } else { w->us = q->us; w->gain = q->gain; }
+ 			if (w->dark && w->n == w->target / 2) { g_mutex_lock(&c->lock); ppp_expose(c, 60000, 6); g_mutex_unlock(&c->lock); }
+ 			if (w->flash && w->n == w->target) { flash_off(); g_message("flash: %d frames lit, the last %.0f ms after the start, mean %.0f at %.0f", w->n, (t - w->fired) / 1e3, q->mean, q->us * q->gain); }
+ 			if (w->n == w->target) { const gboolean more = w->fixed && !w->dark && !w->nlong; g_mutex_lock(&c->lock); if (more) ppp_expose(c, 0, w->gain); else { c->want = w->next; if (w->fixed) ppp_expose(c, c->saved_us, c->saved_gain); } g_mutex_unlock(&c->lock); if (!more && (!w->parts || g_atomic_int_dec_and_test(&w->parts))) submit(w); }
+@@ -1283,12 +1286,19 @@ void ppp_camera_shoot(PppCamera *c, const char *path, int orient, PppMode mode,
+ 		s->n = 0; s->target = s->zoom >= ZOOMED && !plan ? most : want; c->want = s; c->wskip = 0; g_mutex_unlock(&c->lock); g_free(k); return;
+ 	}
+ 	memmove(c->held + keep, c->held + top + 1, newer * sizeof *c->held); c->nheld = keep + newer; c->nfrozen = s->n; s->parts = 1;
++	/* What is clipped, a window or the sky behind a face, comes from three frames of a quarter of the light after the burst. The gain gives
++	 * way first: the time stays in whole pulses of the lamps, and as much light falls on the sensor as before. A photo that goes on into
++	 * another picture (portrait, DNG) does without: those take white for white. */
++	const char *brief = g_getenv("PPP_SHORT"); const gboolean lights = c->m->camss && !fast && !c->m->front && !s->two && !s->dng && (s->zoom < ZOOMED || most <= s->n) && (brief ? atoi(brief) > 0 : c->blown > BLOWN) && reserve(s, SHORTS * frame_mb(s));
++	if (lights) {
++		const float g = MAX(s->gain / 4, PPP_LEAST_GAIN(c)); s->nlong = SHORTS; s->ratio = .25f; s->target = s->n + s->nlong; s->fixed = TRUE; s->parts = 2; c->saved_us = c->tus; c->saved_gain = c->tgain; ppp_expose(c, s->us * s->gain / 4 / g, g); c->want = s; c->wskip = 0;
++	}
+ 	/* Deep shadows get two frames of up to four times the light, right after the burst; no longer than the hand allows. */
+ 	int dim = 0; for (int i = 0; i < TILES; i++) dim += c->tile[i] < 10; const char *force = g_getenv("PPP_BRACKET"); const float longer = force ? 4 * s->us : MIN(4 * s->us, c->tmax);
+-	if (c->m->camss && !fast && !c->m->front && s->zoom < 1.95 && longer >= 2 * s->us && tail && (force || dim > TILES / 12) && reserve(s, tail * frame_mb(s))) {
++	if (!lights && c->m->camss && !fast && !c->m->front && s->zoom < 1.95 && longer >= 2 * s->us && tail && (force || dim > TILES / 12) && reserve(s, tail * frame_mb(s))) {
+ 		s->nlong = tail; s->ratio = longer / s->us; s->target = s->n + s->nlong; s->fixed = TRUE; s->parts = 2; c->saved_us = c->tus; c->saved_gain = c->tgain; ppp_expose(c, longer, s->gain); c->want = s; c->wskip = 0;
+ 	}
+-	if (s->zoom >= ZOOMED && !plan && most > s->n) { s->target = most; s->parts = 2; c->want = s; c->wskip = 0; } /* the small ones go on coming */
++	if (!lights && s->zoom >= ZOOMED && !plan && most > s->n) { s->target = most; s->parts = 2; c->want = s; c->wskip = 0; } /* the small ones go on coming */
+ 	g_mutex_unlock(&c->lock); g_thread_unref(g_thread_new("copy", copy_run, k));
+ }
+ 
+-- 
+2.50.1
+
