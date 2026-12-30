@@ -39,45 +39,10 @@
  	]
  
  	DisableSequence [
-@@ -83,3 +99,41 @@
+@@ -83,3 +99,6 @@
  		CaptureVolume "ADC4 Volume"
  	}
  }
 +
-+# Speakerphone
-+If.speakerphone {
-+	Condition {
-+		Type Path
-+		Path "/sys/module/q6voice/parameters/speaker_cal_dir"
-+		Mode exist
-+	}
-+	True.SectionDevice."Speaker" {
-+		Comment "Speaker"
-+
-+		# PipeWire makes a second profile of it, "Voice Call (Mic, Speaker)":
-+		# devices sharing a PCM never meet in one. The loudspeaker button
-+		# needs the patched callaudiod, which switches profiles.
-+		# The new port goes first: q6voice moves the call when it is set
-+		EnableSequence [
-+			cset "name='mono Profile' VOICE_48000"
-+			cset "name='QUAT_MI2S_RX Audio Mixer MultiMedia1' 1"
-+			cset "name='SLIMBUS_0_RX Audio Mixer MultiMedia1' 0"
-+			cset "name='QUAT_MI2S_RX Voice Mixer VoiceMMode1' 1"
-+			cset "name='SLIMBUS_0_RX Voice Mixer VoiceMMode1' 0"
-+		]
-+
-+		# The profile first: the amplifier needs the clock of the port to change it
-+		DisableSequence [
-+			cset "name='mono Profile' MUSIC_48000"
-+			cset "name='SLIMBUS_0_RX Audio Mixer MultiMedia1' 1"
-+			cset "name='QUAT_MI2S_RX Audio Mixer MultiMedia1' 0"
-+			cset "name='SLIMBUS_0_RX Voice Mixer VoiceMMode1' 1"
-+			cset "name='QUAT_MI2S_RX Voice Mixer VoiceMMode1' 0"
-+		]
-+
-+		Value {
-+			PlaybackPriority 100
-+			PlaybackPCM "hw:${CardId},0" # MultiMedia1
-+		}
-+	}
-+}
++# Loudspeaker: not a device here. PipeWire would make a second profile of it, and a change of
++# profile closes the microphone port under the running call. call-speaker moves the voice instead.

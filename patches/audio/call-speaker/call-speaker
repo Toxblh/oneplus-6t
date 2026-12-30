@@ -1,0 +1,142 @@
+#!/usr/bin/python3
+"""Loudspeaker button in calls: moves only the DSP's voice output, never the PipeWire profile.
+
+A change of profile closes the microphone port under the running call and the other side stops
+hearing us (measured by befinitiv/oneplus6t-postmarketos on the same phone; the idea of this
+service is theirs, the code is not). The voice goes from the DSP straight to the amplifier, so the
+slider of the call sink is copied to the amplifier while the call is on the loudspeaker.
+"""
+import json, math, os, re, subprocess, sys
+
+NAME, PATH = "org.mobian_project.CallAudio", "/org/mobian_project/CallAudio"
+STATE = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")), "call-speaker.json")
+AMP_MAX = 254   # 0 dB, 0.5 dB a step
+START = {"ear": 80, "speaker": 60}  # %, until the user moves the slider
+ON = [("mono Profile", "VOICE_48000"), ("QUAT_MI2S_RX Audio Mixer MultiMedia1", "1"),
+      ("QUAT_MI2S_RX Voice Mixer VoiceMMode1", "1")]
+# the profile first: the amplifier needs the clock of the port to change it
+OFF = [("mono Profile", "MUSIC_48000"), ("SLIMBUS_0_RX Voice Mixer VoiceMMode1", "1"),
+       ("QUAT_MI2S_RX Voice Mixer VoiceMMode1", "0"), ("QUAT_MI2S_RX Audio Mixer MultiMedia1", "0")]
+
+
+def amp_value(percent):
+    """Same curve as the slider of PipeWire (cubic): 100 % = 0 dB, 50 % = -18 dB; not below -60 dB."""
+    db = 60 * math.log10(percent / 100) if percent > 0 else -60
+    return AMP_MAX + round(2 * min(0, max(-60, db)))
+
+
+def run(*cmd):
+    return subprocess.run(cmd, capture_output=True, text=True).stdout
+
+
+def cset(name, value):
+    r = subprocess.run(["amixer", "-q", "-c0", "cset", "name=" + name, str(value)], capture_output=True, text=True)
+    if r.returncode:
+        print("mixer refused", name, value, r.stderr.strip(), flush=True)
+
+
+class Speaker:
+    def __init__(self):
+        self.vol = dict(START)
+        try:
+            self.vol.update(json.load(open(STATE)))
+        except (OSError, ValueError):
+            pass
+        self.call = self.on = False
+        self.sub = None
+
+    def sink(self):
+        m = re.search(r"^\d+\t(\S*Voice_Call\S*)", run("pactl", "list", "short", "sinks"), re.M)
+        return m and m[1]
+
+    def percent(self):
+        s = self.sink()
+        m = s and re.search(r"(\d+)%", run("pactl", "get-sink-volume", s))
+        return int(m[1]) if m else None
+
+    def show(self):  # the slider shows the volume of the output in use
+        s = self.sink()
+        if s:
+            run("pactl", "set-sink-volume", s, "%d%%" % self.vol["speaker" if self.on else "ear"])
+
+    def follow(self):
+        p = self.percent()
+        if not self.call or p is None:
+            return
+        self.vol["speaker" if self.on else "ear"] = min(p, 100)
+        if self.on:
+            cset("mono Amp Volume", amp_value(p))
+
+    def update(self, call, on):
+        on = call and on
+        if call and not self.call:
+            self.call = True
+            self.show()
+        if on != self.on:
+            self.on = on
+            if on:
+                cset("mono Amp Volume", amp_value(self.vol["speaker"]))
+            for c in ON if on else OFF:
+                cset(*c)
+            if not on:
+                cset("mono Amp Volume", AMP_MAX)
+            self.show()
+            print("loudspeaker" if on else "earpiece", self.vol, flush=True)
+        if self.call and not call:
+            self.call = False
+            os.makedirs(os.path.dirname(STATE), exist_ok=True)
+            with open(STATE, "w") as f:
+                json.dump(self.vol, f)
+
+
+def main():
+    os.environ["LC_ALL"] = "C"  # pactl translates its events
+    import gi
+    from gi.repository import Gio, GLib
+    s, bus = Speaker(), Gio.bus_get_sync(Gio.BusType.SESSION)
+    cset("mono Amp Volume", AMP_MAX)
+
+    def get(prop):
+        try:
+            return bus.call_sync(NAME, PATH, "org.freedesktop.DBus.Properties", "Get", GLib.Variant("(ss)", (NAME, prop)),
+                                 None, Gio.DBusCallFlags.NO_AUTO_START, 2000, None).unpack()[0]
+        except GLib.Error:
+            return 0
+
+    def line(stream, result):
+        text = stream.read_line_finish_utf8(result)[0]
+        if text is None:
+            return
+        if "'change' on sink #" in text:
+            s.follow()
+        stream.read_line_async(0, None, line)
+
+    def changed(*_):
+        call = get("AudioMode") == 1
+        s.update(call, get("SpeakerState") == 1)
+        if call and not s.sub:  # the slider matters only in a call
+            s.sub = Gio.Subprocess.new(["pactl", "subscribe"], Gio.SubprocessFlags.STDOUT_PIPE)
+            Gio.DataInputStream.new(s.sub.get_stdout_pipe()).read_line_async(0, None, line)
+        elif s.sub and not call:
+            s.sub.force_exit()
+            s.sub = None
+
+    bus.signal_subscribe(NAME, "org.freedesktop.DBus.Properties", "PropertiesChanged", PATH, None, 0, changed)
+    Gio.bus_watch_name_on_connection(bus, NAME, 0, changed, changed)
+    GLib.MainLoop().run()
+
+
+def selftest():
+    assert [amp_value(p) for p in (0, 10, 50, 100, 150)] == [134, 134, 218, 254, 254]
+    log, globals()["cset"] = [], lambda *c: log.append(c)
+    globals()["STATE"] = "/dev/null"
+    globals()["run"] = lambda *c: "7\talsa_output.Voice_Call__Earpiece0dB__sink\tx\n" if "short" in c else "Volume: 1 / 30% /"
+    s = Speaker(); s.vol = dict(START)
+    s.update(False, True); assert not log          # the button without a call does nothing
+    s.update(True, True); assert log[0] == ("mono Amp Volume", 227) and log[1:] == ON
+    s.follow(); assert s.vol == {"ear": 80, "speaker": 30}  # the ear keeps its own
+    log.clear(); s.update(False, True); assert log == OFF + [("mono Amp Volume", 254)] and not s.on
+    print("ok")
+
+
+selftest() if "--selftest" in sys.argv else main()

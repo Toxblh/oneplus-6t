@@ -1,0 +1,11 @@
+[Unit]
+Description=Loudspeaker button and its volume in calls
+After=pipewire-pulse.service callaudiod.service
+
+[Service]
+ExecStart=/usr/local/bin/call-speaker
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
