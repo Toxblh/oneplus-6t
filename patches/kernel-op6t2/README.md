@@ -1,6 +1,9 @@
 # Ядро op6t2: все патчи одним комплектом
 
-`7.1.0-qualcomm-sdm845-alt1.rc1.op6t2`, ставится рядом с op6t1. Собрано на ноутбуке 23.12.2026, **на телефоне не загружалось**.
+**Не используется.** Это первый набор op6t2, от 23.12.2026; в тот же день его сменил [`../kernel-next/`](../kernel-next/), там и сказано, чем кончилась проба. Рабочее ядро op6t1: [`../kernel/`](../kernel/).
+Папка нужна ради `0090-…`: на него ссылается `../kernel-next/series`. Ниже описание на 23.12.
+
+`7.1.0-qualcomm-sdm845-alt1.rc1.op6t2`, ставится рядом с op6t1. Собрано на ноутбуке 23.12.2026, эта сборка на телефоне не загружалась.
 Архив (не в git): `~/.cache/op6t-kernel/kernel-op6t2.tar.zst`.
 
 | Файл | |
@@ -9,7 +12,7 @@
 | `apply.sh` | наложить `series` на дерево |
 | `build.sh`, `Containerfile` | повторить сборку: стадии `prep build pack` |
 | `install.sh` | установка на телефоне, лежит и в архиве |
-| `0090-…` | драйвер ключа USB-C из `../usb-headset/module`, собирается вместе с ядром |
+| `0090-usb-typec-mux-oneplus-usbc-audio-switch.patch` | драйвер ключа USB-C из `../usb-headset/module`, собирается вместе с ядром |
 
 База: kernel-source-7.0 и патч из `kernel-image-qualcomm-sdm845-7.1.0-alt1.rc1.src.rpm` (Sisyphus), конфигурация как в spec:
 `defconfig sdm845.config misc.config pmos.config altlinux.config`. Отличия: `../crashlog/kernel/0082` и выключенная отладочная информация.

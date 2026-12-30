@@ -1,7 +1,9 @@
 # OnePlus 6T (fajita): подэкранный сканер отпечатка (Goodix gfp9508) на ALT Mobile
 
 Userspace-часть. Ядро (QSEECOM TEE + goodix_fp_spi + touch_area + DTS) — в
-`../kernel/` (0005–0057), здесь не трогается.
+`../kernel/` (0005–0057, 0060, 0068), здесь не трогается.
+
+Состояние на 30.12.2026: работает; phosh `op6t16`, libfprint2 `op6t2`, `qseecomtee` с `0068`. Круг светится с той же яркостью, что и часы на погашенном экране.
 
 Стек — как у Henry Hiles (его рецепт для NixOS fajita), без Android-userspace:
 
@@ -21,10 +23,11 @@ phosh lockscreen ──► fprintd Claim/VerifyStart (D-Bus, не PAM) ──►
 | `goodix-fp-firmware.sh` | извлечение TA и `g_default_fake_params` — по `goodix-fp-firmware` из [Henry-Hiles/nixos clients/quadphone/fingerprint](https://git.federated.nexus/Henry-Hiles/nixos/src/branch/main/clients/quadphone/fingerprint) |
 | `qseecom-supplicant/` | unit + udev-правило; сам бинарь — [Henry-Hiles/qseecom-supplicant](https://git.federated.nexus/Henry-Hiles/qseecom-supplicant) @ `cba9bc8` (GPL-2.0), `make` |
 | `libfprint/0001–0003` | [Henry-Hiles/libfprint `goodixqsee`](https://gitlab.freedesktop.org/Henry-Hiles/libfprint/-/tree/goodixqsee) @ `f6055316` — ровно поверх v1.94.100, т.е. ALT-версии |
-| `libfprint/0004` | наш: печать версии прошивки сенсора в журнал fprintd |
-| `libfprint/libfprint2.spec` | ALT `libfprint2-1.94.100-alt1` + патчи, release `alt1.op6t1` |
+| `libfprint/0004`, `0005` | наши: версия прошивки сенсора в журнале fprintd; буфер 4 МБ берётся один раз |
+| `libfprint/libfprint2.spec` | ALT `libfprint2-1.94.100-alt1` + патчи, release `alt1.op6t2` |
 | `overlay/fp-spot` | наш; raw Wayland layer-shell по мотивам [andmike1968 overlay/circle_overlay.py](https://github.com/andmike1968/fajita-fingerprint), логика показа — как `Fingerprint.qml` в [quadshell](https://git.federated.nexus/Henry-Hiles/quadshell) |
 | `phosh/phosh-0.59-lockscreen-fingerprint.patch` | наш (у andmike в репо только PAM-воркер, самого патча phosh нет; upstream phosh 0.59 отпечаток не умеет) |
+| `phosh/phosh-0.59-fingerprint-rest.patch`, `-sleep.patch` | наши: сканер отпускается в темноте и перед сном |
 | `phosh/phosh.spec` | ALT `phosh-0.59.0-alt1` + патч, release `alt1.op6t2` |
 | `pam/` | `pam-try.c` (проверка, что PAM не виснет) и необязательный пример для sudo/polkit |
 | `gfharness` | [wrobelda/goodix-fp-spi-linux](https://github.com/wrobelda/goodix-fp-spi-linux) @ `4663eb9` `harness/`, только для проверки TEE |
@@ -38,7 +41,7 @@ close (зависает после ~11 init); enroll требует HAT от Gat
 **Проприетарные файлы (gfp9508.*, fake_params) в git не кладутся** — только скрипт.
 Они живут в `/var/lib/goodix-fp/` (0700 root), в `/lib/firmware/` — симлинки.
 
-## Установка (сделано на телефоне 2026-12-22, кроме phosh)
+## Установка (как делалось 22.12.2026; phosh теперь собирается из `../ux/phosh`)
 
 Сборка на телефоне: `~/rpmbuild-fp` (не `~/RPM` — там ядро), `nice -n 19`, phosh с `--define '__nprocs 3'`
 (с полным -j телефон вместе со сборкой ядра ушёл в load 70 и завис).
@@ -153,5 +156,22 @@ remote-сессии). Пример для sudo/polkit — `pam/fp-sudo-polkit.pa
 и через несколько часов такого куска не находилось: `page allocation failure: order:10` в журнале ядра, четыре раза за утро, экран блокировки без отпечатка.
 `libfprint/0005` берёт буфер один раз на всю жизнь службы.
 
-Не повторять: модуль `qseecomtee`, берущий буфер из CMA (`dma_alloc_pages`). При проверке телефон перезапустился на втором `fprintd-verify`. В ту же
-секунду шла нагрузка на GPU, журнала падения нет, так что причина не доказана.
+Старый опыт с модулем `qseecomtee`, берущим буфер из CMA через `dma_alloc_pages`, кончился перезапуском на втором `fprintd-verify`; причина тогда не доказана.
+Похоже на то, что нашлось 30.12, см. ниже.
+
+## Зависания на экране блокировки (30.12.2026)
+
+За день телефон завис не меньше пяти раз, каждый раз в первые секунды после загрузки `gfp9508`. Штатный `qseecomtee` на каждый вызов приложения берёт у CMA 4–9 МБ
+одним куском и возвращает, около 15 раз на одну разблокировку. [`kernel/0068`](../kernel/0068-tee-qseecom-keep-one-staging-buffer.patch) держит один буфер 12 МБ.
+
+| Модуль | Кругов «разблокировать, погасить, открыть камеру» | Зависаний |
+|---|---|---|
+| прежний | около 6 | 2 |
+| с 0068 | 88, и ещё 18 загрузок приложения в руках владельца | 0 |
+
+**Похоже, исправлено, но не доказано:** к прежнему модулю в тех же условиях не возвращались, и что именно останавливает ядра процессора, неизвестно.
+Подробности и запись с места: [crashlog](../crashlog/README.md#30122026-зависания-на-экране-блокировки).
+
+Установка (модуль собирается под своё ядро): `qseecomtee.ko` → `/lib/modules/$(uname -r)/updates/`, `sudo depmod`, перезагрузка.
+Проверить: `cat /sys/module/qseecomtee/taint` печатает `O`. Откат: удалить файл, `sudo depmod`, перезагрузка.
+Если зависания вернутся: `sudo systemctl mask --now fprintd`, вход останется по PIN.

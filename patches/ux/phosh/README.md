@@ -1,6 +1,8 @@
 # phosh op6t16: подписи плиток, фонарик и камера на экране блокировки, кнопка питания, шторка с домашнего экрана
 
-Патчи поверх `0.59.0-alt1.op6t6` (spec и патчи 10-15: `../../smooth/phosh`, `../../fingerprint/phosh`, `../../display/phosh`, `../../aod/phosh`).
+**op6t16 стоит на телефоне (30.12.2026).** Нынешний spec всего пакета здесь: `phosh.spec`. Патчи 16-21 и 23 лежат рядом под именами `phosh-0.59-….patch`.
+
+Патчи поверх `0.59.0-alt1.op6t6` (прежний spec и патчи 10-15: `../../smooth/phosh`, `../../fingerprint/phosh`, `../../display/phosh`, `../../aod/phosh`).
 
 | Патч | Что |
 |---|---|
@@ -8,6 +10,7 @@
 | 17 `lockscreen-shortcuts` | внизу по углам фонарик и камера; ключ `camera-apps`. Нужен патчу 18 |
 | 18 `power-button-gestures` | питание дважды: камера; питание и громкость вниз: снимок экрана. С тестом `tests/test-power-button.c` |
 | 19 `camera-over-lockscreen` | камера поверх экрана блокировки без разблокировки; сканер отдыхает и под часами AOD |
+| 20 `passcode-after-boot`, 21 `stale-keyring-prompt` | описаны внизу |
 | 23 `app-grid-pull-down` | список программ на самом верху, потянуть вниз: открывается шторка |
 
 Патч 22 `brightness-that-learns`: `../../display/README.md`. Сборка op6t16 на Mac: контейнер ALT Sisyphus aarch64, `rpmbuild -bb phosh.spec`, около минуты.
@@ -35,16 +38,15 @@
 - Плеер и уведомления на экране блокировки в phosh уже есть, править не пришлось.
 
 ## Собрать
-Исходники из `op6t-k/next/display/rpm/SOURCES`, эти четыре патча туда же, `rpmbuild -bb phosh.spec`.
+Исходники phosh 0.59 из ALT и все патчи, названные в `phosh.spec` (папки выше), в `SOURCES`, затем `rpmbuild -bb phosh.spec`.
 
 ## Поставить и откатить
-Пакеты лежат на телефоне в `~/ux-shell/rpm/RPMS`. Перезапуск закрывает открытые программы.
+Нужны три пакета op6t16 для aarch64 и `phosh-data`. Перезапуск закрывает открытые программы.
 
-    cd ~/ux-shell/rpm/RPMS
-    sudo rpm -Uvh aarch64/{phosh,libphosh,phosh-devel}-0.59.0-alt1.op6t12.aarch64.rpm noarch/phosh-data-0.59.0-alt1.op6t12.noarch.rpm
-    sudo systemctl restart phrog
+    sudo rpm -Uvh aarch64/{phosh,libphosh,phosh-devel}-0.59.0-alt1.op6t16.aarch64.rpm noarch/phosh-data-0.59.0-alt1.op6t16.noarch.rpm
 
-Откат: те же пакеты op6t6 из `~/op6t-k/next/display/rpm/RPMS` с `rpm -Uvh --oldpackage`, затем `systemctl restart phrog`.
+Затем перезагрузка или перезапуск экрана по порядку из последнего абзаца. Откат: прежние пакеты с `rpm -Uvh --oldpackage`; ниже op6t12 нельзя, пока стоит `../../fast-boot`:
+сеанс там начинается сам и полагается на патч 20.
 
 ## Чем проверено
 Вложенный phoc без экрана (1080x2340, 250 %), отдельные шины D-Bus: живой экран, logind и сканер не затронуты.
@@ -55,7 +57,7 @@
 Настоящими кнопками и пальцем не проверено.
 
 ## Док
-Сейчас в списке `firefox-esr.desktop`, такого файла нет, место пропадает. Поставлено 26.12.2026:
+Поставлено 26.12.2026 (раньше в списке был `firefox-esr.desktop`, которого нет):
 
     gsettings set mobi.phosh.shell favorites "['org.gnome.Calls.desktop', 'sm.puri.Chatty.desktop', 'chromium.desktop', 'ru.toxblh.CameraPPP.desktop']"
 

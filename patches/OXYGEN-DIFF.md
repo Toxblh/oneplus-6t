@@ -4,7 +4,29 @@
 Метки: **[Ф]** видел на телефоне или в коде, **[П]** предположение. Ничего из предложенного не испытано.
 «fajita.dtsi» ниже: `$S/hwaudit/k/arch/arm64/boot/dts/qcom/fajita.dtsi`. «7.1-dev»: ветка `sdm845/7.1-dev` в gitlab.com/sdm845-mainline/linux, с деревом ALT её не сверял.
 
-## Главное
+## Что с тех пор сделано (30.12.2026)
+Таблицы ниже это снимок 23.12, графа «У нас» в них тоже на тот день.
+
+| Пункт | Сейчас |
+|---|---|
+| Сила вибрации | предел 2,09 В и торможение стоят: [haptics](haptics/README.md) |
+| zram | настроен: [system](system/README.md) |
+| Карман | `dt2w` спрашивает датчик; `pocketd` готов, но выключен: [pocket](pocket/README.md) |
+| Регион Wi-Fi | страна берётся из сети: [wifi](wifi/README.md) |
+| Видеокодеки | работают, 4K и 10 бит тоже: [video](video/README.md) |
+| Гарнитура через USB-C | плата с ключами на GPIO, без FSA4480; драйвер написан, в рабочем ядре его нет: [usb-headset](usb-headset/README.md) |
+| HBM, цвет, DC dimming | стоят, глазами не проверены: [display](display/README.md) |
+| Часы на погашенном экране | работают, телефон под ними спит: [aod](aod/README.md). Панель и так была в командном режиме |
+| Температура корпуса | зона и пороги есть: [thermal](thermal/README.md) |
+| Жесты по тёмному экрану | O, V, L рисуются, пока телефон не спит: [dt2w](dt2w/README.md) |
+| Шаги, подъём, переворот | работают через прямой запрос к SLPI: [motion](motion/README.md) |
+| OIS | драйвер есть: [camera-kernel](camera-kernel/README.md) |
+| ISP Spectra | свои драйверы IFE и IPE работают, вывод в разделе D неверен: [isp](isp/README.md), [icp](icp/README.md) |
+| Глубокий сон | работает, около 12 мА: [sleep](sleep/README.md) |
+| Звонок через Bluetooth-гарнитуру | патчи есть, в рабочем ядре их нет: [bt-headset](bt-headset/README.md) |
+| Dash, PD выше 5 В, ICE, FM, keymaster | не делали |
+
+## Главное (23.12)
 1. **Вибрация, вероятно, идёт с завышенным напряжением**: наш драйвер доходит до 3,6 В, в DT OnePlus стоит 2,088 В.
 2. **Аналоговая гарнитура через USB-C**: железо есть, вывод `patches/minor/README.md` §6 («разъёма нет, вред нулевой») неполон.
 3. **HBM, цветовые режимы и AOD**: команды панели известны целиком, это правка одного драйвера.
@@ -69,7 +91,7 @@
 - Wideband в BT, скорость 5 ГГц, наличие FM-тракта и антенны не проверены.
 - Patchwork API отвечал 401, вики postmarketOS не нашлась: «патчей не нашёл» значит «не нашёл в поиске и в проверенных файлах», а не «их нет».
 
-## Предлагаемый порядок
+## Предлагавшийся порядок (23.12, пройден)
 Сила вибрации → zram → проверка venus → близость в dt2w → HBM и цвет одним патчем панели → гарнитура USB-C (сначала узнать вариант платы).
 
 Ссылки: [драйвер панели](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/panel/panel-samsung-s6e3fc2x01.c), [fsa4480](https://github.com/torvalds/linux/blob/master/drivers/usb/typec/mux/fsa4480.c), [haptics 7.1-dev](https://gitlab.com/sdm845-mainline/linux/-/blob/sdm845/7.1-dev/drivers/input/misc/qcom-spmi-haptics.c), [ядро OnePlus](https://github.com/LineageOS/android_kernel_oneplus_sdm845), [libssc](https://codeberg.org/craftyguy/libssc)

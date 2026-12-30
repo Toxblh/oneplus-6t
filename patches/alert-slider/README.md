@@ -1,5 +1,7 @@
 # Alert Slider → профиль feedbackd
 
+Состояние на 30.12.2026: служба пользователя `alert-slider-feedbackd` стоит и работает; рукой плашка и три положения не проверены.
+
 Трёхпозиционный переключатель OnePlus 6T на mainline — это input-устройство
 `Alert slider` (gpio-keys, `EV_ABS`/`ABS_SND_PROFILE`). Значения по dt-bindings:
 `0 = SND_PROFILE_SILENT`, `1 = VIBRATE`, `2 = RING`.

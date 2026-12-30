@@ -51,6 +51,8 @@ MDSS `ae00000`, DPU `ae01000`, DSI0 с PHY 10 нм; часы до 430 МГц [К
 | DSI и PHY | линии в ULPS, PHY выключен, выводы зафиксированы: [`dsi_pre_clkoff_cb`](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/drivers/gpu/drm/msm/dsi-staging/dsi_display.c#L3136-L3199); у нашей панели стоит `qcom,ulps-enabled` [К] | часы включает `msm_dsi_host_power_on()` в [`dsi_host.c`](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/msm/dsi/dsi_host.c), гасит только выключение экрана; ULPS в драйвере нет [К] |
 | Касание | заранее будит конвейер, `EARLY_WAKEUP` | нет [К] |
 
+**Патчи `0070-0072` (утечка питания MDSS) не ставить:** на пробном ядре `#13` телефон сбрасывался при гашении экрана, см. [display](../../patches/display/README.md).
+
 Что из этого следует:
 - **Шаг 1, только DPU.** В командном режиме не держать ссылку в `dpu_crtc_enable()`. Регистры не пропадут: питание MDSS останется, его держит DSI [К, П]. Правка в десятки строк, дни.
   Риск средний: включение vblank или чтение регистра при погашенных часах может подвесить телефон, каждый такой путь должен сам брать питание.

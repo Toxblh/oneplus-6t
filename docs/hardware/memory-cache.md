@@ -36,14 +36,13 @@
 ## Чего не хватает драйверу
 | Возможность | Готовый код или описание | У нас | Труд и риск |
 |---|---|---|---|
-| Быстрее снижать частоту после всплеска | [принято в ядро 4.12.2026](https://github.com/torvalds/linux/commit/f72fe18f5ea1): `zone1_thres_count` 16 → 3 у счётчика `sdm845_cpu_bwmon_data`; авторы намерили минус 3-4 % расхода (чип не назван) | 16 [К] | одна строка, риск малый |
+| Быстрее снижать частоту после всплеска | [принято в ядро 4.12.2026](https://github.com/torvalds/linux/commit/f72fe18f5ea1): `zone1_thres_count` 16 → 3 у счётчика `sdm845_cpu_bwmon_data`; авторы намерили минус 3-4 % расхода (чип не назван) | есть, модуль `icc-bwmon` [Р] | сделано; у нас расход не измерен |
 | Частота памяти и L3 по промахам кэша | [`arm-memlat-mon.c`](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/drivers/devfreq/arm-memlat-mon.c), [`governor_memlat.c`](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/drivers/devfreq/governor_memlat.c), таблицы в [`sdm845.dtsi`](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/arch/arm64/boot/dts/qcom/sdm845.dtsi#L1054) | нет | недели, риск средний |
 | Доля LLCC для видео | [`cache-slices` в `sdm845-vidc.dtsi`](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/arch/arm64/boot/dts/qcom/sdm845-vidc.dtsi#L24), включение в [`venus_hfi.c`](https://github.com/LineageOS/android_kernel_oneplus_sdm845/blob/lineage-20/drivers/media/platform/msm/vidc/venus_hfi.c#L3906) | нет, в основном ядре тоже [К] | дни, выигрыш неизвестен |
 
 В июне 2026 разработчик Qualcomm [предлагал перенести memlat в основное ядро](https://lkml.rescloud.iu.edu/2606.2/00792.html); готовых патчей для SDM845 не нашли. Новый [драйвер SCMI memlat](https://lkml.iu.edu/2607.0/04772.html) рассчитан на чипы, где это делает прошивка.
 
 ## Что улучшить
-0. Взять строку `zone1_thres_count` из основного ядра при следующей сборке.
 1. Измерить расход при ограничении голоса памяти от частоты ядер и доверить её счётчикам. Правится только таблица в DT. Возможная экономия при коротких всплесках [П]. Труд: день с замерами, риск: рывки.
 2. Доля LLCC для видео (`LLCC_VIDSC0`, 512 КБ): Android её заводил, у нас `venus` не просит. Труд: дни, выигрыш не известен.
 3. Поднять L3 до 1593,6 МГц на 2649,6 МГц: одна строка DT, но Android так не делал. Выигрыш мал, не советую.

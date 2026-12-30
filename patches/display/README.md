@@ -1,8 +1,7 @@
 # Экран: яркость, HBM, цвет, ночной свет, DC dimming (OnePlus 6T)
 
-**25.12.2026: стоит всё: phosh op6t5 и основное ядро `#8` с `0065` и `0066`.** Панель встроена в `Image`
-(`CONFIG_DRM_PANEL_SAMSUNG_S6E3FC2X01=y`), поэтому для правок нужны сборка ядра и перезагрузка. Оба патча ложатся на op6t1, драйвер собирается без предупреждений. **На экране ни разу не показано.**
-Проверено на телефоне: ядро op6t1 даёт `GAMMA_LUT_SIZE=1024`, значит ночной свет и DC dimming возможны; пакеты op6t3 собраны, `rpm -U --test` чист.
+**На 30.12.2026 стоит phosh op6t16 и ядро op6t1 `#14`** с `0065`, `0066` и `0067`. Панель встроена в `Image` (`CONFIG_DRM_PANEL_SAMSUNG_S6E3FC2X01=y`), поэтому для правок
+нужны сборка ядра и перезагрузка. Часы на погашенном экране и автояркость в работе. HBM на солнце, профили цвета и DC dimming принимают команды, **глазами не проверены**.
 
 | Файл | Что |
 |---|---|
@@ -11,8 +10,9 @@
 | `kernel/0068-…` | полный вход в режим часов панели, как у OnePlus; собран, расход не измерен |
 | `kernel/0067-…` | `hold`: экран горит, пока телефон спит, см. `../../docs/aod-sleep.md` |
 | `phosh/phosh-0.59-brightness-that-learns.patch` | автояркость по кривой этой панели, учится у ползунка (op6t16); spec в `../ux/phosh/` |
-| `phosh/phosh-0.59-brightness.patch` | плавная автояркость, HBM на солнце, DC dimming; spec в `../aod/phosh/` (op6t3) |
-| `op6t-display.conf` | tmpfiles: права группе `video`, цвет после перезагрузки. Уже стоит, без 0066 ничего не делает |
+| `phosh/phosh-0.59-brightness.patch` | плавная автояркость, HBM на солнце, DC dimming (с op6t3) |
+| `op6t-display.conf` | tmpfiles: права группе `video`, цвет после перезагрузки. Стоит, без 0066 ничего не делает |
+| `kernel/0070-…`, `0071-…`, `0072-…` | **не ставить**, роняют телефон, см. внизу |
 
 ## Узлы ядра
 Каталог `/sys/class/backlight/ae94000.dsi.0/device/`. Последовательности взяты из DT ядра OnePlus.
@@ -54,18 +54,9 @@
 - **Ночной свет** есть в phosh и работает через gamma. Плитка добавлена в быстрые настройки; сам он выключен, 2700 K, от заката до рассвета.
 
 ## Установка на op6t1
-Ядро: `../kernel/0065`, затем `kernel/0066`, пересобрать `Image`, модули не трогать. phosh op6t5: `../smooth/phosh/phosh.spec`.
+Ядро: `../kernel/0065`, затем `kernel/0066`, пересобрать `Image`, модули не трогать. phosh op6t16: [`../ux/phosh`](../ux/phosh/).
 Проверка после загрузки: `ls /sys/class/backlight/ae94000.dsi.0/device/{hbm,aod,color_mode}`, группа `video`; при горящем экране
 `echo 1 > hbm; sleep 5; echo 0 > hbm`, экран на 5 с становится ярче.
-
-## Установка phosh op6t3 на op6t2 (прежняя, уже не нужна)
-phosh op6t3 сам не будит экран пальцем, это делает `pocketd`: ставить вместе.
-
-    cd ~/agent-display/rpms && sudo rpm -Uvh *.rpm
-    sudo systemctl --global enable pocketd; sudo systemctl restart phrog
-
-Откат: `sudo systemctl --global disable pocketd; cd ~/rpmbuild-fp/RPMS; sudo rpm -Uvh --oldpackage aarch64/{phosh,libphosh,phosh-devel}-0.59.0-alt1.op6t2.*.rpm noarch/phosh-data-0.59.0-alt1.op6t2.*.rpm; sudo systemctl restart phrog`.
-Права: удалить `/etc/tmpfiles.d/op6t-display.conf`. Плитка: `gsettings set mobi.phosh.shell.plugins quick-settings "$(cat ~/agent-display/backup/quick-settings.txt)"`.
 
 ## НЕ СТАВИТЬ: `kernel/0070-0072`
 Они отпускают утечку, из-за которой после первого гашения экрана MDSS не выключается до перезагрузки. Утечка настоящая, но на пробном ядре `#13`

@@ -1,6 +1,9 @@
 # Зарядка OnePlus 6T (fajita) на ALT 7.1.0-qualcomm-sdm845-alt1.rc1
 
-## Как устроено сейчас (проверено на телефоне и в исходниках ALT-ядра)
+**На 30.12.2026 стоит:** `qcom_smbx.ko` с патчами 0002-0004 и `qcom_usb_vbus-regulator.ko` с 0005 (`updates/charging`), предел 80 %, служба `op6t-charge`.
+Патч 0001 не взят: он выше завода. `charge-limit` выключен, его работу делает ядро.
+
+## Как устроен зарядник (проверено на телефоне и в исходниках ALT-ядра)
 
 Драйвер `drivers/power/supply/qcom_smbx.c` в ALT-ядре — не тот, что в torvalds
 (у того FCC 1 А); это вариант из sdm845-mainline (серия «pmi8998 charger
@@ -23,7 +26,7 @@ fuel gauge им ничего не ограничивает.
 В стоковом ядре OnePlus (LineageOS `android_kernel_oneplus_sdm845`, `fajita.dtsi`)
 без Dash: `qcom,usb-icl-ua = 1.8 А`, `ibatmax-normal-ma = 1950`, HVDCP выключен
 явно, `disable-pd`. **Mainline уже даёт то же, что сток без Dash.** Чего нет в
-mainline — температурных зон стока: выше 45 °C сток режет ток до 875 мА, выше
+mainline — температурных зон стока (у нас их добавляет 0003): выше 45 °C сток режет ток до 875 мА, выше
 53 °C останавливает заряд.
 
 ## Файлы
@@ -31,14 +34,14 @@ mainline — температурных зон стока: выше 45 °C ст�
 - `0001-arm64-dts-qcom-sdm845-oneplus-fajita-raise-DCP-input.patch`: DT,
   ICL для DCP 1.8 → 2.4 А. FCC остаётся 1.95 А. `git apply --check` по ALT-дереву
   проходит. Это выше стока, поэтому патч необязательный.
-- `charge-limit.sh` + `charge-limit.service`: userspace, ставить в
+- `charge-limit.sh` + `charge-limit.service`, запасной вариант для ядра без 0003: ставить в
   `/usr/local/sbin/` и включить через `systemctl enable --now charge-limit`.
   Раз в 20 с переставляет `pmi8998-charger/current_max` по температуре bq27411:
   <0 °C → 0.5 А, 0–12 → 1.0, 12–45 → `BOOST_UA` (по умолчанию 2.4 А), 45–53 → 1.0,
   ≥53 → 0.5. Работает на DCP и при договоре USB PD (не больше обещанного портом): от дока Dell было 0,5 А,
   стало 1,8 А (23.12.2026). Если оставить `BOOST_UA=1800000`, это
   просто температурная защита как в стоке. Проверка: `charge-limit.sh --selftest`.
-  Установлен, `BOOST_UA=1800000`.
+  Это значение задаёт `stock.conf` (→ `/etc/systemd/system/charge-limit.service.d/`).
 
 ## Как измерить до/после (на зарядке)
 
@@ -58,31 +61,32 @@ mainline — температурных зон стока: выше 45 °C ст�
 | Dash 5 В 4 А | да, через MCU | нет, см. ниже |
 
 PD казался нерабочим по двум причинам: в списке только 5 В, поэтому «быстрой» зарядки не видно; и драйвер зарядника про договор PD
-не знает, он смотрит только на D+/D-, а док для него это компьютер, 500 мА. Сейчас это обходит `charge-limit.sh` (до 20 с), в ядре чинит 0003.
+не знает, он смотрит только на D+/D-, а док для него это компьютер, 500 мА. Чинит 0003 в ядре; до него это обходил `charge-limit.sh`.
 
-## Патчи ядра 0002–0005 (24.12.2026 работают модулем на op6t1; предел 75-80 % включён через UPower, до 80 % ещё не доходило; служба `charge-limit` выключена, её работу делает ядро; 0004: `../thermal/README.md`)
+## Патчи ядра 0002–0005
+
+Работают модулями на op6t1 с 24.12.2026. Предел 75-80 % включён через UPower, 25.12 зарядка встала на 79 %. 0004 (отключение входа при 68 °C в разъёме) и
+0005 (ток наружу по USB 1,5 А): `../thermal/README.md`. Не проверено: идёт ли на пределе ток мимо батареи, зоны температуры.
 
 - `0002`: перенапряжение батареи никогда не показывалось (проверялся номер регистра вместо значения). Остановка заряда аппаратная, она была.
 - `0003`: пока вставлен кабель, раз в 10 с (с `0004` раз в 5 с): зоны температуры как в OxygenOS (ниже -3 и выше 53 °C заряда нет, выше 45 °C 875 мА и 4,08 В);
   `charge_control_start_threshold` и `charge_control_end_threshold` у батареи; ток по договору PD. Во сне не работает: остаётся последнее решение,
   то есть спящий телефон может зарядиться выше предела.
 
-Модуль собран на телефоне: `~/agent-usb-pd/smbx/qcom_smbx.ko` (для op6t1). Прежний `qcom_smbx` лежит и в initrd, поэтому одного
-`updates/` мало, нужен новый initrd. Проще взять с op6t2. Проверка зон на ноутбуке: `test-regions.sh qcom_smbx.c`.
+Прежний `qcom_smbx` лежит и в initrd, поэтому одного `updates/` мало, нужен новый initrd. Проверка зон на ноутбуке: `test-regions.sh qcom_smbx.c`.
+Установка модуля под своё ядро и перезагрузка:
 
-На op6t1, если op6t2 не готов (перезагрузка):
-
-    V=7.1.0-qualcomm-sdm845-alt1.rc1.op6t1
+    V=$(uname -r)
     sudo cp -a /boot/initrd-$V.img ~/initrd-before-smbx.img
-    sudo install -Dm644 ~/agent-usb-pd/smbx/qcom_smbx.ko /lib/modules/$V/updates/charging/qcom_smbx.ko && sudo depmod $V
+    sudo install -Dm644 qcom_smbx.ko /lib/modules/$V/updates/charging/qcom_smbx.ko && sudo depmod $V
     sudo make-initrd -k $V
     # откат: sudo rm -r /lib/modules/$V/updates/charging; sudo depmod $V; sudo cp ~/initrd-before-smbx.img /boot/initrd-$V.img
 
-После загрузки: `sudo systemctl disable --now charge-limit` (его работу делает ядро) и `cat /sys/class/power_supply/bq27411-0/charge_control_end_threshold` → 100.
+После загрузки: `sudo systemctl disable --now charge-limit` и `cat /sys/class/power_supply/bq27411-0/charge_control_end_threshold`: 80, если включён предел ниже, иначе 100.
 
 ## Предел 80 %
 
-Нужен 0003. Дальше готовое: Настройки → Питание → беречь батарею (UPower сам пишет 75 и 80 и помнит после перезагрузки).
+Включён. Нужен 0003, дальше готовое: Настройки → Питание → беречь батарею (UPower сам пишет 75 и 80 и помнит после перезагрузки).
 Границы: `61-battery-op6t.hwdb` → `/etc/udev/hwdb.d/`, `sudo systemd-hwdb update` (стоит). Телефон на пределе питается от кабеля, батарея отдыхает.
 
 ## Скорость зарядки (стоит)

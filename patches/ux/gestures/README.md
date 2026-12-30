@@ -1,5 +1,7 @@
 # Жесты «назад» и «соседнее приложение» (phoc 0.59)
 
+Стоит phoc `0.59.0-alt1.op6t2` (30.12.2026): `phoc-0.59.0-edge-gestures.patch`, `phoc-0.59.0-edge-gesture-palm.patch`, сборка по `phoc.spec`.
+
 - Свайп внутрь от левого или правого края окна: «назад». У пальца появляется стрелка; когда она стала светлой и телефон дрогнул,
   можно отпускать. Вернул палец к краю: ничего не произойдёт.
 - Быстрый свайп вбок по нижней полосе: вправо к предыдущему приложению, влево обратно. Свайп вверх и долгое нажатие работают как раньше.
@@ -29,16 +31,16 @@ gsettings set mobi.phosh.phoc back-gesture-key-apps "['org.gnome.Nautilus', 'fir
 
 ## Поставить и откатить (оба раза нужна перезагрузка)
 ```
-sudo rpm -Uvh ~/ux-gestures/phoc-0.59.0-alt1.op6t1.aarch64.rpm
+sudo rpm -Uvh phoc-0.59.0-alt1.op6t2.aarch64.rpm
 sudo rpm -Uvh --oldpackage ~/ux-gestures/rollback/phoc-0.59.0-alt1.aarch64.rpm
 ```
-В пакете также `patches/phoc/phoc-0.59.0-keymap-after-keyboard-removal.patch`. Прежняя сборка с тем же номером `op6t1` в `~/RPM` жестов не содержит.
+В пакете также `patches/phoc/phoc-0.59.0-keymap-after-keyboard-removal.patch`.
 
 ## Чем проверено
 - Тест `tests/test-edge-gesture.c` (внутри патча) и весь набор phoc: 25 из 25, под `xvfb-run`.
 - `test/`: отдельный phoc без экрана с касанием из файла (`touch-phoc.c`, собирается в дереве phoc рядом с тестами; `run.sh gtk.sh|cr.sh|popup.sh`):
-  настоящие libadwaita, Chromium и stevia.
-- На живом экране не проверено. Firefox, Файлы и Qt: только по исходникам.
+  настоящие libadwaita, Chromium и stevia (`app.py` окно для опыта, `mock.py` подставная клавиатура).
+- Firefox, Файлы и Qt: только по исходникам.
 
 ## Известные пределы
 - На первой странице приложения «назад» ничего не делает (Android ушёл бы на рабочий стол).

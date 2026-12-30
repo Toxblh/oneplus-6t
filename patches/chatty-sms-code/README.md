@@ -5,6 +5,6 @@
 
 На замке кода не видно: phosh прячет там кнопку вместе с текстом. Не добавлять в `.desktop` ключ `X-Phosh-Lockscreen-Actions`, подходящий к `copy-code`.
 
-- Сборка: исходник Chatty 0.8.9 из ALT, патч и `chatty.spec`. Стоит пакет `0.8.9-alt1.op6t1`.
+- Сборка: исходник Chatty 0.8.9 из ALT, `chatty-0.8.9-copy-code.patch` и `chatty.spec`. Стоит пакет `0.8.9-alt1.op6t1`.
 - Проверено: 34 придуманных сообщения; кнопка появляется, действие кладёт код в буфер. На настоящей SMS не проверено.
 - Откат: `cd ~/palm-sms/rollback; sudo rpm -Uvh --oldpackage chatty-0.8.9-alt1.aarch64.rpm`.

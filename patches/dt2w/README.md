@@ -1,6 +1,7 @@
 # Double-tap-to-wake (DT2W) — OnePlus 6T, mainline 7.1, phosh 0.59
 
-Userspace only, no new kernel and no reboot.
+Userspace only, no new kernel and no reboot. State on 2026-12-30: `dt2w.service` is installed and running; the gestures and the
+covered-sensor check were tried on a fake touchscreen only. The part for a sleeping phone (`../kernel/0063`) is not installed.
 
 ## How it works
 
@@ -48,7 +49,7 @@ the detector.
 
 SLPI сам выбирает порог, и он бывает 23, а открытый датчик на свету даёт 90-95: «закрыто» весь день, двойной тап отбрасывался (42 раза за утро, ни одного
 срабатывания). Ладонь даёт 255. Теперь `see.near()` верит флагу только при отражении от 128. Этим же пользуется `motiond`.
-Не исправлено: `iio-sensor-proxy` (экран во время звонка) берёт флаг как есть.
+`iio-sensor-proxy` (экран во время звонка) с 24.12 проверяет тот же порог: `../libssc/0002` и `../iio-sensor-proxy/proximity.conf`; звонком не проверено.
 
 ## Жесты на погашенном экране (23.12.2026)
 
@@ -60,8 +61,8 @@ SLPI сам выбирает порог, и он бывает 23, а откры�
 | O | распознаётся, действия нет: `O=wake` зажжёт экран |
 
 Настройка: `DT2W_GESTURES="V=torch II=play <=prev >=next"` в unit, пусто = выключить. Рисунок от 250 точек, до 2 с, одним движением.
-При закрытом датчике приближения не работают. Работают, пока телефон не спит: во сне сенсор сообщает только касания (`../kernel/0063`).
-Камеру по O не сделали: поверх экрана блокировки phosh её не покажет.
+При закрытом датчике приближения не работают. Работают, пока телефон не спит.
+Камеру по O не сделали; с 26.12 её открывает двойное нажатие питания (`../ux/phosh`).
 Кнопки плеера идут с отдельного устройства `dt2w media`; `70-dt2w.rules` не даёт им зажигать экран.
 
 Проверено на телефоне: поддельный тачскрин через uinput, все пять рисунков узнаны, с закрытым датчиком ни одного; рукой не проверено.
@@ -74,8 +75,7 @@ SLPI сам выбирает порог, и он бывает 23, а откры�
 
 Nothing new is drawn. The controller already runs at full scan rate while the
 screen is off, with or without dt2w. The daemon sleeps in `read()` and only gets
-events while a finger is on the glass. SoC suspend (s2idle) does not hold on this
-phone anyway. The controller itself costs an estimated 10–20 mW, roughly 1.5–3 %
+events while a finger is on the glass. The controller itself costs an estimated 10–20 mW, roughly 1.5–3 %
 of the battery a day. A firmware gesture mode would bring that below 1 mW (see
 below).
 
@@ -83,7 +83,7 @@ A double tap with the proximity sensor covered is ignored (since 23.12.2026). Th
 only for this question, about 50 ms, and no answer within `DT2W_PROX_MS=300` counts as "not covered".
 It needs `/usr/local/lib/motiond/see.py`; see `../pocket/`, which also covers every other way to wake.
 
-## Phase 2: firmware gesture mode (low power, wake from suspend), not done
+## Background: firmware gesture mode of the vendor driver
 
 Downstream OnePlus (`drivers/input/touchscreen/synaptics_driver_s3320.c`,
 LineageOS android_kernel_oneplus_sdm845) does this when the framebuffer blanks:
@@ -103,19 +103,18 @@ LineageOS android_kernel_oneplus_sdm845) does this when the framebuffer blanks:
   this second part: it skips `regulator_bulk_disable` in `rmi_i2c_suspend` when
   `device_may_wakeup()`.
 
-This was skipped because mainline rmi4 has nothing that tells it the screen
-went off: phoc neither inhibits nor closes the device. It would need a
-drm_panel_follower in rmi_i2c, like i2c-hid has, or an inhibit from phoc. It
-also needs a new kernel, and testing it means a live swap of rmi4, which is
-forbidden while other work runs on the phone. I found no linux-input patch for
-an F12 wakeup gesture. Add it when s2idle works and DT2W has to wake the SoC.
+Using it whenever the screen is dark would need a drm_panel_follower in rmi_i2c,
+like i2c-hid has, or an inhibit from phoc: mainline rmi4 has nothing that tells it
+the screen went off. `../kernel/0063` uses it only in system suspend, see below.
 
-## Во сне (23.12.2026, проверка тапом ещё не сделана)
+## Во сне: `../kernel/0063`, не установлен
+
+Сейчас спящий телефон будит любое касание. Патч должен оставить только двойное, но на нашем сенсоре это ещё не подтверждено. Опыты 23.12.2026:
 
 `dt2w.py` во сне заморожен, а сенсор оставлен источником пробуждения и будит телефон от любого касания.
 `../kernel/0063-Input-rmi4-f12-wake-on-double-tap.patch` включает на время сна жест самого S3706: F12 control 20 (0x19), байт 2, бит 1;
 тип жеста в data 4 (0x0A), двойной тап = 0x03. Так же делает `synaptics_driver_s3320.c` OnePlus.
-Модули собраны на телефоне в `~/rmi4-gesture`, загружены вручную. До установки в initrd перезагрузка возвращает прежние.
+Модули собраны на телефоне в `~/rmi4-gesture` и загружались вручную, после перезагрузки остаются прежние.
 
 Первая проверка во сне (23.12, 05:47): жест не распознан, при засыпании пришли обычные касания с типом 0x00. Бит в control 20 сенсор принимает.
 
@@ -123,5 +122,4 @@ an F12 wakeup gesture. Add it when s2idle works and DT2W has to wake the SoC.
 касаний не видно. После включения `tp_single_tap_en` (страница 4, 0x22 = 1) сенсор сообщает
 **одиночные** касания (тип 0x10) с координатами; двойного 0x03 не видели ни разу. Поэтому драйвер
 складывает два одиночных сам, с порогами OnePlus: 600 мс, 100 x 120 точек. Нужна ли ещё запись 0x80
-в F01 control 0, не установлено. Новый модуль загружен вживую; во сне он ещё не проверен.
-Патч 0063 в `kernel/` пока старый.
+в F01 control 0, не установлено. Нынешний 0063 уже складывает касания сам; во сне он не проверен.

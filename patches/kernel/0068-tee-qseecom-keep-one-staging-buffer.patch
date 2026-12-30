@@ -1,0 +1,250 @@
+Subject: [PATCH] tee: qseecom: keep one staging buffer instead of new CMA for every call
+
+Every request to a trusted application, and every loading of one, took a pool of
+its own, 4 to 9 MiB in one piece out of CMA, and gave it back afterwards: some
+fifteen times for each unlocking of the phone by a finger. OnePlus 6T hung hard
+right after such a loading, one CPU or two standing with interrupts off and not
+answering an NMI. In one hang fprintd was caught inside cma_alloc(), waiting for
+the CPUs that had stopped.
+
+Take 12 MiB once, at probe, and stage everything there. The buffer only grows.
+
+This is a guess that has stood a test, not a proof: the old module hung twice in
+about 6 rounds of unlocking, this one did not in 88. What exactly stops the CPUs
+is not known.
+---
+--- a/drivers/tee/qseecom/core.c
++++ b/drivers/tee/qseecom/core.c
+@@ -77,6 +77,9 @@
+ /* Sanity bound on an application image, so a bad size cannot exhaust memory. */
+ #define QSEECOM_TEE_MAX_IMAGE		SZ_16M
+ 
++/* Enough for a 5 MiB application with its alignment, and for a 4 MiB request */
++#define QSEECOM_TEE_STAGE_INITIAL	(SZ_8M + SZ_4M)
++
+ /* Addresses that may be patched into one request. Downstream allows four. */
+ #define QSEECOM_TEE_MAX_PATCH		4
+ 
+@@ -131,6 +134,11 @@
+  * @mempool:     TZ memory. Kernel-only: everything TZ reads or writes is
+  *               staged through here, and none of it is ever mapped to user
+  *               space.
++ * @stage_lock:  Held while @stage is in use, across the whole call into TZ.
++ * @stage_pool:  Holds @stage only.
++ * @stage:       What a call hands to TZ is staged here: allocated once, it only
++ *               grows. See qseecom_tee_stage_get().
++ * @stage_size:  Size of @stage.
+  * @apps_lock:   Protects @apps and @next_app_gen.
+  * @next_app_gen: Counter stamped into each registry entry, so a session can
+  *               tell the application it was opened on from a later one that
+@@ -145,6 +153,10 @@
+ 	struct tee_device *supp_teedev;
+ 	struct tee_shm_pool *pool;
+ 	struct qcom_tzmem_pool *mempool;
++	struct mutex stage_lock;
++	struct qcom_tzmem_pool *stage_pool;
++	void *stage;
++	size_t stage_size;
+ 	struct qseecom_tee_supp supp;
+ 	struct mutex apps_lock;
+ 	u32 next_app_gen;
+@@ -793,6 +805,68 @@
+ 	return 0;
+ }
+ 
++/*
++ * The staging buffer, for the whole of one call into TZ; NULL if there is no
++ * memory. It is kept between calls. These megabytes come out of CMA in one
++ * piece, and taking and returning them for every single request meant moving
++ * other people's pages, and flushing every CPU's caches of pages and
++ * translations, some fifteen times for each unlocking of the phone.
++ *
++ * One buffer is no bottleneck: TZ takes one request at a time anyway.
++ */
++static void *qseecom_tee_stage_get(struct qseecom_tee *qtee, size_t size)
++{
++	struct qcom_tzmem_pool_config config = {
++		.policy = QCOM_TZMEM_POLICY_STATIC,
++		.initial_size = PAGE_ALIGN(size),
++		.max_size = PAGE_ALIGN(size),
++	};
++	struct qcom_tzmem_pool *pool;
++	void *stage;
++
++	mutex_lock(&qtee->stage_lock);
++	if (qtee->stage_size >= size)
++		return qtee->stage;
++
++	pool = qcom_tzmem_pool_new(&config);
++	if (IS_ERR(pool))
++		goto err_unlock;
++
++	stage = qcom_tzmem_alloc(pool, config.initial_size, GFP_KERNEL);
++	if (!stage) {
++		qcom_tzmem_pool_free(pool);
++		goto err_unlock;
++	}
++
++	if (qtee->stage) {
++		qcom_tzmem_free(qtee->stage);
++		qcom_tzmem_pool_free(qtee->stage_pool);
++	}
++	qtee->stage_pool = pool;
++	qtee->stage = stage;
++	qtee->stage_size = config.initial_size;
++	return stage;
++
++err_unlock:
++	mutex_unlock(&qtee->stage_lock);
++	return NULL;
++}
++
++static void qseecom_tee_stage_put(struct qseecom_tee *qtee)
++{
++	mutex_unlock(&qtee->stage_lock);
++}
++
++static void qseecom_tee_stage_free(void *data)
++{
++	struct qseecom_tee *qtee = data;
++
++	if (!qtee->stage)
++		return;
++	qcom_tzmem_free(qtee->stage);
++	qcom_tzmem_pool_free(qtee->stage_pool);
++}
++
+ static int qseecom_tee_invoke_func(struct tee_context *ctx,
+ 				   struct tee_ioctl_invoke_arg *arg,
+ 				   struct tee_param *param)
+@@ -855,11 +929,7 @@
+ 	}
+ 
+ 	{
+-		struct qcom_tzmem_pool_config bc = {
+-			.policy = QCOM_TZMEM_POLICY_STATIC,
+-		};
+-		struct qcom_tzmem_pool *bp;
+-		size_t need, off;
++		size_t need, off, len;
+ 		void *b;
+ 		unsigned int k;
+ 
+@@ -883,20 +953,12 @@
+ 		if (need < req_size || need > QSEECOM_TEE_MAX_XFER)
+ 			return -EINVAL;
+ 
+-		bc.initial_size = PAGE_ALIGN(need) + PAGE_SIZE;
+-		bc.max_size = bc.initial_size;
+-
+-		bp = qcom_tzmem_pool_new(&bc);
+-		if (IS_ERR(bp))
+-			return PTR_ERR(bp);
+-
+-		b = qcom_tzmem_alloc(bp, bc.initial_size, GFP_KERNEL);
+-		if (!b) {
+-			qcom_tzmem_pool_free(bp);
++		len = PAGE_ALIGN(need) + PAGE_SIZE;
++		b = qseecom_tee_stage_get(ctxdata->qtee, len);
++		if (!b)
+ 			return -ENOMEM;
+-		}
+ 
+-		memset(b, 0, bc.initial_size);
++		memset(b, 0, len);
+ 		memcpy(b, req, req_size);
+ 
+ 		/* Copy each patched buffer in and repoint the request at it. */
+@@ -970,8 +1032,7 @@
+ 		}
+ 
+ out_free:
+-		qcom_tzmem_free(b);
+-		qcom_tzmem_pool_free(bp);
++		qseecom_tee_stage_put(ctxdata->qtee);
+ 
+ 		if (ret)
+ 			return ret;
+@@ -1457,9 +1518,6 @@
+ 	u32 app_gen = 0;
+ 	struct qseecom_tee_context *ctxdata = ctx->data;
+ 	struct qseecom_tee *qtee = ctxdata->qtee;
+-	struct qcom_tzmem_pool_config pool_config = {
+-		.policy = QCOM_TZMEM_POLICY_STATIC,
+-	};
+ 	char fw_name[QSEECOM_TEE_MAX_APP_NAME + sizeof(".mdt")];
+ 	char app_name[QSEECOM_TEE_MAX_APP_NAME];
+ 	size_t img_len, mdt_len, stage_len;
+@@ -1468,7 +1526,6 @@
+ 	void *stage, *aligned;
+ 	bool split;
+ 	ssize_t len;
+-	struct qcom_tzmem_pool *pool;
+ 	u32 app_id;
+ 	int ret;
+ 
+@@ -1509,32 +1566,15 @@
+ 	img_len = len;
+ 
+ 	/*
+-	 * Stage the image through a pool of its own rather than the shared one.
+-	 * Two reasons, and both were learned the hard way:
+-	 *
+ 	 * TZ maps the image itself and wants it at a 4 MiB aligned physical
+ 	 * address -- Android's qseecom driver reserves its TA region that way -- so the
+ 	 * buffer has to be big enough to contain an aligned copy. The shared
+-	 * pool only promises page alignment.
+-	 *
+-	 * And an image is *large*: nine megabytes of staging for a five
+-	 * megabyte application. Taking that from the shared pool grows it
+-	 * permanently, since it never shrinks, which starves every other user
+-	 * of the same TZ memory region. A dedicated pool goes away again.
++	 * pool only promises page alignment, and never shrinks after such a
++	 * request.
+ 	 */
+ 	stage_len = PAGE_ALIGN(img_len) + QSEECOM_TEE_IMAGE_ALIGN;
+-	pool_config.initial_size = stage_len;
+-	pool_config.max_size = stage_len;
+-
+-	pool = qcom_tzmem_pool_new(&pool_config);
+-	if (IS_ERR(pool)) {
+-		ret = PTR_ERR(pool);
+-		goto out_release;
+-	}
+-
+-	stage = qcom_tzmem_alloc(pool, stage_len, GFP_KERNEL);
++	stage = qseecom_tee_stage_get(qtee, stage_len);
+ 	if (!stage) {
+-		qcom_tzmem_pool_free(pool);
+ 		ret = -ENOMEM;
+ 		goto out_release;
+ 	}
+@@ -1558,8 +1598,7 @@
+ 		ret = qcom_scm_qseecom_app_load(aligned, mdt_len, img_len,
+ 						&app_id);
+ 
+-	qcom_tzmem_free(stage);
+-	qcom_tzmem_pool_free(pool);
++	qseecom_tee_stage_put(qtee);
+ 	release_firmware(fw);
+ 
+ 	if (ret) {
+@@ -1866,6 +1905,18 @@
+ 		return dev_err_probe(dev, PTR_ERR(qtee->mempool),
+ 				     "failed to create TZ memory pool\n");
+ 
++	ret = devm_mutex_init(dev, &qtee->stage_lock);
++	if (ret)
++		return ret;
++
++	ret = devm_add_action_or_reset(dev, qseecom_tee_stage_free, qtee);
++	if (ret)
++		return ret;
++
++	if (!qseecom_tee_stage_get(qtee, QSEECOM_TEE_STAGE_INITIAL))
++		return dev_err_probe(dev, -ENOMEM, "no staging buffer\n");
++	qseecom_tee_stage_put(qtee);
++
+ 	qtee->pool = qseecom_tee_pool_new();
+ 	if (IS_ERR(qtee->pool))
+ 		return dev_err_probe(dev, PTR_ERR(qtee->pool),
