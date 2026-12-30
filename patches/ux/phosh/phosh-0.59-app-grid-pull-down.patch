@@ -1,0 +1,114 @@
+diff --git a/src/app-grid.c b/src/app-grid.c
+index ae3694e..176c99e 100644
+--- a/src/app-grid.c
++++ b/src/app-grid.c
+@@ -51,6 +51,7 @@ struct _PhoshAppGridPrivate {
+   GtkWidget *favs;
+   GtkWidget *favs_revealer;
+   GtkWidget *scrolled_window;
++  GtkGesture *pull_down;
+   GtkWidget *btn_adaptive;
+   GtkWidget *btn_adaptive_img;
+   GtkWidget *btn_adaptive_lbl;
+@@ -421,6 +422,33 @@ create_launcher (gpointer item, gpointer self)
+ }
+ 
+ 
++#define PULL_DOWN 48    /* px, down and rather than sideways */
++
++static void
++on_pull_down_begin (PhoshAppGrid *self, double x, double y, GtkGesture *gesture)
++{
++  PhoshAppGridPrivate *priv = phosh_app_grid_get_instance_private (self);
++  GtkAdjustment *adjustment = gtk_scrolled_window_get_vadjustment (GTK_SCROLLED_WINDOW (priv->scrolled_window));
++
++  /* Only from the very top, otherwise it's scrolling */
++  if (gtk_adjustment_get_value (adjustment) > gtk_adjustment_get_lower (adjustment) + 0.5)
++    gtk_gesture_set_state (gesture, GTK_EVENT_SEQUENCE_DENIED);
++}
++
++
++static void
++on_pull_down_update (PhoshAppGrid *self, double dx, double dy, GtkGesture *gesture)
++{
++  if (dy < PULL_DOWN || dy < 2 * ABS (dx))
++    return;
++
++  /* Also keeps the launcher below from being activated */
++  gtk_gesture_set_state (gesture, GTK_EVENT_SEQUENCE_CLAIMED);
++  gtk_event_controller_reset (GTK_EVENT_CONTROLLER (gesture));
++  phosh_shell_unfold_top_panel (phosh_shell_get_default ());
++}
++
++
+ static void
+ phosh_app_grid_init (PhoshAppGrid *self)
+ {
+@@ -437,6 +465,11 @@ phosh_app_grid_init (PhoshAppGrid *self)
+   if (GTK_IS_VIEWPORT (viewport))
+     g_object_set_data (G_OBJECT (viewport), "gtk-viewport-nothing-below", GINT_TO_POINTER (TRUE));
+ 
++  priv->pull_down = gtk_gesture_drag_new (priv->scrolled_window);
++  gtk_event_controller_set_propagation_phase (GTK_EVENT_CONTROLLER (priv->pull_down), GTK_PHASE_CAPTURE);
++  g_signal_connect_swapped (priv->pull_down, "drag-begin", G_CALLBACK (on_pull_down_begin), self);
++  g_signal_connect_swapped (priv->pull_down, "drag-update", G_CALLBACK (on_pull_down_update), self);
++
+   favorites = phosh_favorite_list_model_get_default ();
+ 
+   gtk_flow_box_bind_model (GTK_FLOW_BOX (priv->favs),
+@@ -487,6 +520,7 @@ phosh_app_grid_dispose (GObject *object)
+   PhoshAppGrid *self = PHOSH_APP_GRID (object);
+   PhoshAppGridPrivate *priv = phosh_app_grid_get_instance_private (self);
+ 
++  g_clear_object (&priv->pull_down);
+   g_clear_object (&priv->open_folder);
+   g_clear_object (&priv->actions);
+   g_clear_object (&priv->model);
+diff --git a/src/shell-priv.h b/src/shell-priv.h
+index e36df8e..1c5c55a 100644
+--- a/src/shell-priv.h
++++ b/src/shell-priv.h
+@@ -92,6 +92,7 @@ PhoshRotationManager   *phosh_shell_get_rotation_manager   (PhoshShell *self);
+ PhoshTorchManager      *phosh_shell_get_torch_manager      (PhoshShell *self);
+ GAppInfo               *phosh_shell_get_camera_app         (PhoshShell *self);
+ void                    phosh_shell_open_camera            (PhoshShell *self);
++void                    phosh_shell_unfold_top_panel       (PhoshShell *self);
+ void                    phosh_shell_hide_osd               (PhoshShell *self);
+ PhoshVpnManager        *phosh_shell_get_vpn_manager        (PhoshShell *self);
+ PhoshEmergencyCallsManager *phosh_shell_get_emergency_calls_manager (PhoshShell *self);
+diff --git a/src/shell.c b/src/shell.c
+index 2f7376b..8863112 100644
+--- a/src/shell.c
++++ b/src/shell.c
+@@ -255,6 +255,17 @@ on_top_panel_activated (PhoshShell    *self,
+ }
+ 
+ 
++/* Pulled down on the home screen */
++void
++phosh_shell_unfold_top_panel (PhoshShell *self)
++{
++  PhoshShellPrivate *priv = phosh_shell_get_instance_private (self);
++
++  if (priv->top_panel && !priv->locked)
++    phosh_top_panel_unfold (PHOSH_TOP_PANEL (priv->top_panel));
++}
++
++
+ static void
+ update_top_level_layer (PhoshShell *self)
+ {
+diff --git a/tests/stubs/phosh.c b/tests/stubs/phosh.c
+index a248de3..a449b35 100644
+--- a/tests/stubs/phosh.c
++++ b/tests/stubs/phosh.c
+@@ -183,3 +183,9 @@ void
+ phosh_shell_show_notification (PhoshShell *self, PhoshShellNotification *noti, int timeout)
+ {
+ }
++
++
++void
++phosh_shell_unfold_top_panel (PhoshShell *self)
++{
++}

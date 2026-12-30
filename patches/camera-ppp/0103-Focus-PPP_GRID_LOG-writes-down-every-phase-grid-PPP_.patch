@@ -1,0 +1,102 @@
+From 74b9b845bff9cc059e8c8bcfcbd0e2a9374e800a Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Wed, 30 Dec 2026 00:34:29 +0000
+Subject: [PATCH 103/104] Focus: PPP_GRID_LOG writes down every phase grid,
+ PPP_KNOWN leaves the look around out where the grids know the middle
+
+Both are off without the variables: for working out afterwards what an automatic focus should have done.
+---
+ src/camera-private.h |  3 ++-
+ src/camera.c         | 10 +++++++---
+ src/phase.c          |  9 +++++++++
+ 3 files changed, 18 insertions(+), 4 deletions(-)
+
+diff --git a/src/camera-private.h b/src/camera-private.h
+index 730fd36..216eda6 100644
+--- a/src/camera-private.h
++++ b/src/camera-private.h
+@@ -90,7 +90,7 @@ struct _PppCamera {
+ 	float mean, level;                            /* brightness of the newest frame, and its slow average */ float rg, bg, white, rest;                    /* light estimate, 97th percentile for display; at 60 a second half of its way is for the picture between */ int below, moved; /* films: for how long white has had to come down faster than it may, metered pictures, each four times if the camera was moving; and for how many it had been moving before that */
+ 	struct { gboolean on; float map[2][48 * 64], lift[161]; } shade; float shadows; /* the light in the shadows, as the photo will have it (engine's lift_map), under vlock; the wish for more or less of it, stops */
+ 	float roix, roiy; gboolean tapped; gint64 tap_until; gboolean locked; gint64 lock_at; /* focus and exposure stay as they are, from then on */ float seen[6]; /* the mapping of the picture on the screen, under vlock */ float faced; /* a face is followed: its width, 0-1 of the picture; roix and roiy are its middle. 0: none. A tapped thing goes before it */ float fspeed; /* photos: how fast it goes across the picture, sensor px per ms */ float fcap; /* and the longest exposure that allows, us */ struct Faces *faces; Track prey; int aim; /* films: the chosen thing, and what is to be done about it with the next picture: 1 take it up, 2 learn how it looks in focus */
+-	int which, stuck; gboolean told; /* its place once more, with the first pictures */ /* orders the lens did not take */ gint64 phased; /* the last use of a phase grid */ float goal, gvar; /* where the lens should be by all grids so far, and how sure: steps, steps squared; 0: not known */ Aim spot; gboolean middle; int proved, pfrom; /* 1, -1: they lie */ float ptest, psharp; /* the grids say the same from two places of the lens; the first of them and what it said */ int ffore; gint64 fsent; /* the last order: from where, and when */ float cgain; int vain; /* searches by sharpness that found nothing */ PppFocus fstate; int fpos, fwait, fiter, foff; gboolean thing; float tx, ty, tplace, tsharp; /* its sharpness as the lens left for it, -1: not asked any more, and from where; when it was found not to be there, and what the view was */ float tbefore, tsum; int thome, tpics; PppFocus twas; guint32 tcells; /* the parts of the middle it is in, 0: about tx, ty */ gint64 denied; float nox, noy; Look look; int tseen; /* something near about the middle that the lens keeps to, camera.c near_thing() */ int fine, fine0, fbest, fturn, fpics, bias; gboolean fdone; float fsum, ftop, fsaid; int fheld; /* what the grids say at the place found, by so many of them */ double fzoom; /* fine(): the last steps by sharpness, and what they gave */ int lsaid; /* the place of the lens last told */ int srest; gint64 fstart; int ffrom, fmoves; PppFocus flast; float slope, plast; int poslast; int sweep; float swept[15], dull[15] /* without the lamps */; gint64 tap_from; float told_at[15], told_off[15] /* the grids at the places of a tap */, ftrack; int here; /* look_here() */ int climb, cdir, cbpos, clow; float cref, cbest, cside, cprev; gint64 cswept; float pd, pdconf;
++	int which, stuck; gboolean told; /* its place once more, with the first pictures */ /* orders the lens did not take */ gint64 phased; /* the last use of a phase grid */ float goal, gvar; /* where the lens should be by all grids so far, and how sure: steps, steps squared; 0: not known */ Aim spot; gboolean middle; int proved, pfrom; /* 1, -1: they lie */ float ptest, psharp; /* the grids say the same from two places of the lens; the first of them and what it said */ int ffore; gint64 fsent; /* the last order: from where, and when */ float cgain; int vain; /* searches by sharpness that found nothing */ PppFocus fstate; int fpos, fwait, fiter, foff; gboolean thing; float tx, ty, tplace, tsharp; /* its sharpness as the lens left for it, -1: not asked any more, and from where; when it was found not to be there, and what the view was */ float tbefore, tsum; int thome, tpics; PppFocus twas; guint32 tcells; /* the parts of the middle it is in, 0: about tx, ty */ gint64 denied; float nox, noy; Look look; int tseen; /* something near about the middle that the lens keeps to, camera.c near_thing() */ int fine, fine0, fbest, fturn, fpics, bias; gboolean fdone; float fsum, ftop, fsaid; int fheld; /* what the grids say at the place found, by so many of them */ double fzoom; /* fine(): the last steps by sharpness, and what they gave */ int lsaid; /* the place of the lens last told */ int srest; gint64 fstart; int ffrom, fmoves; PppFocus flast; float slope, plast; int poslast; int sweep; float swept[15], dull[15] /* without the lamps */; gint64 tap_from; float clear; /* how often of late the grids knew the middle well */ float told_at[15], told_off[15] /* the grids at the places of a tap */, ftrack; int here; /* look_here() */ int climb, cdir, cbpos, clow; float cref, cbest, cside, cprev; gint64 cswept; float pd, pdconf;
+ 	Shot *want;                                   /* tripod burst being collected */ int wskip; float saved_us, saved_gain;
+ 	float due_us, due_gain; /* an exposure that waits for ppp_isp_follow */ float jump; gint64 jump_at; gboolean jumped; /* the last change of the exposure: how much, when it was sent, seen in a picture already */ int vb; int full, darker; /* films: pictures a second as chosen (film->fps is half of it in the dark), and for how long the light has asked for the other */ float rowstep; /* how far the picture went down since the last, sensor px */ float part[TILES], partus, partgain; int busy; /* films: brightness of the parts of the last picture and at what exposure; how many changed on their own, something goes about there */ int hz; gboolean pulsing; /* the mains' pulses that exposures are made of, 120 or (0 too) 100 a second; bright lamps were seen to pulse */ struct { float p[800], us; int n, seen, vb; gint64 t; double re[2], im[2], den[2], pow[2], top[2]; } lamp; /* see lamps() */
+ 	float hue[TILES][3], hue0[TILES][2], white0[2]; int whiten; /* colours of the parts of the picture, now and when the light was judged last, and what it was judged to be; judgements still to follow */
+@@ -133,6 +133,7 @@ void ppp_dng_merged(guint16 *q[3], int ref, void *dng); int ppp_dng_again(guint1
+ #define ALL_BY_HAND(c) ((c)->man.us > 0 && (c)->man.gain > 0)
+ #define HAND_WHITE .6f          /* and this much of full scale is shown white then: where the meter would put it, about */
+ /* phase.c */ void ppp_phase_start(PppCamera *c, int fd); void ppp_phase_free(PppCamera *c); gboolean ppp_phase_at(PppCamera *c, float x, float y, float near, gboolean wide, float expect, float *shift, float *off); gboolean ppp_phase_near(const PppCamera *c, float lens, float *x, float *y, float *place, float *off); void ppp_phase_drain(PppCamera *c); gint64 ppp_phase_time(const PppCamera *c, guint *seq); void ppp_phase_drop(PppCamera *c); gboolean ppp_phase_parse(const guint8 *d, int *phase, int *sure);
++float ppp_phase_peek(const PppCamera *c, float x, float y, float near); void ppp_phase_log(const PppCamera *c, float sharp, const float *g, int w, int h, int pitch);
+ /* faces.c */ void ppp_subject(PppCamera *c, float x, float y, float w, float h); void ppp_faces_look(PppCamera *c, Buf *b, gint64 t); void ppp_faces_free(PppCamera *c); void ppp_faces_fake(PppCamera *c, Buf *b);
+ /* isp.c */ gboolean ppp_isp_ten(const PppCamera *c); gboolean ppp_isp_small(const PppCamera *c); guint ppp_isp_two(const PppCamera *c); gboolean ppp_isp_has(const PppCamera *c, int i); gboolean ppp_film_hdr(const Film *f); gboolean ppp_isp_can_two(void); gboolean ppp_ipe_ten(int h); gboolean ppp_ipe_two(gboolean ten); void ppp_hlg(const float o[3], float L, float e[3]); gboolean ppp_isp_light(PppCamera *c, gint64 ts, float cells[48 * 64][3]); void ppp_isp_out(const PppEngine *e, int *w, int *h); void ppp_isp_start(PppCamera *c, int fd, int half); void ppp_isp_free(PppCamera *c); void ppp_isp_follow(PppCamera *c, const View *v); gboolean ppp_isp_draw(PppCamera *c, const View *v, float z, double ev, int w, int h, int part); void ppp_isp_release_gl(PppCamera *c); int ppp_isp_buffer(PppCamera *c, gint64 ts, int *fd, float *bright); void ppp_isp_size(const PppCamera *c, int *w, int *h, int *stride);
+ /* second.c */ gboolean ppp_stream(PppCamera *c, GError **error); gboolean ppp_queue(PppCamera *c, int i); const Model *ppp_second_model(void); SecondCam *ppp_second_new(PppCamera *c); void ppp_second_free(SecondCam *s); gboolean ppp_second_ready(SecondCam *s); guint8 *ppp_second_take(SecondCam *s, gint64 t, int *lens);
+diff --git a/src/camera.c b/src/camera.c
+index d3e6099..d1942af 100644
+--- a/src/camera.c
++++ b/src/camera.c
+@@ -655,10 +655,12 @@ static void thing_found(PppCamera *c, int home, float before) { c->thing = TRUE;
+ /* In poor light the grids do not see a doll before a house as long as the lens is at the house: she is a blur then, and says nothing. So the lens,
+  * once at rest, looks a few steps nearer, one time for a scene, and the sharpness of each part of the middle over those places names where that part
+  * is sharp (seek.c). Half a second; a photo waits for it as for the last steps of the focus. */
++static float known = -1;
++#define KNOWN(c) (!(c)->tapped && (c)->faced <= 0 && (c)->clear > (known >= 0 ? known : (known = g_getenv("PPP_KNOWN") ? atof(g_getenv("PPP_KNOWN")) : 9 /* off: a small thing before a house is lost with .6, 1 of 24 by day where it was 24 */)))
+ static gboolean may_look(const PppCamera *c)
+ {
+ 	const Look *l = &c->look;
+-	if (c->film /* it would show the look; and by night the noise of a film's small picture named things that were not there */ || !c->phase || c->tapped || c->faced > 0 || c->thing || c->locked || c->want || c->fine || c->climb || c->sweep || c->settle || c->gain < 10 || c->srest < 6 || c->speed > .3f || c->zoom != c->zgoal || near_denied(c)) return FALSE;
++	if (c->film /* it would show the look; and by night the noise of a film's small picture named things that were not there */ || !c->phase || KNOWN(c) || c->tapped || c->faced > 0 || c->thing || c->locked || c->want || c->fine || c->climb || c->sweep || c->settle || c->gain < 10 || c->srest < 6 || c->speed > .3f || c->zoom != c->zgoal || near_denied(c)) return FALSE;
+ 	return !l->at || (c->last - l->at > 3 * G_USEC_PER_SEC && (!l->done || hypotf(c->px - l->px, c->py - l->py) > .2f * c->w / c->zoom));
+ }
+ static void look_near(PppCamera *c, const Buf *b)
+@@ -683,7 +685,8 @@ static void look_near(PppCamera *c, const Buf *b)
+ }
+ static gboolean near_thing(PppCamera *c, const Buf *b, float was, float *s, float *off)
+ {
+-	if (c->tapped || (c->film && !g_getenv("PPP_NEAR")) /* ponytail: in films the lens walked between the thing and what is behind it, 0 of 5 held; on again when that is found */) { c->thing = FALSE; c->tseen = 0; return FALSE; }
++	/* where the grids know the middle well the lens follows them alone, as in films. What is beside the middle was taken for something near: before a screen full of letters, sharp at 230, the lens was sent to 334 and 351 */
++	if (c->tapped || KNOWN(c) || (c->film && !g_getenv("PPP_NEAR")) /* ponytail: in films the lens walked between the thing and what is behind it, 0 of 5 held; on again when that is found */) { c->thing = FALSE; c->tseen = 0; return FALSE; }
+ 	float x = c->roix, y = c->roiy, at = 0, sd = 0; const gboolean hit = ppp_phase_near(c, was, &x, &y, &at, &sd) && (c->thing || !near_denied(c));
+ 	/* A grid on its rim holds the house behind it too, and led the lens there from the doll, a little at a time. By night, while it is as sharp as it was, the lens rests */
+ 	if (c->thing && (c->gain >= 10 || c->tbefore >= 0) && fabsf(c->fpos - c->tplace) < 24 && thing_sharp(c, b)) { ppp_phase_drop(c); *s = 0; *off = 999; return TRUE; }
+@@ -739,7 +742,7 @@ static void follow_phase(PppCamera *c, const Buf *b)
+ 	if (fabsf(d) <= least && !c->proved && seek && off < 3) c->proved = 1; /* many cells agree: false ones were never better than 5 */
+ 	if (fabsf(d) <= least && !c->proved && seek && abs(c->fpos - c->pfrom) < 18) { ppp_lens(c, c->fpos + (c->fpos > 160 ? -24 : 24)); return; }
+ 	if (fabsf(d) <= least && c->thing && !c->fdone && c->fheld < 10) { /* from here it is seen better than from the wall: asked anew */ if (seek) c->fstate = PPP_FOCUS_LOCKED; if (!c->fheld++) { aim_drop(&c->spot); aim_see(&c->spot, c->last / 1e6, c->fpos, 15); } return; }
+-	if (fabsf(d) <= least) { if (seek) c->fstate = PPP_FOCUS_LOCKED; if (c->film && c->thing && !c->fdone && !aim_moves(&c->spot)) { c->fdone = TRUE; c->fheld = 0; c->fzoom = c->zgoal; } if (!c->film && !c->settle && !aim_moves(&c->spot) && sd < 12 && c->zoom == c->zgoal && !c->tapped /* the pass over all places was better */ && (c->fdone ? c->fzoom != c->zgoal : c->thing || c->zgoal > 1)) { c->fine = 1; c->fine0 = c->fpos; c->fpics = 1; c->fsum = 0; } if (sd < 10 && !c->settle) { const float v = contrast(c, b); c->cref = c->cref > 0 ? c->cref + .1f * (v - c->cref) : v; c->cgain = c->gain; } return; }
++	if (fabsf(d) <= least) { if (seek) c->fstate = PPP_FOCUS_LOCKED; if (c->film && c->thing && !c->fdone && !aim_moves(&c->spot)) { c->fdone = TRUE; c->fheld = 0; c->fzoom = c->zgoal; } if (!c->film && !c->settle && !aim_moves(&c->spot) && sd < 12 && c->zoom == c->zgoal && !KNOWN(c) && !c->tapped /* the pass over all places was better */ && (c->fdone ? c->fzoom != c->zgoal : c->thing || c->zgoal > 1)) { c->fine = 1; c->fine0 = c->fpos; c->fpics = 1; c->fsum = 0; } if (sd < 10 && !c->settle) { const float v = contrast(c, b); c->cref = c->cref > 0 ? c->cref + .1f * (v - c->cref) : v; c->cgain = c->gain; } return; }
+ 	c->cref = 0; if (seek && ++c->fiter > 12) { c->fstate = PPP_FOCUS_LOCKED; return; }
+ 	ppp_lens(c, lrintf(to));
+ }
+@@ -832,6 +835,7 @@ static void focus(PppCamera *c, const Buf *b)
+ {
+ 	ppp_phase_drain(c); /* the grid of this very picture comes half a millisecond after it */
+ 	guint gseq; const gint64 grid = ppp_phase_time(c, &gseq); if (grid && grid < c->last - 5000) ppp_phase_drop(c); /* another picture's: the spot and the lens were elsewhere */ c->pd = c->pdconf = 0;
++	if (!c->film && ppp_phase_time(c, NULL)) { c->clear += .15f * ((ppp_phase_peek(c, .5f, .5f, spot_size(c)) < 15) - c->clear); if (g_getenv("PPP_GRID_LOG")) { contrast(c, b); float n; const float x = c->tx, y = c->ty; c->tx = c->roix; c->ty = c->roiy; const float v = spot_reads(c, b, TRUE, &n) - n; c->tx = x; c->ty = y; ppp_phase_log(c, v, blk.g[0], blk.w, blk.h, BLK_X); } }
+ 	if (!c->told) { c->told = TRUE; ppp_lens_again(c); } if (c->seq < 5) ppp_phase_drop(c); /* the lens is on its way until then */
+ 	int was = c->fpos; if (c->fstate == PPP_FOCUS_SEEKING && c->flast != PPP_FOCUS_SEEKING) { if (!c->fstart) c->fstart = g_get_monotonic_time(); c->ffrom = c->fpos; c->fmoves = 0; }
+ 	c->flast = c->fstate; focus_step(c, b); if (c->fpos != was) { if (c->flast != PPP_FOCUS_SEEKING) { c->ffrom = was; c->fmoves = 0; if (!c->fstart) c->fstart = g_get_monotonic_time(); } c->fmoves++; }
+diff --git a/src/phase.c b/src/phase.c
+index 36a3676..1b7b950 100644
+--- a/src/phase.c
++++ b/src/phase.c
+@@ -118,6 +118,15 @@ gboolean ppp_phase_near(const PppCamera *c, float lens, float *x, float *y, floa
+ 	if (nearest(c->phase, lens, reach, c->thing, x, y, place, off)) return TRUE; if (!c->thing || fabsf(c->tx - u) * CX > reach[0] + .5f || fabsf(c->ty - v) * CY > reach[1] + .5f) return FALSE;
+ 	*x = c->tx; *y = c->ty; *place = c->tplace; return still(c->phase, *x, *y, place, off);
+ }
++/* what the grid that waits says of a place, without using it up; 999: nothing */
++float ppp_phase_peek(const PppCamera *c, float x, float y, float near) { float s, off = 999; if (c->phase && c->phase->fresh) around(c->phase, LEAST_SURE, x, y, near, ZERO, &s, &off); return off; }
++/* PPP_GRID_LOG=FILE: for working out what an automatic focus should have done: number, lens, its order, state, thing, tapped, the reading of the middle, the 192 cells; with every second one the blocks it was read from. 200 MB at most */
++void ppp_phase_log(const PppCamera *c, float sharp, const float *g, int w, int h, int pitch)
++{
++	static FILE *f; static gboolean asked; if (!asked) { const char *n = g_getenv("PPP_GRID_LOG"); asked = TRUE; if (n) f = fopen(n, "a"); } if (!f || !c->phase || !c->phase->fresh) return;
++	if (ftell(f) > 200 << 20) return; if (c->seq & 1) w = h = 0; const float o[15] = { 20261228, c->seq, g_get_real_time() / 1000 % 86400000 / 1e3f, c->fpos, c->fstate, c->thing, c->tapped, sharp, c->tplace, c->clear, c->us, c->gain, w, h, c->zoom }; fwrite(o, sizeof o, 1, f); fwrite(c->phase->phase, sizeof c->phase->phase, 1, f); fwrite(c->phase->sure, sizeof c->phase->sure, 1, f);
++	guint16 r[256]; for (int y = 0; y < h; y++) { for (int x = 0; x < w; x++) r[x] = CLAMP(g[y * pitch + x], 0, 65535); fwrite(r, 2, w, f); }
++}
+ /* A grid is good for one answer: asked again before the next one came, there is none. The lens used to be moved once more for the same
+  * error, up to the end of its way. wide: with nothing to go by at the spot, the rest of the picture is asked. */
+ gboolean ppp_phase_at(PppCamera *c, float x, float y, float near, gboolean wide, float expect, float *shift, float *off)
+-- 
+2.54.0
+

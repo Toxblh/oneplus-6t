@@ -29,7 +29,7 @@
 
 Name: phosh
 Version: %ver_major.0
-Release: alt1.op6t13%beta
+Release: alt1.op6t16%beta
 
 Summary: A pure Wayland shell for mobile devices
 License: GPL-3.0-or-later
@@ -74,6 +74,8 @@ Patch18: %name-0.59-power-button-gestures.patch
 Patch19: %name-0.59-camera-over-lockscreen.patch
 Patch20: %name-0.59-passcode-after-boot.patch
 Patch21: %name-0.59-stale-keyring-prompt.patch
+Patch22: %name-0.59-brightness-that-learns.patch
+Patch23: %name-0.59-app-grid-pull-down.patch
 
 %define gmobile_ver 0.1.0
 %define feedback_ver 0.7.0
@@ -227,6 +229,8 @@ mv libcall-ui-%callui_ver subprojects/libcall-ui
 %patch19 -p1 -b .lockcam
 %patch20 -p1 -b .passcode
 %patch21 -p1 -b .keyring
+%patch22 -p1 -b .learns
+%patch23 -p1 -b .pulldown
 sed -i 's|\(User=\)1000|\1%dev_uid|' data/%name.service
 # full path to capsh
 sed -i 's|\(capsh\)|/sbin/\1|' data/%name.service
@@ -379,6 +383,11 @@ xvfb-run %__meson_test
 }
 
 %changelog
+* Wed Dec 30 2026 OnePlus 6T local build <root@localhost> 0.59.0-alt1.op6t16
+- auto brightness: the panel's own curve, learns from the slider, changes of light count once they last
+- the always-on clock sets its brightness by itself meanwhile
+- home screen: pulled down from the top of the list it opens the quick settings
+
 * Sat Dec 26 2026 OnePlus 6T local build <root@localhost> 0.59.0-alt1.op6t13
 - the prompt of the login keyring goes away once the passcode has opened the keyring
 

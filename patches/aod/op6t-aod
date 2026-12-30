@@ -14,7 +14,7 @@ Proximity is not watched all the time: one reading before the clock shows, one a
 for a finger or a double tap, as pocketd does. Pocketd leaves the screen alone while NAME is owned.
 
 Raw Wayland client on the connection class of fp-spot, proximity from pocketd. Knobs (environment of the unit):
-  AOD_NITS=2             brightness of the clock in the dark, 1..50; five times that in the sun
+  AOD_NITS=2             brightness of the clock in the dark, 1..50; more with more light around, up to 60 times that
   AOD_OFF=23:00-07:00    hours without it, empty = never off
   AOD_WARM=20:00-23:00   hours of a warm white, as a night light
   AOD_RED=23:00-07:00    hours of red, which spares eyes used to the dark
@@ -63,7 +63,9 @@ W, H = 1080, 2340                       # panel, physical pixels
 CW, CH = 860, 620                       # the clock's picture
 FX, FY = map(int, os.environ.get("FP_SPOT", "531 2053 100").split()[:2])  # the sensor, as in fp-spot
 FS, FMOVE = 84, 28                      # its mark, and how far that wanders: stays within the sensor's 200 x 200
-FINGER = 0.6                            # pixel value of the mark against the clock: about 1/3 of the light
+FINGER = 1                              # pixel value of the mark against the clock
+PIXEL = 0.85                            # pixel value of the clock: the backlight does the rest
+MOST = 150                              # nits, for the sun
 TW, TH = 760, 100                       # how the charging goes, two lines under the sensor
 BACKLIGHT = "/sys/class/backlight/ae94000.dsi.0/"
 LP_ATTR = BACKLIGHT + "device/aod"      # ../display/kernel/0066
@@ -95,9 +97,14 @@ def grey(nits, level, lp=0):
     return min(1, (nits / (lp or FULL_NITS * max(level, 1) / 1023)) ** (1 / GAMMA))
 
 
-def glow(level, times=1):
-    """Pixel value of the clock: the lighter the room, and so the backlight, the more nits."""
-    return grey(NITS * times * (1 + 4 * level / 1023), level, PANEL_LP)
+def wanted_nits(lux):
+    """Brightness of the clock in this light: 2 in the dark, 4 in the evening, 10 in a lit room, 30 at a window."""
+    return min(max(MOST, NITS), NITS * math.sqrt(1 + max(lux, 0) / 4))
+
+
+def level_for(nits):
+    """The backlight at which PIXEL gives these nits."""
+    return min(1023, max(1, round(1023 * nits / FULL_NITS / PIXEL ** GAMMA)))
 
 
 def ink(v, now=None):
@@ -215,8 +222,8 @@ def app_name(entry, name):
         return name if name and name != "notify-send" else "Уведомление"
 
 
-def picture(level, icons, now, lines=(), times=1):
-    """The clock, centred in CW x CH, as premultiplied ARGB8888."""
+def picture(v, icons, now, lines=()):
+    """The clock in pixel value v, centred in CW x CH, as premultiplied ARGB8888."""
     img = cairo.ImageSurface(cairo.FORMAT_ARGB32, CW, CH)
     cr = cairo.Context(img)
     y = 0
@@ -243,29 +250,29 @@ def picture(level, icons, now, lines=(), times=1):
         for j in range(pb.get_height()):
             for i in range(pb.get_width()):
                 o = j * rs + i * n
-                v = px[o + a] if pb.get_has_alpha() else 255
+                a8 = px[o + a] if pb.get_has_alpha() else 255
                 # a coloured icon by its light, or it would be a blot
-                d[j * ms + i] = v if "-symbolic" in path else v * (3 * px[o] + 6 * px[o + 1] + px[o + 2]) // 2550
+                d[j * ms + i] = a8 if "-symbolic" in path else a8 * (3 * px[o] + 6 * px[o + 1] + px[o + 2]) // 2550
         m.mark_dirty()
         cr.mask_surface(m, x, y + 10)
         x += 72
     # black shapes so far: paint them in the grey that gives the wanted brightness
     cr.set_operator(cairo.OPERATOR_IN)
-    cr.set_source_rgb(*ink(glow(level, times)))
+    cr.set_source_rgb(*ink(v))
     cr.paint()
     img.flush()
     return img
 
 
-def finger_picture(level):
-    """A small fingerprint in thin dashed lines, FS x FS, much darker than the clock; the manner of Android's."""
+def finger_picture(v):
+    """A small fingerprint in thin dashed lines, FS x FS, as bright as the clock; the manner of Android's."""
     img = cairo.ImageSurface(cairo.FORMAT_ARGB32, FS, FS)
     cr = cairo.Context(img)
     cr.translate(FS / 2, FS / 2)
-    cr.set_source_rgb(*ink(glow(level) * FINGER))
+    cr.set_source_rgb(*ink(v * FINGER))
     cr.scale(2.25, 2.4)
     cr.translate(0, 2.8)
-    cr.set_line_width(1)
+    cr.set_line_width(1.5)
     cr.set_line_cap(cairo.LINE_CAP_ROUND)
     cr.set_dash([2.6, 2.1])                                # the round ends add 1 to each dash
     # a start, then curves of three points: a ridge on top as on a Pixel, a whorl as on a Galaxy
@@ -293,11 +300,11 @@ def charge_lines(facts, on_charger, percent):
     return [f"Заряжено: {percent}"] if on_charger else []
 
 
-def text_picture(level, lines):
+def text_picture(v, lines):
     """The lines, centred in TW x TH, a bit darker than the clock."""
     img = cairo.ImageSurface(cairo.FORMAT_ARGB32, TW, TH)
     cr = cairo.Context(img)
-    cr.set_source_rgb(*ink(glow(level) * 0.8))
+    cr.set_source_rgb(*ink(v * 0.8))
     y = 0
     for text in lines:
         layout = PangoCairo.create_layout(cr)
@@ -416,6 +423,9 @@ class Aod:
         self.weather, self.weather_at, self.weather_try = "", 0, 0
         self.face_down = False
         self.awake = None               # cookie of the session manager: no sleep by itself
+        self.lux, self.nits = 0, NITS   # the light around, and the clock's brightness for it
+        self.before = self.ours = None  # the backlight as phosh had it, and as the clock needs it
+        self.eye, self.redraw = None, 0
         self.holding = None             # the panel stays lit in sleep; None = not said yet
         # the wall clock: unlike the timers of GLib it counts the time asleep
         self.minute = os.timerfd_create(time.CLOCK_REALTIME, flags=os.TFD_NONBLOCK | os.TFD_CLOEXEC)
@@ -501,23 +511,23 @@ class Aod:
     def draw(self):
         if not self.surf or not self.ready:
             return
-        try:
-            with open(BACKLIGHT + "brightness") as f:
-                level = int(f.read())
-        except OSError:
-            level = 1023
         note, until = self.flash
         now = datetime.datetime.now()
-        if time.time() < until:
-            clock = picture(level, [note[0]], now, [note[1]], FLASH_GLOW)
+        self.nits = wanted_nits(self.lux)
+        times = FLASH_GLOW if time.time() < until else 1
+        level = self.backlight(level_for(self.nits * times))
+        value = grey(self.nits * times, level, PANEL_LP)
+        rest = value * times ** (-1 / GAMMA)              # only the clock flashes
+        if times > 1:
+            clock = picture(value, [note[0]], now, [note[1]])
         else:
-            clock = picture(level, self.icons(), now, self.lines())
+            clock = picture(value, self.icons(), now, self.lines())
         # somewhere else every minute, so that nothing burns in, but not within the minute
         rnd = random.Random(int(time.time() // 60))
         look = ((clock, rnd.randint(0, W - CW), rnd.randint(300, 1250)),
-                (finger_picture(level), FX - FS // 2 + rnd.randint(-FMOVE, FMOVE),
+                (finger_picture(rest), FX - FS // 2 + rnd.randint(-FMOVE, FMOVE),
                  FY - FS // 2 + rnd.randint(-FMOVE, FMOVE)),
-                (text_picture(level, self.charging()), (W - TW) // 2 + rnd.randint(-60, 60),
+                (text_picture(rest, self.charging()), (W - TW) // 2 + rnd.randint(-60, 60),
                  rnd.randint(2150, 2215)))
         old, self.bufs = getattr(self, "bufs", []), []
         for (surf, sub, _, size), (img, x, y) in zip(self.parts, look):
@@ -530,6 +540,100 @@ class Aod:
         self.wl.send(self.surf, 6)
         for buf in old:
             self.wl.send(buf, 0)
+
+    # Light
+
+    def level(self):
+        try:
+            with open(BACKLIGHT + "brightness") as f:
+                return int(f.read())
+        except OSError:
+            return 1023
+
+    def backlight(self, level):
+        """Set it for the clock, and remember what phosh had. Returns the level there is."""
+        now = self.level()
+        if PANEL_LP:
+            return now
+        if now != self.ours and (now < 1023 or self.before is None):  # full: a finger being read
+            self.before = now
+        if now == level:
+            self.ours = level
+            return now
+        return level if self.set_level(level) else now
+
+    def set_level(self, level):
+        try:
+            with open(BACKLIGHT + "brightness", "w") as f:
+                f.write(str(level))
+        except OSError as e:
+            log("backlight:", e)
+            return False
+        self.ours = level
+        return True
+
+    def give_back(self, *delays):
+        """Phosh's level again. fp-spot, when done with a finger, brings back the clock's: hence more than one look."""
+        if self.surf or self.before is None:
+            return False
+        if self.level() == self.ours:
+            ours = self.ours
+            self.set_level(self.before)
+            self.ours = ours
+        if delays:
+            GLib.timeout_add(delays[0], self.give_back, *delays[1:])
+        else:
+            self.before = self.ours = None
+        return False
+
+    def look(self):
+        """Ask the sensor for the light: once, or for as long as the phone is kept awake."""
+        if self.eye:
+            return self.awake is None and self.shut_eye()  # left over from the charger
+        try:
+            import see                                    # pocketd knows where it is
+            sock = see.See()
+            uid = sock.lookup(["ambient_light"])["ambient_light"][0]
+            sock.request(uid, 514)
+        except (OSError, ImportError, LookupError, ValueError) as e:
+            return log("light:", e)
+
+        def ready(*_):
+            try:
+                for u, mid, _, p in sock.recv(0.01) or []:
+                    if u == uid and mid == 1025:
+                        self.seen(see.floats(see.parse(p))[0])
+                        if self.awake is None:
+                            self.shut_eye()
+            except (OSError, LookupError, ValueError) as e:
+                log("light:", e)
+                self.shut_eye()
+            return True
+        self.eye = (sock, GLib.io_add_watch(sock.fileno(), GLib.PRIORITY_DEFAULT, GLib.IO_IN | GLib.IO_ERR | GLib.IO_HUP, ready))
+        GLib.timeout_add(1000, lambda eye=self.eye: self.eye is eye and self.awake is None and self.shut_eye() and False)
+
+    def shut_eye(self):
+        if self.eye:
+            sock, watch = self.eye
+            self.eye = None
+            GLib.source_remove(watch)
+            sock.s.close()                                # also ends the request
+
+    def seen(self, lux):
+        self.lux = lux
+        if not self.on or not self.surf or self.redraw or not self.far_off():
+            return
+        # at once for the first look at the light, later not for a hand that passes by
+        self.redraw = GLib.timeout_add(1500 if self.awake is not None else 1, self.adapt)
+
+    def far_off(self):
+        return abs(math.log2(wanted_nits(self.lux) / self.nits)) > 0.3
+
+    def adapt(self):
+        self.redraw = 0
+        if self.on and self.surf and self.far_off():
+            self.draw()
+        return False
 
     def lines(self):
         """What AOD_SHOW asks for, as far as there is something to say."""
@@ -634,6 +738,8 @@ class Aod:
                         (self.lsurf, 7), (self.view, 0), (self.surf, 0)):
             self.wl.send(obj, op)
         self.surf, self.ready = None, False
+        self.shut_eye()
+        self.give_back(400, 1200, 1500)
 
     # What to show
 
@@ -697,6 +803,7 @@ class Aod:
         if self.on:
             self.ask_weather()
             self.draw()
+            self.look()
         if self.near is None:
             self.update()
         else:
@@ -794,6 +901,7 @@ class Aod:
                 self.ask_weather()
                 self.draw()
                 self.panel_lp(True)
+                self.look()
             else:
                 self.wake("screen turned on")
         elif not ours:
@@ -915,6 +1023,8 @@ class Aod:
         if self.wanted:
             self.panel_lp(False)
             self.blank_now()
+        self.surf = None
+        self.give_back()
         sys.exit(0)
 
     def on_sleep(self, start):
@@ -1031,7 +1141,11 @@ def selftest():
     assert night("01:00-02:00", t(1, 30)) and not night("01:00-02:00", t(3)) and not night("", t(3))
     assert grey(10, 1) == 1 and 0 < grey(5, 1023) < grey(5, 300) < grey(50, 300) < 1
     assert grey(10, 1023, 10) == 1 and grey(5, 1023, 10) == grey(5, 5, 10) < 1
-    assert grey(2, 10) < glow(1023) * 9 and glow(10) < 1, "dimmer than full in the dark"
+    assert wanted_nits(0) == NITS and wanted_nits(5) < wanted_nits(100) < wanted_nits(5000) <= max(MOST, NITS)
+    assert wanted_nits(1e6) == max(MOST, NITS)
+    for lux in (0, 10, 300, 30000):                       # the picture is as bright as was asked for
+        n = wanted_nits(lux)
+        assert abs(grey(n, level_for(n)) - PIXEL) < .05 and grey(n, level_for(n)) < 1, "the backlight does it"
     assert ink(.5, t(12)) == (.5, .5, .5) and ink(.5, t(3))[1:] == (0, 0) and ink(.5, t(21))[0] > ink(.5, t(21))[2] > 0
     assert charge_lines(("USB PD", "6,7 Вт", 80, "45 мин"), True, "35 %") == ["45 мин до 80 %", "USB PD • 6,7 Вт"]
     assert charge_lines(None, True, "80 %") == ["Заряжено: 80 %"] and charge_lines(None, False, "80 %") == []
@@ -1070,6 +1184,8 @@ def selftest():
 
         def unmap(self): self.surf = self.ready = None
         def draw(self): pass
+        def look(self): pass
+        def give_back(self, *_): pass
         def ask_weather(self): pass
         def keep_awake(self, on): self.kept = on
         def hold(self, on): self.holding = on and self.can_hold
@@ -1133,6 +1249,19 @@ def selftest():
         a.on_minute(); assert a.on, "out of the pocket with notifications"
         a.wake("phosh"); n = len(shown); notify(8, 13); assert len(shown) == n, "phosh has the screen"
         a = Fake(near=True); a.on_power(False); assert a.out == [] and not a.owner, "turned off in a pocket"
+        # the backlight: phosh's comes back, also after fp-spot
+        class Lit(Fake):
+            give_back = Aod.give_back
+            def level(self): return self.lit
+            def set_level(self, v): self.lit = self.ours = v; return True
+        a = Lit(); a.lit = 300; a.surf = True
+        assert a.backlight(7) == 7 == a.lit and a.before == 300, "the clock's level"
+        a.lit = 1023; a.backlight(7); assert a.before == 300, "a finger is being read"
+        a.lit = 250; a.backlight(9); assert a.before == 250 and a.lit == 9, "phosh undid its dimming"
+        a.surf = None; a.give_back(1, 1); assert a.lit == 250
+        a.lit = 9; time.sleep(.01); GLib.MainContext.default().iteration(True); assert a.lit == 250, "fp-spot was late"
+        a.lit = 400; time.sleep(.01); GLib.MainContext.default().iteration(True)
+        assert a.lit == 400 and a.before is None, "the user's own"
     finally:
         Gio.bus_own_name_on_connection, Gio.bus_unown_name = own, unown
     print("selftest ok")
@@ -1144,14 +1273,14 @@ if __name__ == "__main__":
     if "--selftest" in sys.argv:
         selftest()
     elif "--png" in sys.argv:
-        img = picture(1023, [app_icon([i]) or BELL for i in ("sm.puri.Chatty", "org.gnome.Calls", "chromium", "luch", "none")],
+        img = picture(PIXEL, [app_icon([i]) or BELL for i in ("sm.puri.Chatty", "org.gnome.Calls", "chromium", "luch", "none")],
                       datetime.datetime.now(), ["−3°, снег  •  4\u202f512 шагов", "Будильник 07:30  •  Таймер до 14:35",
                                                 "Очень длинный исполнитель — И очень длинное название песни"])
         img.write_to_png(sys.argv[-1])
-        picture(1023, [app_icon(["org.telegram.desktop"]) or BELL], datetime.datetime.now(),
-                [app_name("org.telegram.desktop", "")], FLASH_GLOW).write_to_png(sys.argv[-1] + ".flash.png")
-        finger_picture(1023).write_to_png(sys.argv[-1] + ".finger.png")
-        text_picture(1023, charge_lines(("USB PD", "6,7 Вт", 80, "45 мин"), True, "")).write_to_png(sys.argv[-1] + ".text.png")
+        picture(PIXEL, [app_icon(["org.telegram.desktop"]) or BELL], datetime.datetime.now(),
+                [app_name("org.telegram.desktop", "")]).write_to_png(sys.argv[-1] + ".flash.png")
+        finger_picture(PIXEL).write_to_png(sys.argv[-1] + ".finger.png")
+        text_picture(PIXEL * .9, charge_lines(("USB PD", "6,7 Вт", 80, "45 мин"), True, "")).write_to_png(sys.argv[-1] + ".text.png")
     else:
         aod, loop = Aod(), GLib.MainLoop()
         GLibUnix.signal_add(GLib.PRIORITY_HIGH, signal.SIGTERM, loop.quit)

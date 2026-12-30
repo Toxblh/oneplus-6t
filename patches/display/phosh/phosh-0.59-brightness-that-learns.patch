@@ -1,0 +1,1278 @@
+diff --git a/data/mobi.phosh.shell.gschema.xml b/data/mobi.phosh.shell.gschema.xml
+index a68bd68..99d67bd 100644
+--- a/data/mobi.phosh.shell.gschema.xml
++++ b/data/mobi.phosh.shell.gschema.xml
+@@ -134,6 +134,14 @@
+         Fixed offset added to the calculated auto brightnes value.
+       </description>
+     </key>
++    <key name="auto-brightness-learned" type="ad">
++      <default>[]</default>
++      <summary>What auto brightness learned from the user</summary>
++      <description>
++        How far the brightness is off the built-in curve at each of its
++        points. Reset it to start over.
++      </description>
++    </key>
+     <key name="dc-dimming" type="b">
+       <default>false</default>
+       <summary>Dim the picture instead of the backlight at low brightness</summary>
+diff --git a/src/ambient.c b/src/ambient.c
+index b023333..13f092d 100644
+--- a/src/ambient.c
++++ b/src/ambient.c
+@@ -55,6 +55,7 @@ typedef struct _PhoshAmbient {
+   GObject       parent;
+ 
+   int           claimed;
++  gboolean      busy;           /* a claim or a release is on its way: one at a time */
+   PhoshSensorProxyManager *sensor_proxy_manager;
+   GCancellable *cancel;
+ 
+@@ -66,6 +67,7 @@ typedef struct _PhoshAmbient {
+   gboolean      auto_brightness;
+   double        light_level;
+   gboolean      blanked;
++  gboolean      paused;
+   gboolean      has_sensor;
+ 
+   guint         sample_id;
+@@ -285,6 +287,9 @@ update_auto_brightness_enabled (PhoshAmbient *self)
+ }
+ 
+ 
++static void phosh_ambient_claim_light (PhoshAmbient *self, gboolean claim);
++static void maybe_claim (PhoshAmbient *self);
++
+ static void
+ on_ambient_claimed (GObject *source_object, GAsyncResult *res, gpointer user_data)
+ {
+@@ -296,6 +301,7 @@ on_ambient_claimed (GObject *source_object, GAsyncResult *res, gpointer user_dat
+   g_return_if_fail (PHOSH_IS_SENSOR_PROXY_MANAGER (proxy));
+   g_return_if_fail (proxy == PHOSH_DBUS_SENSOR_PROXY (self->sensor_proxy_manager));
+ 
++  self->busy = FALSE;
+   success = phosh_dbus_sensor_proxy_call_claim_light_finish (proxy, res, &err);
+   if (!success) {
+     g_warning ("Failed to claim ambient sensor: %s", err->message);
+@@ -305,6 +311,12 @@ on_ambient_claimed (GObject *source_object, GAsyncResult *res, gpointer user_dat
+   g_debug ("Claimed ambient sensor");
+   self->claimed++;
+ 
++  /* The screen went off meanwhile */
++  if (self->blanked || self->paused) {
++    phosh_ambient_claim_light (self, FALSE);
++    return;
++  }
++
+   update_auto_brightness_enabled (self);
+   on_ambient_light_level_changed (self, NULL, self->sensor_proxy_manager);
+ }
+@@ -318,10 +330,10 @@ on_ambient_released (GObject *source_object, GAsyncResult *res, gpointer user_da
+   g_autoptr (GError) err = NULL;
+   gboolean success;
+ 
+-  g_return_if_fail (self->claimed > 0);
+   g_return_if_fail (PHOSH_IS_SENSOR_PROXY_MANAGER (proxy));
+   g_return_if_fail (proxy == PHOSH_DBUS_SENSOR_PROXY (self->sensor_proxy_manager));
+ 
++  self->busy = FALSE;
+   success = phosh_dbus_sensor_proxy_call_release_light_finish (proxy, res, &err);
+   if (success) {
+     g_debug ("Released ambient light sensor");
+@@ -331,9 +343,14 @@ on_ambient_released (GObject *source_object, GAsyncResult *res, gpointer user_da
+     g_warning ("Failed to release ambient sensor: %s", err->message);
+   }
+ 
+-  self->claimed--;
++  /* The sensor may have disappeared before the answer */
++  self->claimed = MAX (self->claimed - 1, 0);
+   update_auto_brightness_enabled (self);
+   stop_high_contrast_sampling (self);
++
++  /* The screen came on meanwhile */
++  if (success && !self->blanked && !self->paused)
++    maybe_claim (self);
+ }
+ 
+ 
+@@ -342,10 +359,11 @@ phosh_ambient_claim_light (PhoshAmbient *self, gboolean claim)
+ {
+   PhoshDBusSensorProxy *proxy = PHOSH_DBUS_SENSOR_PROXY (self->sensor_proxy_manager);
+ 
+-  if (claim == !!self->claimed)
++  if (self->busy || claim == !!self->claimed)
+     return;
+ 
+   g_debug ("Claiming sensor: %d", claim);
++  self->busy = TRUE;
+   if (claim) {
+     phosh_dbus_sensor_proxy_call_claim_light (proxy, self->cancel, on_ambient_claimed, self);
+   } else {
+@@ -363,7 +381,7 @@ maybe_claim (PhoshAmbient *self)
+ 
+   auto_brightness = g_settings_get_boolean (self->power_settings, KEY_AMBIENT_ENABLED);
+   auto_hc = g_settings_get_boolean (self->phosh_settings, KEY_AUTOMATIC_HC);
+-  claim = auto_hc || auto_brightness;
++  claim = !self->paused && (auto_hc || auto_brightness);
+ 
+   g_debug ("Auto brightness enabled: %d, Auto HC enabled: %d, claim: %d",
+            auto_brightness, auto_hc, claim);
+@@ -626,3 +644,27 @@ phosh_ambient_get_light_level (PhoshAmbient *self)
+ 
+   return self->light_level;
+ }
++
++/**
++ * phosh_ambient_set_paused:
++ * @self: The ambient manager
++ * @paused: Whether to leave the sensor and the brightness alone
++ *
++ * The always-on display sets the brightness for its clock by itself.
++ */
++void
++phosh_ambient_set_paused (PhoshAmbient *self, gboolean paused)
++{
++  g_return_if_fail (PHOSH_IS_AMBIENT (self));
++
++  if (self->paused == paused)
++    return;
++
++  self->paused = paused;
++  if (!self->has_sensor)
++    return;
++  if (paused)
++    phosh_ambient_claim_light (self, FALSE);
++  else if (!self->blanked)
++    maybe_claim (self);
++}
+diff --git a/src/ambient.h b/src/ambient.h
+index 8196ecd..34f9cb6 100644
+--- a/src/ambient.h
++++ b/src/ambient.h
+@@ -19,4 +19,6 @@ PhoshAmbient *phosh_ambient_new (PhoshSensorProxyManager *sensor_proxy_manager);
+ gboolean      phosh_ambient_get_auto_brightness (PhoshAmbient *self);
+ double        phosh_ambient_get_light_level (PhoshAmbient *self);
+ 
++void phosh_ambient_set_paused (PhoshAmbient *self, gboolean paused);
++
+ G_END_DECLS
+diff --git a/src/auto-brightness-curve.c b/src/auto-brightness-curve.c
+new file mode 100644
+index 0000000..4f8f5fa
+--- /dev/null
++++ b/src/auto-brightness-curve.c
+@@ -0,0 +1,524 @@
++/*
++ * Copyright (C) 2026 Anton Palgunov
++ *
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++#define G_LOG_DOMAIN "phosh-auto-brightness-curve"
++
++#include "auto-brightness-curve.h"
++
++#include <math.h>
++
++/**
++ * PhoshAutoBrightnessCurve:
++ *
++ * Brightness from a curve that learns from the user, after the manner of Android:
++ *
++ * - the curve is the one made for this very panel: luminance for ambient light;
++ * - a correction by the user moves the curve most at the light it was made in and less the
++ *   farther the light is from that, so that evenings and sunny days are learned separately.
++ *   It never gets darker with more light;
++ * - a change of light counts once it has lasted: the bigger it is the sooner, and sooner for
++ *   more light than for less. A hand over the sensor or a passing lamp changes nothing.
++ *
++ * Brightness is relative and logarithmic, as in `phosh_backlight_set_relative()`: equal steps
++ * look equal. Over 1.0 is direct sunlight.
++ */
++
++/* The OnePlus 6T: config_autoBrightnessLevels and config_autoBrightnessDisplayValuesNits of
++ * its LineageOS device tree (Apache-2.0) */
++static const struct { double lux, nits; } knots[] = {
++  {    0,   2.0 }, {    1,   4.8 }, {    4,  17.3 }, {   12,  39.3 },
++  {   20,  50.7 }, {   40,  92.3 }, {   65,  94.3 }, {   95,  98.4 },
++  {  140, 100.2 }, {  200, 105.3 }, {  350, 120.4 }, {  650, 142.1 },
++  { 1300, 216.5 }, { 2000, 330.0 }, { 3300, 427.3 }, { 6000, 427.6 },
++};
++#define N_KNOTS G_N_ELEMENTS (knots)
++#define MAX_NITS   427.6
++#define MAX_LEVEL  1023.0       /* luminance is proportional to the level of this panel */
++#define MIN_LEVEL  5.0          /* and this is 0.0, see phosh_backlight_sysfs_get_udev_info() */
++
++#define SUN_ON     7000         /* lux */
++#define SUN_OFF    5000
++#define SUN        1.3
++
++#define KEEP       12.0         /* s of light to remember */
++#define SETTLE     0.6          /* s after a reset in which each reading counts at once */
++#define TICK       200          /* ms */
++
++/* A change of light by that factor has to last that long, s */
++static const struct { double factor, last; } brighter[] = { { 8, 0.4 }, { 1.8, 1.0 }, { 1.3, 8.0 } };
++static const struct { double factor, last; } darker[] = { { 2, 4.0 }, { 1.3, 10.0 } };
++
++typedef struct { double at, lux; } Sample;
++
++struct _PhoshAutoBrightnessCurve {
++  GObject         parent;
++
++  PhoshBacklight *backlight;
++  double          learned[N_KNOTS];     /* what to add to the curve */
++  GArray         *samples;
++  double          lux;                  /* the light that counts, negative: none yet */
++  double          brightness;
++  double          since;                /* of the last reset, negative: no reading since */
++  gboolean        fresh;                /* the brightness is the first one after a reset */
++  gboolean        sun;
++  gboolean        hold;
++  guint           tick_id;
++};
++
++enum {
++  PROP_0,
++  PROP_BRIGHTNESS,
++  PROP_BACKLIGHT,
++  PROP_LAST_PROP
++};
++static GParamSpec *props[PROP_LAST_PROP];
++
++static void auto_brightness_interface_init (PhoshAutoBrightnessInterface *iface);
++
++G_DEFINE_TYPE_WITH_CODE (PhoshAutoBrightnessCurve, phosh_auto_brightness_curve, G_TYPE_OBJECT,
++                         G_IMPLEMENT_INTERFACE (PHOSH_TYPE_AUTO_BRIGHTNESS,
++                                                auto_brightness_interface_init))
++
++static double
++now_s (void)
++{
++  return g_get_monotonic_time () / (double)G_USEC_PER_SEC;
++}
++
++
++static double
++scale (double lux)
++{
++  return log2 (1 + MAX (lux, 0));
++}
++
++
++static double
++untaught (int i)
++{
++  double level = knots[i].nits / MAX_NITS * MAX_LEVEL;
++
++  return MAX (log10 (level / MIN_LEVEL) / log10 (MAX_LEVEL / MIN_LEVEL), 0.0);
++}
++
++
++static double
++knot_value (PhoshAutoBrightnessCurve *self, int i)
++{
++  return CLAMP (untaught (i) + self->learned[i], 0.0, 1.0);
++}
++
++
++static double
++look_up (PhoshAutoBrightnessCurve *self, double lux)
++{
++  double x = scale (lux);
++
++  for (int i = 1; i < N_KNOTS; i++) {
++    double a = scale (knots[i - 1].lux), b = scale (knots[i].lux);
++
++    if (x < b) {
++      double part = (x - a) / (b - a);
++
++      return knot_value (self, i - 1) * (1 - part) + knot_value (self, i) * part;
++    }
++  }
++
++  return knot_value (self, N_KNOTS - 1);
++}
++
++
++static void
++use_light (PhoshAutoBrightnessCurve *self, double lux)
++{
++  double brightness;
++
++  self->lux = lux;
++  self->sun = lux > (self->sun ? SUN_OFF : SUN_ON);
++  brightness = look_up (self, lux);
++  /* Only on top of a curve that wasn't turned down */
++  if (self->sun && brightness > 0.999)
++    brightness = SUN;
++
++  if (G_APPROX_VALUE (self->brightness, brightness, 1e-4))
++    return;
++
++  g_debug ("Light %.1f lux, brightness %.3f", lux, brightness);
++  self->brightness = brightness;
++  g_object_notify_by_pspec (G_OBJECT (self), props[PROP_BRIGHTNESS]);
++}
++
++
++/* Has the light been different by the factor for all of the last seconds? Then its mean, else negative */
++static double
++lasted (PhoshAutoBrightnessCurve *self, double now, double factor, double last, gboolean up)
++{
++  double from = now - last, until = now, sum = 0, was = self->lux + 1;
++
++  for (int i = (int)self->samples->len - 1; i >= 0; i--) {
++    Sample *s = &g_array_index (self->samples, Sample, i);
++    double lux = s->lux + 1;
++
++    if (up ? lux < was * factor : lux > was / factor)
++      return -1;
++    sum += log (lux) * (until - MAX (s->at, from));
++    until = MAX (s->at, from);
++    if (s->at <= from)
++      return exp (sum / last) - 1;
++  }
++
++  return -1;    /* not known for so long */
++}
++
++
++static gboolean
++unsettled (PhoshAutoBrightnessCurve *self)
++{
++  Sample *s;
++  double ratio;
++
++  if (!self->samples->len || self->lux < 0)
++    return FALSE;
++
++  s = &g_array_index (self->samples, Sample, self->samples->len - 1);
++  ratio = (s->lux + 1) / (self->lux + 1);
++  return ratio >= 1.3 || ratio <= 1 / 1.3;
++}
++
++
++static gboolean
++on_tick (gpointer data)
++{
++  PhoshAutoBrightnessCurve *self = data;
++
++  phosh_auto_brightness_curve_look_at (self, now_s ());
++
++  /* The sensor only speaks of changes: without any the last one goes on */
++  if (unsettled (self))
++    return G_SOURCE_CONTINUE;
++
++  self->tick_id = 0;
++  return G_SOURCE_REMOVE;
++}
++
++
++void
++phosh_auto_brightness_curve_look_at (PhoshAutoBrightnessCurve *self, double now)
++{
++  g_return_if_fail (PHOSH_IS_AUTO_BRIGHTNESS_CURVE (self));
++
++  if (self->hold || self->lux < 0)
++    return;
++
++  for (int i = 0; i < G_N_ELEMENTS (brighter); i++) {
++    double lux = lasted (self, now, brighter[i].factor, brighter[i].last, TRUE);
++
++    if (lux >= 0) {
++      use_light (self, lux);
++      return;
++    }
++  }
++
++  for (int i = 0; i < G_N_ELEMENTS (darker); i++) {
++    double lux = lasted (self, now, darker[i].factor, darker[i].last, FALSE);
++
++    if (lux >= 0) {
++      use_light (self, lux);
++      return;
++    }
++  }
++}
++
++
++void
++phosh_auto_brightness_curve_add_at (PhoshAutoBrightnessCurve *self, double lux, double now)
++{
++  Sample sample = { now, MAX (lux, 0) };
++  guint old = 0;
++
++  g_return_if_fail (PHOSH_IS_AUTO_BRIGHTNESS_CURVE (self));
++
++  /* One older than that stays: it holds until the next */
++  while (old + 1 < self->samples->len &&
++         g_array_index (self->samples, Sample, old + 1).at < now - KEEP)
++    old++;
++  if (old)
++    g_array_remove_range (self->samples, 0, old);
++  g_array_append_val (self->samples, sample);
++
++  if (self->since < 0)
++    self->since = now;
++
++  if (now - self->since <= SETTLE && !self->hold) {
++    self->fresh = TRUE;
++    use_light (self, sample.lux);
++    self->fresh = FALSE;
++    return;
++  }
++
++  phosh_auto_brightness_curve_look_at (self, now);
++}
++
++
++static void
++auto_brightness_curve_add_ambient_level (PhoshAutoBrightness *auto_brightness, double level)
++{
++  PhoshAutoBrightnessCurve *self = PHOSH_AUTO_BRIGHTNESS_CURVE (auto_brightness);
++
++  phosh_auto_brightness_curve_add_at (self, level, now_s ());
++
++  if (!self->tick_id && unsettled (self))
++    self->tick_id = g_timeout_add (TICK, on_tick, self);
++}
++
++/**
++ * phosh_auto_brightness_curve_reset:
++ * @self: The tracker
++ *
++ * Forget the light, e.g. as the screen was off. What was learned stays.
++ */
++void
++phosh_auto_brightness_curve_reset (PhoshAutoBrightnessCurve *self)
++{
++  g_return_if_fail (PHOSH_IS_AUTO_BRIGHTNESS_CURVE (self));
++
++  g_clear_handle_id (&self->tick_id, g_source_remove);
++  g_array_set_size (self->samples, 0);
++  self->since = -1;
++  self->lux = -1;
++  self->hold = FALSE;
++}
++
++/**
++ * phosh_auto_brightness_curve_hold:
++ * @self: The tracker
++ * @hold: Whether to hold
++ *
++ * Don't change the brightness, e.g. while the user does.
++ */
++void
++phosh_auto_brightness_curve_hold (PhoshAutoBrightnessCurve *self, gboolean hold)
++{
++  g_return_if_fail (PHOSH_IS_AUTO_BRIGHTNESS_CURVE (self));
++
++  self->hold = hold;
++}
++
++/**
++ * phosh_auto_brightness_curve_is_fresh:
++ * @self: The tracker
++ *
++ * Returns: Whether the brightness is to be applied at once
++ */
++gboolean
++phosh_auto_brightness_curve_is_fresh (PhoshAutoBrightnessCurve *self)
++{
++  g_return_val_if_fail (PHOSH_IS_AUTO_BRIGHTNESS_CURVE (self), FALSE);
++
++  return self->fresh;
++}
++
++/**
++ * phosh_auto_brightness_curve_teach:
++ * @self: The tracker
++ * @brightness: What the user wants in the present light
++ *
++ * Returns: Whether something was learned
++ */
++gboolean
++phosh_auto_brightness_curve_teach (PhoshAutoBrightnessCurve *self, double brightness)
++{
++  double x, value;
++
++  g_return_val_if_fail (PHOSH_IS_AUTO_BRIGHTNESS_CURVE (self), FALSE);
++
++  if (self->lux < 0)
++    return FALSE;
++
++  brightness = CLAMP (brightness, 0.0, 1.0);
++  x = scale (self->lux);
++
++  /* The light is between two knots: repeat until the curve goes through the point */
++  for (int round = 0; round < 20; round++) {
++    double off = brightness - look_up (self, self->lux);
++
++    if (fabs (off) < 1e-3)
++      break;
++    for (int i = 0; i < N_KNOTS; i++) {
++      double far = (scale (knots[i].lux) - x) / 2;
++
++      self->learned[i] = knot_value (self, i) + off * (0.2 + 0.8 * exp (-far * far / 2));
++      self->learned[i] = CLAMP (self->learned[i], 0.0, 1.0);
++      self->learned[i] -= untaught (i);
++    }
++  }
++
++  /* More light is never darker */
++  value = brightness;
++  for (int i = 0; i < N_KNOTS; i++) {
++    if (scale (knots[i].lux) < x)
++      continue;
++    if (knot_value (self, i) < value)
++      self->learned[i] += value - knot_value (self, i);
++    value = knot_value (self, i);
++  }
++  value = brightness;
++  for (int i = N_KNOTS - 1; i >= 0; i--) {
++    if (scale (knots[i].lux) >= x)
++      continue;
++    if (knot_value (self, i) > value)
++      self->learned[i] -= knot_value (self, i) - value;
++    value = knot_value (self, i);
++  }
++
++  g_debug ("Learned %.3f at %.1f lux", brightness, self->lux);
++  /* The curve passes near enough: no notification, the user has set it already */
++  self->brightness = look_up (self, self->lux);
++  return TRUE;
++}
++
++
++GVariant *
++phosh_auto_brightness_curve_get_learned (PhoshAutoBrightnessCurve *self)
++{
++  g_return_val_if_fail (PHOSH_IS_AUTO_BRIGHTNESS_CURVE (self), NULL);
++
++  return g_variant_new_fixed_array (G_VARIANT_TYPE_DOUBLE, self->learned, N_KNOTS, sizeof (double));
++}
++
++
++void
++phosh_auto_brightness_curve_set_learned (PhoshAutoBrightnessCurve *self, GVariant *learned)
++{
++  const double *values;
++  gsize n;
++
++  g_return_if_fail (PHOSH_IS_AUTO_BRIGHTNESS_CURVE (self));
++
++  values = g_variant_get_fixed_array (learned, &n, sizeof (double));
++  for (int i = 0; i < N_KNOTS; i++)
++    self->learned[i] = n == N_KNOTS && isfinite (values[i]) ? CLAMP (values[i], -1.0, 1.0) : 0.0;
++}
++
++
++static double
++auto_brightness_curve_get_brightness (PhoshAutoBrightness *auto_brightness)
++{
++  return PHOSH_AUTO_BRIGHTNESS_CURVE (auto_brightness)->brightness;
++}
++
++
++static PhoshBacklight *
++auto_brightness_curve_get_backlight (PhoshAutoBrightness *auto_brightness)
++{
++  return PHOSH_AUTO_BRIGHTNESS_CURVE (auto_brightness)->backlight;
++}
++
++
++static void
++auto_brightness_interface_init (PhoshAutoBrightnessInterface *iface)
++{
++  iface->add_ambient_level = auto_brightness_curve_add_ambient_level;
++  iface->get_brightness = auto_brightness_curve_get_brightness;
++  iface->get_backlight = auto_brightness_curve_get_backlight;
++}
++
++
++static void
++phosh_auto_brightness_curve_set_property (GObject      *object,
++                                          guint         property_id,
++                                          const GValue *value,
++                                          GParamSpec   *pspec)
++{
++  PhoshAutoBrightnessCurve *self = PHOSH_AUTO_BRIGHTNESS_CURVE (object);
++
++  switch (property_id) {
++  case PROP_BACKLIGHT:
++    g_set_object (&self->backlight, g_value_get_object (value));
++    break;
++  default:
++    G_OBJECT_WARN_INVALID_PROPERTY_ID (object, property_id, pspec);
++    break;
++  }
++}
++
++
++static void
++phosh_auto_brightness_curve_get_property (GObject    *object,
++                                          guint       property_id,
++                                          GValue     *value,
++                                          GParamSpec *pspec)
++{
++  PhoshAutoBrightnessCurve *self = PHOSH_AUTO_BRIGHTNESS_CURVE (object);
++
++  switch (property_id) {
++  case PROP_BACKLIGHT:
++    g_value_set_object (value, self->backlight);
++    break;
++  case PROP_BRIGHTNESS:
++    g_value_set_double (value, self->brightness);
++    break;
++  default:
++    G_OBJECT_WARN_INVALID_PROPERTY_ID (object, property_id, pspec);
++    break;
++  }
++}
++
++
++static void
++phosh_auto_brightness_curve_dispose (GObject *object)
++{
++  PhoshAutoBrightnessCurve *self = PHOSH_AUTO_BRIGHTNESS_CURVE (object);
++
++  g_clear_handle_id (&self->tick_id, g_source_remove);
++  g_clear_object (&self->backlight);
++
++  G_OBJECT_CLASS (phosh_auto_brightness_curve_parent_class)->dispose (object);
++}
++
++
++static void
++phosh_auto_brightness_curve_finalize (GObject *object)
++{
++  g_array_unref (PHOSH_AUTO_BRIGHTNESS_CURVE (object)->samples);
++
++  G_OBJECT_CLASS (phosh_auto_brightness_curve_parent_class)->finalize (object);
++}
++
++
++static void
++phosh_auto_brightness_curve_class_init (PhoshAutoBrightnessCurveClass *klass)
++{
++  GObjectClass *object_class = G_OBJECT_CLASS (klass);
++
++  object_class->get_property = phosh_auto_brightness_curve_get_property;
++  object_class->set_property = phosh_auto_brightness_curve_set_property;
++  object_class->dispose = phosh_auto_brightness_curve_dispose;
++  object_class->finalize = phosh_auto_brightness_curve_finalize;
++
++  g_object_class_override_property (object_class, PROP_BACKLIGHT, "backlight");
++  props[PROP_BACKLIGHT] = g_object_class_find_property (object_class, "backlight");
++
++  g_object_class_override_property (object_class, PROP_BRIGHTNESS, "brightness");
++  props[PROP_BRIGHTNESS] = g_object_class_find_property (object_class, "brightness");
++}
++
++
++static void
++phosh_auto_brightness_curve_init (PhoshAutoBrightnessCurve *self)
++{
++  self->samples = g_array_new (FALSE, FALSE, sizeof (Sample));
++  self->since = -1;
++  self->lux = -1;
++  self->brightness = -1;
++}
++
++
++PhoshAutoBrightnessCurve *
++phosh_auto_brightness_curve_new (void)
++{
++  return g_object_new (PHOSH_TYPE_AUTO_BRIGHTNESS_CURVE, NULL);
++}
+diff --git a/src/auto-brightness-curve.h b/src/auto-brightness-curve.h
+new file mode 100644
+index 0000000..d229cda
+--- /dev/null
++++ b/src/auto-brightness-curve.h
+@@ -0,0 +1,37 @@
++/*
++ * Copyright (C) 2026 Anton Palgunov
++ *
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++#pragma once
++
++#include "auto-brightness.h"
++
++#include <glib-object.h>
++
++G_BEGIN_DECLS
++
++#define PHOSH_TYPE_AUTO_BRIGHTNESS_CURVE (phosh_auto_brightness_curve_get_type ())
++
++G_DECLARE_FINAL_TYPE (PhoshAutoBrightnessCurve, phosh_auto_brightness_curve,
++                      PHOSH, AUTO_BRIGHTNESS_CURVE, GObject)
++
++PhoshAutoBrightnessCurve *phosh_auto_brightness_curve_new     (void);
++void                      phosh_auto_brightness_curve_reset   (PhoshAutoBrightnessCurve *self);
++void                      phosh_auto_brightness_curve_hold    (PhoshAutoBrightnessCurve *self,
++                                                               gboolean                  hold);
++gboolean                  phosh_auto_brightness_curve_teach   (PhoshAutoBrightnessCurve *self,
++                                                               double                    brightness);
++gboolean                  phosh_auto_brightness_curve_is_fresh (PhoshAutoBrightnessCurve *self);
++GVariant                 *phosh_auto_brightness_curve_get_learned (PhoshAutoBrightnessCurve *self);
++void                      phosh_auto_brightness_curve_set_learned (PhoshAutoBrightnessCurve *self,
++                                                                   GVariant                 *learned);
++/* The steps of the clockwork, for tests */
++void                      phosh_auto_brightness_curve_add_at  (PhoshAutoBrightnessCurve *self,
++                                                               double                    lux,
++                                                               double                    now);
++void                      phosh_auto_brightness_curve_look_at (PhoshAutoBrightnessCurve *self,
++                                                               double                    now);
++
++G_END_DECLS
+diff --git a/src/backlight-sysfs.c b/src/backlight-sysfs.c
+index d81cfae..ccbe403 100644
+--- a/src/backlight-sysfs.c
++++ b/src/backlight-sysfs.c
+@@ -219,7 +219,7 @@ phosh_backlight_sysfs_get_udev_info (GUdevDevice         *device,
+   PhoshBacklightScale scale = PHOSH_BACKLIGHT_SCALE_UNKNOWN;
+ 
+   max = g_udev_device_get_sysfs_attr_as_int (device, "max_brightness");
+-  min = MAX (1, max / 100);
++  min = MAX (1, max / 200);    /* 2 nits, as the curve of auto brightness begins */
+ 
+   /* If the interface has less than 100 possible values, and it is of type
+    * raw, then assume that 0 does not turn off the backlight completely. */
+diff --git a/src/brightness-manager.c b/src/brightness-manager.c
+index 5f92176..c622463 100644
+--- a/src/brightness-manager.c
++++ b/src/brightness-manager.c
+@@ -11,7 +11,7 @@
+ #include "phosh-config.h"
+ 
+ #include "auto-brightness.h"
+-#include "auto-brightness-bucket.h"
++#include "auto-brightness-curve.h"
+ #include "brightness-manager.h"
+ #include "shell-priv.h"
+ #include "util.h"
+@@ -29,7 +29,12 @@
+ #define POWER_SCHEMA_ID "org.gnome.settings-daemon.plugins.power"
+ 
+ #define BRIGHTNESS_SCHEMA_ID "mobi.phosh.shell.brightness"
+-#define BRIGHTNESS_KEY_AUTO_BRIGHTNESS_OFFSET "auto-brightness-offset"
++#define BRIGHTNESS_KEY_AUTO_BRIGHTNESS_LEARNED "auto-brightness-learned"
++
++/* The slider has to rest that long for the auto brightness to learn from it */
++#define LEARN_DELAY       1500 /* ms */
++/* What else touches the backlight, e.g. to light a fingerprint sensor, may leave a stale level behind */
++#define REASSERT_DELAY    3000 /* ms */
+ 
+ /*
+  * High brightness mode of the OnePlus 6T's panel, for direct sunlight. The
+@@ -86,7 +91,8 @@ struct _PhoshBrightnessManager {
+     gboolean present;
+     PhoshAutoBrightness *tracker;
+     double   base;
+-    double   offset;
++    guint    learn_id;
++    guint    reassert_id;
+     guint    night_light_temp;
+     gboolean can_night_light;
+   } auto_brightness;
+@@ -301,22 +307,30 @@ calc_auto_brightness (PhoshBrightnessManager *self)
+   double new_brightness = self->auto_brightness.base;
+   double night_light_correction = compensate_night_light (self);
+ 
+-  /* Compensate for night light */
+-  new_brightness *= night_light_correction;
+-  /* Apply any offset the user has set */
+-  new_brightness += self->auto_brightness.offset;
++  /* Compensate for night light. That takes a share of the light and the scale is logarithmic,
++   * so it's a step and not a factor */
++  new_brightness += (night_light_correction - 1.0) * 0.06;
+   new_brightness = CLAMP (new_brightness, 0.0, 1.0);
+ 
+-  g_debug ("New auto brightness %.2f (base: %.2f, offset: %.2f, nightlight: %.2f)",
++  g_debug ("New auto brightness %.2f (base: %.2f, nightlight: %.2f)",
+            new_brightness,
+            self->auto_brightness.base,
+-           self->auto_brightness.offset,
+            night_light_correction);
+ 
+   return new_brightness;
+ }
+ 
+ 
++/* The slider shows the brightness, but it's not the user who moves it */
++static void
++show_brightness (PhoshBrightnessManager *self, double value)
++{
++  g_signal_handler_block (self->adjustment, self->value_changed_id);
++  gtk_adjustment_set_value (self->adjustment, value);
++  g_signal_handler_unblock (self->adjustment, self->value_changed_id);
++}
++
++
+ static void
+ on_auto_brightness_changed (PhoshBrightnessManager *self)
+ {
+@@ -331,11 +345,21 @@ on_auto_brightness_changed (PhoshBrightnessManager *self)
+     return;
+ 
+   new_brightness = phosh_auto_brightness_get_brightness (self->auto_brightness.tracker);
++  if (new_brightness < 0.0)     /* No light seen yet */
++    return;
+   /* TODO: clamp to 100% as we don't do brightness boosts yet */
+   self->auto_brightness.base = CLAMP (new_brightness, 0.0, 1.0);
+   new_brightness = calc_auto_brightness (self);
+ 
+-  transition_to_brightness (self, new_brightness);
++  show_brightness (self, new_brightness);
++  if (phosh_auto_brightness_curve_is_fresh (PHOSH_AUTO_BRIGHTNESS_CURVE (self->auto_brightness.tracker))) {
++    /* The screen has only just come on */
++    g_clear_handle_id (&self->transition.id, g_source_remove);
++    self->transition.target = new_brightness;
++    phosh_backlight_set_relative (self->backlight, new_brightness);
++  } else {
++    transition_to_brightness (self, new_brightness);
++  }
+   update_hbm (self);
+ }
+ 
+@@ -358,7 +382,7 @@ on_night_light_temp_changed (PhoshBrightnessManager *self,
+   if (!self->auto_brightness.enabled)
+     return;
+ 
+-  g_debug ("Night light temp changed, getting new offset");
++  g_debug ("Night light temp changed, adjusting brightness");
+   on_auto_brightness_changed (self);
+ }
+ 
+@@ -370,7 +394,13 @@ set_auto_brightness_tracker (PhoshBrightnessManager *self)
+     return;
+ 
+   /* TODO: allow for different brightness trackers */
+-  self->auto_brightness.tracker = PHOSH_AUTO_BRIGHTNESS (phosh_auto_brightness_bucket_new ());
++  self->auto_brightness.tracker = PHOSH_AUTO_BRIGHTNESS (phosh_auto_brightness_curve_new ());
++  {
++    g_autoptr (GVariant) learned = g_settings_get_value (self->settings_brightness,
++                                                         BRIGHTNESS_KEY_AUTO_BRIGHTNESS_LEARNED);
++    phosh_auto_brightness_curve_set_learned (PHOSH_AUTO_BRIGHTNESS_CURVE (self->auto_brightness.tracker),
++                                             learned);
++  }
+   g_signal_connect_swapped (self->auto_brightness.tracker,
+                             "notify::brightness",
+                             G_CALLBACK (on_auto_brightness_changed),
+@@ -378,13 +408,53 @@ set_auto_brightness_tracker (PhoshBrightnessManager *self)
+ }
+ 
+ 
++static void
++learn (PhoshBrightnessManager *self)
++{
++  PhoshAutoBrightnessCurve *curve = PHOSH_AUTO_BRIGHTNESS_CURVE (self->auto_brightness.tracker);
++  double wanted = gtk_adjustment_get_value (self->adjustment);
++
++  /* The curve is that without night light */
++  wanted -= (compensate_night_light (self) - 1.0) * 0.06;
++  if (phosh_auto_brightness_curve_teach (curve, wanted)) {
++    self->auto_brightness.base = CLAMP (wanted, 0.0, 1.0);
++    g_settings_set_value (self->settings_brightness,
++                          BRIGHTNESS_KEY_AUTO_BRIGHTNESS_LEARNED,
++                          phosh_auto_brightness_curve_get_learned (curve));
++  }
++  phosh_auto_brightness_curve_hold (curve, FALSE);
++}
++
++
++static gboolean
++on_learn_timeout (gpointer data)
++{
++  PhoshBrightnessManager *self = data;
++
++  self->auto_brightness.learn_id = 0;
++  learn (self);
++  return G_SOURCE_REMOVE;
++}
++
++
++static gboolean
++on_reassert_timeout (gpointer data)
++{
++  PhoshBrightnessManager *self = data;
++
++  self->auto_brightness.reassert_id = 0;
++  if (self->backlight && !self->dimmed && !self->transition.id)
++    phosh_backlight_set_relative (self->backlight, gtk_adjustment_get_value (self->adjustment));
++  return G_SOURCE_REMOVE;
++}
++
++
+ static void
+ on_ambient_auto_brightness_changed (PhoshBrightnessManager *self,
+                                     GParamSpec             *pspec,
+                                     PhoshAmbient           *ambient)
+ {
+   gboolean enabled = phosh_ambient_get_auto_brightness (ambient);
+-  double value = 1.0;
+ 
+   g_debug ("Ambient auto-brightness enabled: %d", enabled);
+ 
+@@ -398,19 +468,22 @@ on_ambient_auto_brightness_changed (PhoshBrightnessManager *self,
+   g_object_notify_by_pspec (G_OBJECT (self), props[PROP_ICON_NAME]);
+ 
+   if (self->auto_brightness.enabled) {
+-    self->auto_brightness.offset = g_settings_get_double (self->settings_brightness,
+-                                                          BRIGHTNESS_KEY_AUTO_BRIGHTNESS_OFFSET);
+-    /* Adjustment is [0.0, 1.0] */
+-    value = self->auto_brightness.offset + 0.5;
+     set_auto_brightness_tracker (self);
+-    on_auto_brightness_changed (self);
++    phosh_auto_brightness_curve_reset (PHOSH_AUTO_BRIGHTNESS_CURVE (self->auto_brightness.tracker));
+   } else {
+-    if (self->backlight)
+-      value = phosh_backlight_get_relative (self->backlight);
++    /* What the user has just set is worth learning */
++    if (self->auto_brightness.learn_id) {
++      g_clear_handle_id (&self->auto_brightness.learn_id, g_source_remove);
++      learn (self);
++    }
++    phosh_auto_brightness_curve_reset (PHOSH_AUTO_BRIGHTNESS_CURVE (self->auto_brightness.tracker));
++    g_clear_handle_id (&self->auto_brightness.reassert_id, g_source_remove);
++    g_clear_handle_id (&self->transition.id, g_source_remove);
+     update_hbm (self);
+   }
+ 
+-  gtk_adjustment_set_value (self->adjustment, value);
++  if (self->backlight)
++    show_brightness (self, phosh_backlight_get_relative (self->backlight));
+ }
+ 
+ 
+@@ -548,18 +621,21 @@ on_backlight_brightness_changed (PhoshBrightnessManager *self,
+ 
+   g_assert (self->backlight == backlight);
+ 
+-  /* With auto brightness the slider gives an offset to the auto brightness target */
+-  if (self->auto_brightness.enabled)
++  value = phosh_backlight_get_relative (self->backlight);
++
++  if (self->auto_brightness.enabled) {
++    /* Somebody else's doing? Not for long then */
++    g_clear_handle_id (&self->auto_brightness.reassert_id, g_source_remove);
++    if (!self->dimmed && !self->transition.id &&
++        !G_APPROX_VALUE (value, gtk_adjustment_get_value (self->adjustment), 0.02))
++      self->auto_brightness.reassert_id = g_timeout_add (REASSERT_DELAY, on_reassert_timeout, self);
+     return;
++  }
+ 
+   if (self->setting_brightness)
+     return;
+ 
+-  value = phosh_backlight_get_relative (self->backlight);
+-
+-  g_signal_handler_block (self->adjustment, self->value_changed_id);
+-  gtk_adjustment_set_value (self->adjustment, value);
+-  g_signal_handler_unblock (self->adjustment, self->value_changed_id);
++  show_brightness (self, value);
+ }
+ 
+ 
+@@ -575,26 +651,15 @@ on_value_changed (PhoshBrightnessManager *self, GtkAdjustment *adjustment)
+ 
+   value = gtk_adjustment_get_value (self->adjustment);
+ 
+-  /* With auto brightness the slider gives an offset to the auto brightness target */
+-  if (self->auto_brightness.enabled) {
+-    /* TODO: should we go through the brightness curve? */
+-    /* Auto-brightness offset is [-0.5, +0.5] */
+-    double offset = CLAMP (value - 0.5, -0.5, 0.5);
+-
+-    if (G_APPROX_VALUE (offset, self->auto_brightness.offset, DBL_EPSILON))
+-      return;
+-    self->auto_brightness.offset = offset;
++  new_brightness = value;
+ 
+-    new_brightness = calc_auto_brightness (self);
++  if (self->auto_brightness.enabled) {
+     /* Cancel any ongoing transition, the user likely wants the new brightness right away */
+     g_clear_handle_id (&self->transition.id, g_source_remove);
+-
+-    g_debug ("Updating auto-brightness offset %f", offset);
+-    g_settings_set_double (self->settings_brightness,
+-                           BRIGHTNESS_KEY_AUTO_BRIGHTNESS_OFFSET,
+-                           offset);
+-  } else {
+-    new_brightness = value;
++    /* The light doesn't count meanwhile: the hand may cover the sensor */
++    phosh_auto_brightness_curve_hold (PHOSH_AUTO_BRIGHTNESS_CURVE (self->auto_brightness.tracker), TRUE);
++    g_clear_handle_id (&self->auto_brightness.learn_id, g_source_remove);
++    self->auto_brightness.learn_id = g_timeout_add (LEARN_DELAY, on_learn_timeout, self);
+   }
+ 
+   self->setting_brightness = TRUE;
+@@ -655,23 +720,6 @@ on_primary_monitor_changed (PhoshBrightnessManager *self, GParamSpec *psepc, Pho
+ }
+ 
+ 
+-static void
+-on_auto_brightness_offset_changed (PhoshBrightnessManager *self,
+-                                   const char             *key,
+-                                   GSettings              *settings)
+-{
+-  double offset = g_settings_get_double (settings, BRIGHTNESS_KEY_AUTO_BRIGHTNESS_OFFSET);
+-
+-  /* If auto brightness is disabled we'll pick up the offset when it gets enabled */
+-  if (!self->auto_brightness.enabled)
+-    return;
+-
+-  /* Adjustment goes from [0.0, 1.0] */
+-  offset += 0.5;
+-  phosh_brightness_manager_set_value (self, offset, FALSE);
+-}
+-
+-
+ static void
+ show_osd (PhoshBrightnessManager *self, double brightness)
+ {
+@@ -709,7 +757,7 @@ adjust_brightness (PhoshBrightnessManager *self, gboolean up)
+     brightness -= step;
+ 
+   brightness = CLAMP (brightness, 0.0, 1.0);
+-  phosh_backlight_set_relative (self->backlight, brightness);
++  gtk_adjustment_set_value (self->adjustment, brightness);
+ 
+   show_osd (self, brightness);
+ }
+@@ -833,6 +881,8 @@ phosh_brightness_manager_dispose (GObject *object)
+ 
+   g_clear_handle_id (&self->transition.id, g_source_remove);
+   g_clear_handle_id (&self->hbm.id, g_source_remove);
++  g_clear_handle_id (&self->auto_brightness.learn_id, g_source_remove);
++  g_clear_handle_id (&self->auto_brightness.reassert_id, g_source_remove);
+   g_clear_handle_id (&self->dbus_name_id, g_bus_unown_name);
+ 
+   if (g_dbus_interface_skeleton_get_object_path (G_DBUS_INTERFACE_SKELETON (self)))
+@@ -905,10 +955,6 @@ phosh_brightness_manager_init (PhoshBrightnessManager *self)
+   self->settings_power = g_settings_new (POWER_SCHEMA_ID);
+ 
+   self->settings_brightness = g_settings_new (BRIGHTNESS_SCHEMA_ID);
+-  g_signal_connect_swapped (self->settings_brightness,
+-                            "changed::" BRIGHTNESS_KEY_AUTO_BRIGHTNESS_OFFSET,
+-                            G_CALLBACK (on_auto_brightness_offset_changed),
+-                            self);
+ 
+   self->adjustment = g_object_ref_sink (gtk_adjustment_new (0, 0, 1.0, 0.01, 0.01, 0));
+   self->value_changed_id = g_signal_connect_swapped (self->adjustment,
+diff --git a/src/brightness-settings.c b/src/brightness-settings.c
+index c8c8550..26d079a 100644
+--- a/src/brightness-settings.c
++++ b/src/brightness-settings.c
+@@ -137,10 +137,6 @@ phosh_brightness_settings_init (PhoshBrightnessSettings *self)
+                           self->image, "icon-name",
+                           G_BINDING_DEFAULT | G_BINDING_SYNC_CREATE);
+ 
+-  g_object_bind_property (brightness_manager, "auto-brightness-enabled",
+-                          self->scale, "has-origin",
+-                          G_BINDING_DEFAULT | G_BINDING_SYNC_CREATE | G_BINDING_INVERT_BOOLEAN);
+-
+   g_object_bind_property (brightness_manager, "has-brightness-control",
+                           self, "visible",
+                           G_BINDING_SYNC_CREATE);
+diff --git a/src/meson.build b/src/meson.build
+index 7ae2c50..6c44e32 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -127,6 +127,7 @@ phosh_tool_headers = files(
+   'audio-manager.h',
+   'auth-prompt-option.h',
+   'auto-brightness-bucket.h',
++  'auto-brightness-curve.h',
+   'auto-brightness.h',
+   'background-cache.h',
+   'background-image.h',
+@@ -211,6 +212,7 @@ phosh_tool_sources = files(
+   'audio/audio-devices.c',
+   'auth-prompt-option.c',
+   'auto-brightness-bucket.c',
++  'auto-brightness-curve.c',
+   'auto-brightness.c',
+   'background-cache.c',
+   'background-image.c',
+diff --git a/src/shell.c b/src/shell.c
+index 2f7376b..8863112 100644
+--- a/src/shell.c
++++ b/src/shell.c
+@@ -611,6 +622,8 @@ on_aod_appeared (GDBusConnection *connection, const char *name, const char *owne
+   PhoshShellPrivate *priv = phosh_shell_get_instance_private (PHOSH_SHELL (data));
+ 
+   priv->aod_shown = TRUE;
++  if (priv->ambient)
++    phosh_ambient_set_paused (priv->ambient, TRUE);
+   update_top_panel_hidden (PHOSH_SHELL (data));
+ }
+ 
+@@ -621,6 +634,8 @@ on_aod_vanished (GDBusConnection *connection, const char *name, gpointer data)
+   PhoshShellPrivate *priv = phosh_shell_get_instance_private (PHOSH_SHELL (data));
+ 
+   priv->aod_shown = FALSE;
++  if (priv->ambient)
++    phosh_ambient_set_paused (priv->ambient, FALSE);
+   update_top_panel_hidden (PHOSH_SHELL (data));
+ }
+ 
+diff --git a/tests/meson.build b/tests/meson.build
+index 5bc0bc8..a70bef2 100644
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -116,6 +116,7 @@ tests_unit = [
+   'app-grid-folder-button',
+   'app-list-model',
+   'auto-brightness-bucket',
++  'auto-brightness-curve',
+   'camera-manager',
+   'connectivity-info',
+   'css',
+diff --git a/tests/test-auto-brightness-curve.c b/tests/test-auto-brightness-curve.c
+new file mode 100644
+index 0000000..f8aee42
+--- /dev/null
++++ b/tests/test-auto-brightness-curve.c
+@@ -0,0 +1,136 @@
++/*
++ * Copyright (C) 2026 Anton Palgunov
++ *
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++#include "auto-brightness-curve.h"
++
++#define EPS 0.004
++
++
++static double
++at_once (PhoshAutoBrightnessCurve *curve, double lux)
++{
++  phosh_auto_brightness_curve_reset (curve);
++  phosh_auto_brightness_curve_add_at (curve, lux, 100);
++  return phosh_auto_brightness_get_brightness (PHOSH_AUTO_BRIGHTNESS (curve));
++}
++
++
++/* The time it takes from light a, which has been on for long, to light b; -1: never in 20 s */
++static double
++delay (PhoshAutoBrightnessCurve *curve, double a, double b, double back_after)
++{
++  double before = at_once (curve, a);
++
++  phosh_auto_brightness_curve_add_at (curve, b, 200);
++  for (double t = 0; t < 20; t += 0.1) {
++    if (back_after > 0 && t >= back_after) {
++      phosh_auto_brightness_curve_add_at (curve, a, 200 + t);
++      back_after = 0;
++    }
++    phosh_auto_brightness_curve_look_at (curve, 200 + t);
++    if (phosh_auto_brightness_get_brightness (PHOSH_AUTO_BRIGHTNESS (curve)) != before)
++      return t;
++  }
++  return -1;
++}
++
++
++static void
++assert_rises (PhoshAutoBrightnessCurve *curve)
++{
++  double last = -1;
++
++  for (double lux = 0; lux < 20000; lux = lux * 1.1 + 0.2) {
++    double b = at_once (curve, lux);
++
++    g_assert_cmpfloat (b, >=, last - 1e-6);
++    last = b;
++  }
++}
++
++
++static void
++test_curve (void)
++{
++  g_autoptr (PhoshAutoBrightnessCurve) curve = phosh_auto_brightness_curve_new ();
++
++  g_assert_cmpfloat_with_epsilon (at_once (curve, 0), 0.0, EPS);      /* 2 nits */
++  g_assert_cmpfloat_with_epsilon (at_once (curve, 95), 0.724, EPS);     /* 98 nits */
++  g_assert_cmpfloat (at_once (curve, 6500), <=, 1.0);
++  g_assert_cmpfloat (at_once (curve, 8000), >, 1.25);                   /* sunlight */
++  assert_rises (curve);
++}
++
++
++static void
++test_time (void)
++{
++  g_autoptr (PhoshAutoBrightnessCurve) curve = phosh_auto_brightness_curve_new ();
++
++  g_assert_cmpfloat_with_epsilon (delay (curve, 5, 1000, 0), 0.4, 0.11);        /* out of the house */
++  g_assert_cmpfloat_with_epsilon (delay (curve, 20, 60, 0), 1.0, 0.11);
++  g_assert_cmpfloat_with_epsilon (delay (curve, 300, 20, 0), 4.0, 0.11);
++  g_assert_cmpfloat (delay (curve, 100, 120, 0), <, 0);                         /* no matter */
++  g_assert_cmpfloat (delay (curve, 300, 5, 3), <, 0);                           /* a hand on the sensor */
++  g_assert_cmpfloat (delay (curve, 20, 60, 0.5), <, 0);                         /* a passing car */
++}
++
++
++static void
++test_learn (void)
++{
++  g_autoptr (PhoshAutoBrightnessCurve) curve = phosh_auto_brightness_curve_new ();
++  g_autoptr (PhoshAutoBrightnessCurve) other = phosh_auto_brightness_curve_new ();
++  g_autoptr (GVariant) learned = NULL;
++  double day = at_once (curve, 3000), evening = at_once (curve, 7);
++
++  /* Darker in the evening: the day hardly changes */
++  g_assert_true (phosh_auto_brightness_curve_teach (curve, evening - 0.2));
++  g_assert_cmpfloat_with_epsilon (at_once (curve, 7), evening - 0.2, EPS);
++  g_assert_cmpfloat_with_epsilon (at_once (curve, 3000), day, 0.06);
++  assert_rises (curve);
++
++  /* Then brighter by day: the evening stays as it was wanted */
++  at_once (curve, 500);
++  phosh_auto_brightness_curve_teach (curve, 0.95);
++  g_assert_cmpfloat_with_epsilon (at_once (curve, 500), 0.95, EPS);
++  g_assert_cmpfloat_with_epsilon (at_once (curve, 7), evening - 0.2, 0.06);
++  assert_rises (curve);
++
++  /* Silly wishes don't break it */
++  for (int i = 0; i < 50; i++) {
++    at_once (curve, g_random_double_range (0, 1) * g_random_int_range (1, 9000));
++    phosh_auto_brightness_curve_teach (curve, g_random_double ());
++    assert_rises (curve);
++  }
++
++  learned = g_variant_ref_sink (phosh_auto_brightness_curve_get_learned (curve));
++  phosh_auto_brightness_curve_set_learned (other, learned);
++  g_assert_cmpfloat_with_epsilon (at_once (other, 40), at_once (curve, 40), 1e-9);
++
++  /* Nothing changes under the user's finger, and nothing is learned without light */
++  at_once (curve, 100);
++  evening = phosh_auto_brightness_get_brightness (PHOSH_AUTO_BRIGHTNESS (curve));
++  phosh_auto_brightness_curve_hold (curve, TRUE);
++  phosh_auto_brightness_curve_add_at (curve, 0, 200);
++  phosh_auto_brightness_curve_look_at (curve, 230);
++  g_assert_cmpfloat (phosh_auto_brightness_get_brightness (PHOSH_AUTO_BRIGHTNESS (curve)), ==, evening);
++  phosh_auto_brightness_curve_reset (curve);
++  g_assert_false (phosh_auto_brightness_curve_teach (curve, 0.5));
++}
++
++
++int
++main (int   argc,
++      char *argv[])
++{
++  g_test_init (&argc, &argv, NULL);
++
++  g_test_add_func ("/phosh/auto-brightness-curve/curve", test_curve);
++  g_test_add_func ("/phosh/auto-brightness-curve/time", test_time);
++  g_test_add_func ("/phosh/auto-brightness-curve/learn", test_learn);
++  return g_test_run ();
++}
