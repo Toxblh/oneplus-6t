@@ -14,7 +14,7 @@
 | ISP, первая ступень | фронтальная и вторая камера | открытый `camera-kernel` Qualcomm | [camera-ife](camera-ife.md) |
 | Аппаратный JPEG | работает опытный драйвер; нет в приложении, только 4:2:0 | [patches/jpeg](../../patches/jpeg/README.md) | [camera-jpeg-fd-lrme](camera-jpeg-fd-lrme.md) |
 | Векторы движения LRME | карта глубин работает; камера её не берёт, при загрузке не ставится | [patches/lrme](../../patches/lrme/README.md) | [camera-jpeg-fd-lrme](camera-jpeg-fd-lrme.md) |
-| Громкая связь в звонке | отдельная калибровка не перенесена на рабочее ядро | `audio/kernel/0001` | [call-audio](call-audio.md) |
+| Громкая связь в звонке | стоит с 30.12.2026, нужен живой звонок | `audio/kernel/op6t1/0001` | [call-audio](call-audio.md) |
 | Наушники 3,5 мм через USB-C | ключ не перенесён на рабочее ядро | [usb-headset](../../patches/usb-headset/README.md) | [audio-usb-c](audio-usb-c.md) |
 | Bluetooth | звонок через гарнитуру на рабочем ядре, потом 16 кГц | [bt-headset](../../patches/bt-headset/README.md) | [bluetooth](bluetooth-wcn3990.md) |
 | Накопитель | скорость HS-G3: патч готов, нужна копия диска | [patches/ufs](../../patches/ufs/README.md) | [ufs](ufs.md) |
@@ -33,4 +33,4 @@
 DisplayPort (на плате, вероятно, не разведён), звонки через Wi-Fi, KVM (место занято гипервизором Qualcomm), криптоблок QCE (роняет телефон), FM (антенна не подтверждена).
 
 ## С чего начать
-Громкая связь и второй микрофон в звонке: код написан, нужны перенос на рабочее ядро и звонок с человеком.
+Громкая связь в звонке: стоит, нужен звонок с человеком. Второй микрофон: код написан и выключен, нужен звонок с человеком.

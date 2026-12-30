@@ -39,7 +39,7 @@
  	]
  
  	DisableSequence [
-@@ -83,3 +99,40 @@
+@@ -83,3 +99,41 @@
  		CaptureVolume "ADC4 Volume"
  	}
  }
@@ -66,12 +66,13 @@
 +			cset "name='SLIMBUS_0_RX Voice Mixer VoiceMMode1' 0"
 +		]
 +
++		# The profile first: the amplifier needs the clock of the port to change it
 +		DisableSequence [
++			cset "name='mono Profile' MUSIC_48000"
 +			cset "name='SLIMBUS_0_RX Audio Mixer MultiMedia1' 1"
 +			cset "name='QUAT_MI2S_RX Audio Mixer MultiMedia1' 0"
 +			cset "name='SLIMBUS_0_RX Voice Mixer VoiceMMode1' 1"
 +			cset "name='QUAT_MI2S_RX Voice Mixer VoiceMMode1' 0"
-+			cset "name='mono Profile' MUSIC_48000"
 +		]
 +
 +		Value {
