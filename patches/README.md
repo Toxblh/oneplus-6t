@@ -75,7 +75,7 @@
 | [smooth](smooth/), [phoc](phoc/) | меньше работы на кадр; падение Chromium | работает |
 | [system](system/) | сжатая подкачка 3,7 ГБ, кнопка питания | работает |
 | [compute](compute/) | речь без сети, опыты на CDSP | речь работает; свой код на DSP требует подписи |
-| [niti](niti/), [gnome-mobile](gnome-mobile/) | другие оболочки рядом с phosh | ставятся, не основные |
+| [niti](niti/), [gnome-mobile](gnome-mobile/), [plasma-mobile](plasma-mobile/) | другие оболочки рядом с phosh | ставятся, не основные |
 | [GPSTestLinux](GPSTestLinux/), [luch-linux](luch-linux/) | правки приложений | стоит |
 | [minor](minor/) | постоянный MAC Wi-Fi, разбор мелочей | работает |
 | `gnss-unlock.service` | разблокировка GNSS после загрузки | работает |
